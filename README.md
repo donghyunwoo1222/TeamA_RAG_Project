@@ -4,26 +4,49 @@ Brother 제품 설명서를 검색해 사용자 질문에 한국어로 답변하
 
 ## 프로젝트 구조
 
-아래는 구현을 시작할 때 사용할 권장 구조입니다.
+팀 저장소 하나에서 파이프라인을 각각 개발합니다. `main.py`는 `--pipeline`으로 선택한 구현을 실행합니다.
 
 ```text
-app/            Team Agent API와 요청·응답 검증
-rag/            PDF 텍스트 추출, 청킹, 인덱싱, 검색, 답변 생성
-tests/          공개 DEV 질문과 API 규격 검증
-data/raw/       원본 PDF (로컬 전용)
-data/chunks/    추출 텍스트와 청크 (로컬 전용)
-data/index/     임베딩과 검색 인덱스 (로컬 전용)
+main.py                      공용 실행기와 Team Agent API
+pipelines/dh/__init__.py     dh의 PDF 읽기, 검색, 답변
+pipelines/sa/                sa 담당자가 추가할 구현
+pipelines/jb/                jb 담당자가 추가할 구현
+data/MAN-INKJET-CVT830.pdf   공식 잉크젯 설명서 (로컬)
+data/MAN-LASER-CVL2508.pdf   공식 레이저 설명서 (로컬)
+data/questions.jsonl         공통 연습 질문 (로컬)
+data/.indexes/dh/            dh 검색 인덱스 (로컬)
 ```
 
-1. Brother 공식 사이트에서 공지의 `BROTHER10-PUBLIC-v1` PDF 두 개를 내려받고 공지의 SHA-256과 비교합니다.
-2. PDF 텍스트를 추출하고 청크마다 문서 ID, PDF 기준 페이지, 적용 제품 모델을 보존합니다.
-3. 질문에 나온 제품 모델을 확인하고 관련 청크를 검색합니다. 근거를 바탕으로 답변하고, 근거가 부족하면 답변을 유보합니다.
+## 로컬 실행
+
+Python 3.11 이상을 사용합니다. 아래 명령은 Windows PowerShell 기준입니다. Brother 공식 사이트에서 공지의 `BROTHER10-PUBLIC-v1` PDF 두 개를 받아 위 파일명으로 `data/`에 둡니다. `dh`의 빌드 단계가 두 PDF의 SHA-256을 공지 값과 대조한 뒤 인덱스를 생성합니다.
+
+```powershell
+python -m venv .venv
+$ragPython = '.\.venv\Scripts\python.exe'
+& $ragPython -m pip install -r requirements.txt
+& $ragPython main.py --pipeline dh --build
+& $ragPython main.py --pipeline dh --question 'DCP-T530DW에서 저소음 모드는 어떻게 켜나요?'
+& $ragPython main.py --pipeline dh --eval data/questions.jsonl
+& $ragPython main.py --pipeline dh --serve --port 8001
+```
+
+질문 파일은 줄마다 `{"id":"Q01","question":"질문 문장"}` 형식으로 저장합니다. `--eval`은 문항별 JSON과 지연 시간을 표준 출력으로 내고, P95는 표준 오류로 표시합니다. 팀원 모두 동일한 파일을 사용하고, 기준 답과 근거 페이지는 실행 후 대조합니다. 비교 우선순위는 정답률, 근거 정확도, P95입니다. 문항당 60초를 넘기면 오답 처리합니다.
+
+`dh`의 첫 버전은 PDF 페이지를 TF-IDF 벡터로 검색하고, 저소음 모드 질문에 검색된 모델별 절차를 추출해 답합니다. Q01 검증용이며 Q02부터의 절차·표·각주 처리와 생성 모델 연동은 추가 개발이 필요합니다.
+
+## 파이프라인 추가와 PR
+
+- `pipelines/sa/__init__.py` 또는 `pipelines/jb/__init__.py`에 `build_index(data_dir)`와 `answer(question)`을 제공합니다. 각자 PDF 파싱부터 답변까지 구현하고, `answer`는 아래 API 응답과 같은 딕셔너리를 반환합니다.
+- 인덱스와 중간 결과는 `data/.indexes/<이름>/` 또는 `pipelines/<이름>/artifacts/`에 저장합니다. DB를 공유한다면 테이블이나 컬렉션 이름에 파이프라인 이름을 붙입니다.
+- `dh/q01-bootstrap`처럼 이름으로 시작하는 짧은 브랜치와 PR을 씁니다. 본인 폴더만 바꾼 PR은 본인이 합칠 수 있고, 공용 `main.py`의 변경은 팀원 1명이 리뷰한 뒤 `main`에 합칩니다.
+- 제출 담당은 같은 질문으로 비교한 챔피언을 `--pipeline`으로 골라 실행합니다. 제출 커밋 SHA, 파이프라인 이름, 비교 점수를 `docs/`에 기록하고 평가가 끝날 때까지 서버 코드와 인덱스를 유지합니다.
 
 ## 저장소와 데이터 관리
 
 - 저장소는 **Private**으로 유지하고 기본 브랜치는 **`main`**으로 설정합니다. 평가 대상 코드는 공식 제출 전에 `main`에 반영합니다.
-- 원본 PDF, 추출 텍스트, 청크, 임베딩, 벡터 인덱스는 Git에 커밋하거나 외부에 공개하지 않습니다. 구현 시 `data/`, `*.pdf`, `.env`를 `.gitignore`에 추가하고 커밋할 파일 목록을 확인합니다.
-- API 키, 비밀번호, 토큰, 비공개 키는 로컬 환경 변수로 관리합니다.
+- 원본 PDF, 공용 질문 파일, 추출 텍스트, 청크, 임베딩, 벡터 인덱스는 로컬에 둡니다. `data/`와 각 파이프라인의 `artifacts/`는 Git에서 제외됩니다.
+- API 키, 비밀번호, 토큰, 비공개 키는 로컬 환경 변수로 관리합니다. 키가 필요한 구현을 추가할 때는 변수 이름만 `.env.example`로 공유합니다.
 
 ## Team Agent API v1
 
