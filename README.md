@@ -13,7 +13,7 @@ pipelines/sa/__init__.py     sa의 PDF 읽기, 검색, 답변
 pipelines/jb/__init__.py     jb의 PDF 읽기, 검색, 답변
 data/MAN-INKJET-CVT830.pdf   공식 잉크젯 설명서 (로컬)
 data/MAN-LASER-CVL2508.pdf   공식 레이저 설명서 (로컬)
-data/questions.jsonl         공통 연습 질문 (로컬)
+eval/practice-questions.jsonl 팀 연습 질문 10개
 data/.indexes/<이름>/        파이프라인별 검색 인덱스 (로컬)
 ```
 
@@ -27,11 +27,11 @@ $ragPython = '.\.venv\Scripts\python.exe'
 & $ragPython -m pip install -r requirements.txt
 & $ragPython main.py --pipeline dh --build
 & $ragPython main.py --pipeline dh --question 'DCP-T530DW에서 저소음 모드는 어떻게 켜나요?'
-& $ragPython main.py --pipeline dh --eval data/questions.jsonl
+& $ragPython main.py --pipeline dh --eval eval/practice-questions.jsonl
 & $ragPython main.py --pipeline dh --serve --port 8001
 ```
 
-질문 파일은 줄마다 `{"id":"Q01","question":"질문 문장"}` 형식으로 저장합니다. `--eval`은 문항별 JSON과 지연 시간을 표준 출력으로 내고, P95는 표준 오류로 표시합니다. 팀원 모두 동일한 파일을 사용하고, 기준 답과 근거 페이지는 실행 후 대조합니다. 비교 우선순위는 정답률, 근거 정확도, P95입니다. 문항당 60초를 넘기면 오답 처리합니다.
+팀에서 만든 [연습 질문 10개](eval/practice-questions.jsonl)는 줄마다 `{"id":"Q01","question":"질문 문장"}` 형식입니다. `--eval`은 문항별 JSON과 지연 시간을 표준 출력으로 내고, P95는 표준 오류로 표시합니다. 팀원 모두 동일한 파일을 사용하고, 기준 답과 근거 페이지는 실행 후 대조합니다. 비교 우선순위는 정답률, 근거 정확도, P95입니다. 문항당 60초를 넘기면 오답 처리합니다.
 
 `sa`, `dh`, `jb`는 같은 Q01 구현에서 시작합니다. 위 명령에서 `--pipeline dh`를 `--pipeline sa` 또는 `--pipeline jb`로 바꾸면 각 파이프라인을 실행할 수 있습니다. 첫 버전은 PDF 페이지를 TF-IDF 벡터로 검색하고, 저소음 모드 질문에 검색된 모델별 절차를 추출해 답합니다. Q02부터의 절차·표·각주 처리와 생성 모델 연동은 추가 개발이 필요합니다.
 
@@ -46,7 +46,7 @@ $ragPython = '.\.venv\Scripts\python.exe'
 ## 저장소와 데이터 관리
 
 - 저장소는 **Private**으로 유지하고 기본 브랜치는 **`main`**으로 설정합니다. 평가 대상 코드는 공식 제출 전에 `main`에 반영합니다.
-- 원본 PDF, 공용 질문 파일, 추출 텍스트, 청크, 임베딩, 벡터 인덱스는 로컬에 둡니다. `data/`와 각 파이프라인의 `artifacts/`는 Git에서 제외됩니다.
+- 팀 연습 질문은 `eval/`에 공유합니다. 원본 PDF, 기준 답, 추출 텍스트, 청크, 임베딩, 벡터 인덱스는 로컬에 둡니다. `data/`와 각 파이프라인의 `artifacts/`는 Git에서 제외됩니다.
 - API 키, 비밀번호, 토큰, 비공개 키는 로컬 환경 변수로 관리합니다. 키가 필요한 구현을 추가할 때는 변수 이름만 `.env.example`로 공유합니다.
 
 ## Team Agent API v1
