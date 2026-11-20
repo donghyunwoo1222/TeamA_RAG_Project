@@ -243,6 +243,18 @@ def report(variants, questions, args, page_source):
         type_rows.append([v["name"], v["filter"]] + cells)
     out += table(header, type_rows)
 
+    spec = [i for i, q in enumerate(questions) if str(q.get("type", "")).startswith("spec")]
+    if spec:
+        out += ["", "## 사양표 값 질문 (type spec*)", ""]
+        header = ["변형", "필터", "Hit@1", f"Hit@{TOP_K}", "MRR"] + [questions[i]["id"] for i in spec]
+        spec_rows = []
+        for v in variants:
+            rows = [v["rows"][i] for i in spec]
+            s = summarize(rows)
+            ranks = [str(r["rank"]) if r["rank"] else "-" for r in rows]
+            spec_rows.append([v["name"], v["filter"], fmt(s["hit1"]), fmt(s["hit5"]), fmt(s["mrr"])] + ranks)
+        out += table(header, spec_rows)
+
     out += ["", f"## 질문별 첫 적중 순위 (- = 상위 {MRR_K}개 안에 없음, 답 없는 질문은 1위 점수)", ""]
     header = ["질문", "유형"] + [f"{v['name']} ({v['filter']})" for v in variants]
     per_q = []
