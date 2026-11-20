@@ -264,33 +264,43 @@ def make_tag_review(f, size, seed, force):
 
     pool = f.blocks + f.excluded
     chosen, reasons = {}, {}
+    rng = random.Random(seed)
 
     def take(block, reason):
         if block["block_id"] not in chosen:
             chosen[block["block_id"]] = block
             reasons[block["block_id"]] = reason
 
-    # 1) every part of a section split by model-group headings (blocks and excluded parts)
+    def mixes_out_of_scope(block):
+        raw, doc = set(block.get("raw_models") or []), block.get("document_id")
+        return bool(raw & TARGETS.get(doc, set()) and raw & OUT_OF_SCOPE.get(doc, set()))
+
+    # 1) model-group splits: the base file has ~170 split sections but only a dozen distinct ways of
+    #    splitting (the sequence of group headings), so take one section per pattern with all its parts
+    #    (blocks and excluded parts). Groups that mix targets with out-of-scope models
+    #    (e.g. MFC-L2800DW/MFC-L2805DW) are marked in the reason.
+    sections = {}
     for block in pool:
         if block.get("model_source") == "group_heading":
-            take(block, "group split")
-    # 2) sections whose model list mixes targets with out-of-scope models (e.g. MFC-L2800DW/MFC-L2805DW)
-    for block in pool:
-        raw = set(block.get("raw_models") or [])
-        doc = block.get("document_id")
-        if raw & TARGETS.get(doc, set()) and raw & OUT_OF_SCOPE.get(doc, set()) and block.get("model_source") == "group_heading":
-            reasons[block["block_id"]] = "group split, with out-of-scope model"
-    mixed = [b for b in pool if set(b.get("raw_models") or []) & OUT_OF_SCOPE.get(b.get("document_id"), set())
-             and set(b.get("raw_models") or []) & TARGETS.get(b.get("document_id"), set())
-             and b["block_id"] not in chosen]
-    rng = random.Random(seed)
-    for doc_id in DOCUMENTS:  # a few mixed related_models sections per document as well
-        candidates = [b for b in mixed if b.get("document_id") == doc_id]
+            sections.setdefault(base_id(block["block_id"]), []).append(block)
+    patterns = {}
+    for key in sorted(sections):
+        parts = sorted(sections[key], key=lambda b: b["block_id"])
+        signature = (parts[0].get("document_id"), tuple("/".join(p.get("raw_models") or []) for p in parts))
+        patterns.setdefault(signature, []).append(parts)
+    for n, (signature, members) in enumerate(sorted(patterns.items(), key=lambda kv: -len(kv[1])), 1):
+        for part in rng.choice(members):
+            mixed = ", out-of-scope in group" if mixes_out_of_scope(part) else ""
+            take(part, f"group pattern {n} ({len(members)} sec){mixed}")
+    # 2) a few "관련 모델:" lists mixing targets with out-of-scope models, outside group splits
+    for doc_id in DOCUMENTS:
+        candidates = [b for b in pool if b.get("document_id") == doc_id and mixes_out_of_scope(b)
+                      and b.get("model_source") != "group_heading" and b["block_id"] not in chosen]
         for block in rng.sample(candidates, min(2, len(candidates))):
             take(block, "out-of-scope model in same list")
-    # 3) fill up evenly per document at random from the remaining blocks
-    remaining = max(0, size - len(chosen))
+    # 3) the rest evenly per document at random (at least 2 per document so defaults are covered too)
     docs = list(DOCUMENTS)
+    remaining = max(2 * len(docs), size - len(chosen))
     for n, doc_id in enumerate(docs):
         quota = remaining // len(docs) + (1 if n < remaining % len(docs) else 0)
         candidates = [b for b in f.blocks if b.get("document_id") == doc_id and b["block_id"] not in chosen]
@@ -304,9 +314,9 @@ def make_tag_review(f, size, seed, force):
         for b in rows:
             writer.writerow([b["block_id"], b["document_id"], b.get("pdf_page_start"), b.get("title", ""),
                              "/".join(models(b)), "", ""])
-    picked = Counter(reasons[b["block_id"]] for b in rows)
+    picked = Counter(re.sub(r"^group pattern.*", "group split", reasons[b["block_id"]]) for b in rows)
     return [f"== wrote {TAG_REVIEW.name}: {len(rows)} rows (" + ", ".join(f"{k} {v}" for k, v in picked.items()) + ")",
-            *(f"   {reasons[b['block_id']]:<34} {describe(b)}" for b in rows), ""]
+            *(f"   {reasons[b['block_id']]:<48} {describe(b)}" for b in rows), ""]
 
 
 def review_accuracy(files):
