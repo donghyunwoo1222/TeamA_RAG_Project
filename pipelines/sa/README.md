@@ -1,6 +1,6 @@
 # sa 파이프라인
 
-명령은 저장소 루트에서 실행합니다. 공식 설명서 두 개와 공용 질문 파일은 [팀 README](../../README.md)에 나온 위치에 둡니다.
+명령은 저장소 루트에서 실행합니다. 공식 설명서 두 개는 [팀 README](../../README.md)에 나온 위치에 둡니다. 팀 연습 질문은 저장소의 `eval/practice-questions.jsonl`을 사용합니다.
 
 ```powershell
 python -m venv .venv
@@ -8,7 +8,7 @@ $ragPython = '.\.venv\Scripts\python.exe'
 & $ragPython -m pip install -r pipelines/sa/requirements.txt
 & $ragPython main.py --pipeline sa --build
 & $ragPython main.py --pipeline sa --question 'DCP-T530DW에서 저소음 모드는 어떻게 켜나요?'
-& $ragPython main.py --pipeline sa --eval data/questions.jsonl
+& $ragPython main.py --pipeline sa --eval eval/practice-questions.jsonl
 ```
 
 - `__init__.py`에서 파싱, 검색, 답변을 변경하세요. 공용 실행기는 `build_index(data_dir)`와 `answer(question)`을 호출합니다.
