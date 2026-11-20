@@ -2,7 +2,7 @@
 
 Usage (repository root):
     .\\.venv\\Scripts\\python.exe pipelines/jb/artifacts/table_samples.py \\
-        --base pipelines/jb/artifacts/blocks_base.jsonl --variant pipelines/jb/artifacts/blocks_e2.jsonl
+        --base pipelines/jb/artifacts/blocks.jsonl --variant pipelines/jb/artifacts/blocks_e2.jsonl
 
 Writes pipelines/jb/artifacts/table_samples.md:
     1. Large sections L01-L26 of Data Source/reference/large_sections.md (L23/L25 have no target
@@ -98,7 +98,7 @@ def side_by_side(left, right):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Write e1/e2 table samples.")
-    parser.add_argument("--base", type=Path, default=HERE / "blocks_base.jsonl")
+    parser.add_argument("--base", type=Path, default=HERE / "blocks.jsonl")  # final e1 (pymupdf_blocks/c1/d2)
     parser.add_argument("--variant", type=Path, default=HERE / "blocks_e2.jsonl")
     parser.add_argument("--out", type=Path, default=HERE / "table_samples.md")
     args = parser.parse_args(argv)
