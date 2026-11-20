@@ -9,17 +9,17 @@ Brother 제품 설명서를 검색해 사용자 질문에 한국어로 답변하
 ```text
 main.py                      공용 실행기와 Team Agent API
 pipelines/dh/__init__.py     dh의 PDF 읽기, 검색, 답변
-pipelines/sa/                sa 담당자가 추가할 구현
-pipelines/jb/                jb 담당자가 추가할 구현
+pipelines/sa/__init__.py     sa의 PDF 읽기, 검색, 답변
+pipelines/jb/__init__.py     jb의 PDF 읽기, 검색, 답변
 data/MAN-INKJET-CVT830.pdf   공식 잉크젯 설명서 (로컬)
 data/MAN-LASER-CVL2508.pdf   공식 레이저 설명서 (로컬)
 data/questions.jsonl         공통 연습 질문 (로컬)
-data/.indexes/dh/            dh 검색 인덱스 (로컬)
+data/.indexes/<이름>/        파이프라인별 검색 인덱스 (로컬)
 ```
 
 ## 로컬 실행
 
-Python 3.11 이상을 사용합니다. 아래 명령은 Windows PowerShell 기준입니다. Brother 공식 사이트에서 공지의 `BROTHER10-PUBLIC-v1` PDF 두 개를 받아 위 파일명으로 `data/`에 둡니다. `dh`의 빌드 단계가 두 PDF의 SHA-256을 공지 값과 대조한 뒤 인덱스를 생성합니다.
+Python 3.11 이상을 사용합니다. 아래 명령은 Windows PowerShell 기준입니다. Brother 공식 사이트에서 공지의 `BROTHER10-PUBLIC-v1` PDF 두 개를 받아 위 파일명으로 `data/`에 둡니다. 각 파이프라인의 빌드 단계가 두 PDF의 SHA-256을 공지 값과 대조한 뒤 자기 인덱스를 생성합니다.
 
 ```powershell
 python -m venv .venv
@@ -33,11 +33,11 @@ $ragPython = '.\.venv\Scripts\python.exe'
 
 질문 파일은 줄마다 `{"id":"Q01","question":"질문 문장"}` 형식으로 저장합니다. `--eval`은 문항별 JSON과 지연 시간을 표준 출력으로 내고, P95는 표준 오류로 표시합니다. 팀원 모두 동일한 파일을 사용하고, 기준 답과 근거 페이지는 실행 후 대조합니다. 비교 우선순위는 정답률, 근거 정확도, P95입니다. 문항당 60초를 넘기면 오답 처리합니다.
 
-`dh`의 첫 버전은 PDF 페이지를 TF-IDF 벡터로 검색하고, 저소음 모드 질문에 검색된 모델별 절차를 추출해 답합니다. Q01 검증용이며 Q02부터의 절차·표·각주 처리와 생성 모델 연동은 추가 개발이 필요합니다.
+`sa`, `dh`, `jb`는 같은 Q01 구현에서 시작합니다. 위 명령에서 `--pipeline dh`를 `--pipeline sa` 또는 `--pipeline jb`로 바꾸면 각 파이프라인을 실행할 수 있습니다. 첫 버전은 PDF 페이지를 TF-IDF 벡터로 검색하고, 저소음 모드 질문에 검색된 모델별 절차를 추출해 답합니다. Q02부터의 절차·표·각주 처리와 생성 모델 연동은 추가 개발이 필요합니다.
 
-## 파이프라인 추가와 PR
+## 파이프라인 개발과 PR
 
-- `pipelines/sa/__init__.py` 또는 `pipelines/jb/__init__.py`에 `build_index(data_dir)`와 `answer(question)`을 제공합니다. 각자 PDF 파싱부터 답변까지 구현하고, `answer`는 아래 API 응답과 같은 딕셔너리를 반환합니다.
+- 저장소를 클론한 뒤 각자 브랜치에서 `pipelines/<이름>/`을 수정합니다. `build_index(data_dir)`와 `answer(question)`을 유지하고, `answer`는 아래 API 응답과 같은 딕셔너리를 반환합니다.
 - 인덱스와 중간 결과는 `data/.indexes/<이름>/` 또는 `pipelines/<이름>/artifacts/`에 저장합니다. DB를 공유한다면 테이블이나 컬렉션 이름에 파이프라인 이름을 붙입니다.
 - `dh/q01-bootstrap`처럼 이름으로 시작하는 짧은 브랜치와 PR을 씁니다. 본인 폴더만 바꾼 PR은 본인이 합칠 수 있고, 공용 `main.py`의 변경은 팀원 1명이 리뷰한 뒤 `main`에 합칩니다.
 - 제출 담당은 같은 질문으로 비교한 챔피언을 `--pipeline`으로 골라 실행합니다. 제출 커밋 SHA, 파이프라인 이름, 비교 점수를 `docs/`에 기록하고 평가가 끝날 때까지 서버 코드와 인덱스를 유지합니다.
