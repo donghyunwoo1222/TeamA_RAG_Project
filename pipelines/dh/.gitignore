@@ -1,0 +1,7 @@
+# Local credentials and experiment output
+.env
+.env.*
+!.env.example
+/artifacts/
+/.venv/
+__pycache__/
