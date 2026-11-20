@@ -38,6 +38,7 @@ $ragPython = '.\.venv\Scripts\python.exe'
 ## 파이프라인 개발과 PR
 
 - 저장소를 클론한 뒤 각자 브랜치에서 `pipelines/<이름>/`을 수정합니다. `build_index(data_dir)`와 `answer(question)`을 유지하고, `answer`는 아래 API 응답과 같은 딕셔너리를 반환합니다.
+- 각 폴더의 `README.md`에 설치와 실행 명령이 있습니다. 파이프라인별 패키지는 해당 폴더의 `requirements.txt`에, API 키 이름은 `.env.example`에 추가합니다.
 - 인덱스와 중간 결과는 `data/.indexes/<이름>/` 또는 `pipelines/<이름>/artifacts/`에 저장합니다. DB를 공유한다면 테이블이나 컬렉션 이름에 파이프라인 이름을 붙입니다.
 - `dh/q01-bootstrap`처럼 이름으로 시작하는 짧은 브랜치와 PR을 씁니다. 본인 폴더만 바꾼 PR은 본인이 합칠 수 있고, 공용 `main.py`의 변경은 팀원 1명이 리뷰한 뒤 `main`에 합칩니다.
 - 제출 담당은 같은 질문으로 비교한 챔피언을 `--pipeline`으로 골라 실행합니다. 제출 커밋 SHA, 파이프라인 이름, 비교 점수를 `docs/`에 기록하고 평가가 끝날 때까지 서버 코드와 인덱스를 유지합니다.
