@@ -10,10 +10,17 @@ Options (defaults first):
     --strategy     A   one block = one chunk (whole); blocks over --max-tokens are cut at
                        paragraph (line) boundaries and every later piece starts with the section
                        title (paragraph)
-                   B   structural split (not implemented yet, stage-2 step 4)
+                   B   structural split: units up to --target-tokens stay whole; larger ones are cut
+                       by headings -> numbered steps -> table rows (error tables: one record per
+                       chunk) -> paragraphs with ~12% overlap, stopping as soon as a piece fits.
+                       Each piece starts with "절 제목 > 소제목"; table pieces repeat the header row.
+                       Split pieces get the PDF pages of their own lines (read from data/*.pdf)
                    D   small chunks + parent expansion (not implemented yet, stage-2 step 5)
     --max-tokens   2048
     --target-tokens 800   used by B/D
+    --page-range   pages of a split piece: piece (its own lines; default for B) | block (the whole
+                   block range; default for A, so chunks_A.jsonl is unchanged)
+    --no-glue-fallout     B: do not join plain lines between two tables to the record before them
     --out          artifacts/chunks_{strategy}.jsonl; excluded blocks go to <out stem>_excluded.jsonl
 
 Shared rules (docs/jb-stage2-chunking-tasks.md sections 3-4), reused by every strategy:
@@ -287,7 +294,10 @@ def assign_chunk_ids(chunks):
 
 # ---------------------------------------------------------------- strategies
 
-def chunk_a(units, sources, max_tokens, target_tokens):
+def chunk_a(units, sources, max_tokens, target_tokens, page_range="block"):
+    """page_range "block" (default, as in stage-2 step 2) or "piece" (diagnostic: split pieces get
+    the pages of their own lines, like strategy B)."""
+    mapper = PageMapper() if page_range == "piece" else None
     chunks = []
     for unit in units:
         text = "\n".join(block["text"] for block in unit)
@@ -296,26 +306,570 @@ def chunk_a(units, sources, max_tokens, target_tokens):
             chunks.append(make_chunk("A", unit, text, whole, 1, 1, sources))
             continue
         pieces = split_paragraphs(unit[-1], text, max_tokens)
+        ranges = piece_pages(unit, pieces, mapper) if mapper else None
         for index, piece in enumerate(pieces, 1):
-            chunks.append(make_chunk("A", unit, piece, "paragraph", index, len(pieces), sources))
+            chunk = make_chunk("A", unit, piece, "paragraph", index, len(pieces), sources)
+            if ranges:
+                set_pages(chunk, *ranges[index - 1])
+            chunks.append(chunk)
     return chunks
 
 
-def chunk_b(units, sources, max_tokens, target_tokens):
-    raise NotImplementedError("strategy B (structural split) is stage-2 step 4")
+def piece_pages(unit, pieces, mapper):
+    """Pages of each text piece, found by walking the unit's mapped lines in order."""
+    lines = [line for block in unit for line in mapper.map(block)]
+    position, ranges = 0, []
+    for piece in pieces:
+        pages = []
+        for text in piece.split("\n"):
+            for index in range(position, len(lines)):
+                if lines[index].text == text:
+                    pages.append(lines[index].page)
+                    position = index + 1
+                    break
+        start = min(pages) if pages else unit[-1]["pdf_page_start"]
+        ranges.append((start, max(pages) if pages else start))
+    return ranges
 
 
-def chunk_d(units, sources, max_tokens, target_tokens):
+def set_pages(chunk, start, end):
+    shift = start - chunk["pdf_page_start"]
+    chunk["pdf_page_start"], chunk["pdf_page_end"] = start, end
+    if chunk["printed_page_start"] is not None:
+        chunk["printed_page_start"] += shift
+
+
+# ---------------------------------------------------------------- strategy B: structural split
+#
+# A unit over --target-tokens is cut in this order, and a piece that fits stops there:
+#   1. heading    the block's `headings` that stand on their own line ("절 제목 > 소제목" on top)
+#   2. step       numbered steps ("1." / "a.") are never cut inside; model conditions go with their step
+#   3. table_row  Markdown rows grouped by record (first cell + continuation rows), header repeated;
+#      error_row  error-message tables ("오류 메시지 | 원인 | 조치"): one record = one chunk
+#   4. paragraph  glued lines, ~12% overlap between pieces
+# Every piece is narrowed to the PDF pages its own lines come from (see PageMapper).
+
+STEP_LINE = re.compile(r"^\s*(?:\d{1,2}|[a-h])\.\s")
+TABLE_LINE = re.compile(r"^\s*\|")
+SEPARATOR_LINE = re.compile(r"^\|(?:\s*:?-{3,}:?\s*\|)+\s*$")
+MODEL_CONDITION = re.compile(r"^\s*(?:•\s*)?\(?\s*(?:(?:DCP|MFC|HL)-[A-Z0-9]+\s*/?\s*)+\)?\s*$", re.ASCII | re.I)
+HANGUL = re.compile(r"[가-힣]")
+MIN_SECTION_TOKENS = 60   # a smaller heading section / packed group joins its neighbour
+MIN_INTRO_TOKENS = 150    # a smaller intro (text before the first heading) joins the first section
+OVERLAP = 0.12
+GLUE_MAX = 6
+
+
+class Line:
+    __slots__ = ("text", "page")
+
+    def __init__(self, text, page=None):
+        self.text = text
+        self.page = page
+
+
+class PageMapper:
+    """Map block lines to PDF pages by finding each line's text on the block's pages.
+
+    Text is compared with whitespace, "|" and "•" removed. Lines are searched in order from the
+    page of the previous line onward (the nearest page wins), table rows by their longest cell.
+    Lines that are too short or not found take the page of the line before them.
+    """
+
+    def __init__(self, data_dir=ROOT / "data"):
+        self.data_dir = Path(data_dir)
+        self.pages = {}
+
+    @staticmethod
+    def norm(text):
+        return re.sub(r"[\s|•]+", "", text)
+
+    def page_text(self, document_id, number):
+        if document_id not in self.pages:
+            import pymupdf
+
+            path = self.data_dir / f"{document_id}.pdf"
+            if not path.exists():
+                self.pages[document_id] = None
+            else:
+                with pymupdf.open(path) as pdf:
+                    self.pages[document_id] = [self.norm(page.get_text()) for page in pdf]
+        texts = self.pages[document_id]
+        if texts is None or not 1 <= number <= len(texts):
+            return None
+        return texts[number - 1]
+
+    def probe(self, line):
+        if TABLE_LINE.match(line):
+            if SEPARATOR_LINE.match(line):
+                return ""
+            cells = [self.norm(cell) for cell in line.strip().strip("|").split("|")]
+            line = max(cells, key=len, default="")
+            return line[:30]
+        return self.norm(line)[:30]
+
+    def map(self, block):
+        start, end = block["pdf_page_start"], block["pdf_page_end"]
+        texts = block["text"].split("\n")
+        if start == end or self.page_text(block["document_id"], start) is None:
+            return [Line(text, start) for text in texts]
+        current, lines = start, []
+        for text in texts:
+            probe = self.probe(text)
+            page = None
+            if len(probe) >= 4:
+                for number in range(current, end + 1):
+                    if probe in (self.page_text(block["document_id"], number) or ""):
+                        page = current = number
+                        break
+            lines.append(Line(text, page if page is not None else current))
+        return lines
+
+
+def is_model_group_line(text):
+    return bool(MODEL_GROUP_LINE.match(text))
+
+
+def heading_candidates(block, lines):
+    """Headings usable as boundaries: the "»" outline items if the block has them, otherwise the
+    headings that stand alone on a line (menu paths "설정 > [..]" first). Model-group lines and
+    glyph noise are left out."""
+    texts = [line.text.strip() for line in lines]
+    outline = [text[2:].strip() for text in texts if text.startswith(">>")]
+    standalone = set(texts)
+    headings = []
+    for heading in block.get("headings") or []:
+        heading = heading.strip()
+        if heading in headings or heading not in standalone or is_model_group_line(heading):
+            continue
+        if heading == block["title"] or not (HANGUL.search(heading) or len(re.sub(r"\W", "", heading)) >= 4):
+            continue
+        headings.append(heading)
+    if outline:
+        return [heading for heading in outline if heading in headings]
+    menus = [heading for heading in headings if " > " in heading]
+    return menus or headings
+
+
+def heading_sections(block, lines):
+    """[(label, lines)]: label None for the part before the first heading."""
+    candidates = heading_candidates(block, lines)
+    cuts, position = [], 0
+    for heading in candidates:
+        for index in range(position, len(lines)):
+            text = lines[index].text.strip()
+            if text == heading and not lines[index].text.startswith(">>"):
+                cuts.append((index, heading))
+                position = index + 1
+                break
+    if not cuts:
+        return [(None, lines)]
+    sections = [(None, lines[: cuts[0][0]])] if cuts[0][0] > 0 else []
+    for number, (index, heading) in enumerate(cuts):
+        stop = cuts[number + 1][0] if number + 1 < len(cuts) else len(lines)
+        sections.append((heading, lines[index:stop]))
+    # The intro joins the first section when it is only the title / outline list or under
+    # MIN_INTRO_TOKENS; any other section under MIN_SECTION_TOKENS joins the one before it.
+    merged = []
+    for label, part in sections:
+        if merged and merged[-1][0] is None and (
+                is_outline_part(block, merged[-1][1]) or tokens_of(merged[-1][1]) < MIN_INTRO_TOKENS):
+            merged[-1] = (label, merged[-1][1] + part)
+        elif merged and tokens_of(part) < MIN_SECTION_TOKENS:
+            merged[-1] = (merged[-1][0], merged[-1][1] + part)
+        else:
+            merged.append((label, part))
+    return merged
+
+
+def is_outline_part(block, lines):
+    return all(not line.text.strip() or line.text.strip() == block["title"] or OUTLINE_LINE.match(line.text)
+               or line.text.startswith(">>") or is_model_group_line(line.text) for line in lines)
+
+
+def tokens_of(lines):
+    return count_tokens("\n".join(line.text for line in lines))
+
+
+def glue_lines(lines):
+    """Atoms of lines that must stay together: an unclosed "(", a line ending in "/", a bare "•",
+    and a model condition line go with the line after them."""
+    atoms, current = [], []
+    for line in lines:
+        current.append(line)
+        text = line.text.strip()
+        joined = " ".join(item.text for item in current)
+        open_paren = joined.count("(") > joined.count(")")
+        glue = open_paren or text.endswith("/") or text in ("•", "-") or bool(MODEL_CONDITION.match(text))
+        if not glue or len(current) >= GLUE_MAX:
+            atoms.append(current)
+            current = []
+    if current:
+        atoms.append(current)
+    return atoms
+
+
+class Atom:
+    """Lines that are never cut apart. Row atoms remember the table they start and end in."""
+    __slots__ = ("lines", "first_table", "last_table", "error")
+
+    def __init__(self, lines, first_table=None, last_table=None, error=False):
+        self.lines = lines
+        self.first_table = first_table
+        self.last_table = last_table if last_table is not None else first_table
+        self.error = error
+
+
+def render(atoms, headers):
+    """Atoms -> lines, inserting a table's header rows when a piece starts inside that table."""
+    out, table = [], None
+    for atom in atoms:
+        if atom.first_table is not None and atom.first_table != table:
+            out.extend(Line(line.text) for line in headers[atom.first_table])  # page None: a copy
+        out.extend(atom.lines)
+        table = atom.last_table
+    return out
+
+
+def cells(text):
+    return [cell.strip() for cell in text.strip().strip("|").split("|")]
+
+
+def table_atoms(lines, glue_fallout=True):
+    """Split lines into Atoms: table records (a row with a first cell plus the rows under it whose
+    first cell is empty, also across a table break) and glued plain lines. Header + separator rows
+    go to `headers`; a table whose header text repeats the previous table's (page break) is the
+    same table and its repeated header rows are dropped (they are re-inserted by render()).
+
+    glue_fallout: plain lines between two tables (cell text that fell out of a table, e.g. the
+    "전원 Off ..." / "크기" values of the inkjet spec) join the table record before them.
+    """
+    headers, errors, atoms, plain = [], [], [], []
+    table, in_table = None, False
+
+    def flush_plain(before_table):
+        if not plain:
+            return
+        if glue_fallout and before_table and atoms and atoms[-1].first_table is not None:
+            atoms[-1].lines.extend(plain)
+        else:
+            atoms.extend(Atom(atom) for atom in glue_lines(plain))
+        plain.clear()
+
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if (TABLE_LINE.match(line.text) and index + 1 < len(lines)
+                and SEPARATOR_LINE.match(lines[index + 1].text.strip())):
+            flush_plain(before_table=True)
+            header_text = line.text.strip()
+            if table is None or header_text != headers[table][0].text.strip():
+                headers.append([line, lines[index + 1]])
+                header_cells = cells(header_text)
+                errors.append(bool(header_cells) and "오류" in header_cells[0])
+                table = len(headers) - 1
+            in_table = True
+            index += 2
+            continue
+        if in_table and TABLE_LINE.match(line.text):
+            first_cell = cells(line.text)[0] if cells(line.text) else ""
+            previous = atoms[-1] if atoms else None
+            if not first_cell and previous is not None and previous.first_table is not None:
+                if previous.last_table != table:  # continuation in a table with another header
+                    previous.lines.extend(headers[table])
+                    previous.last_table = table
+                previous.lines.append(line)
+            else:
+                atoms.append(Atom([line], table, table, errors[table]))
+            index += 1
+            continue
+        in_table = False
+        plain.append(line)
+        index += 1
+    flush_plain(before_table=False)
+    return atoms, headers
+
+
+def pack_atoms(atoms, budget, size):
+    """Balanced greedy packing of atoms (never split) into groups of at most `budget` tokens
+    (an atom over budget stands alone)."""
+    total = sum(size(atom) for atom in atoms)
+    needed = max(1, math.ceil(total / budget))
+    while True:
+        target = math.ceil(total / needed)
+        groups, current, current_size = [], [], 0
+        for atom in atoms:
+            atom_size = size(atom)
+            if current and (current_size + atom_size > budget or current_size >= target):
+                groups.append(current)
+                current, current_size = [], 0
+            current.append(atom)
+            current_size += atom_size
+        if current:
+            groups.append(current)
+        if len(groups) <= needed or needed >= len(atoms):
+            return merge_small_groups(groups, budget, size)
+        needed = len(groups)
+
+
+def merge_small_groups(groups, budget, size):
+    """A group under MIN_SECTION_TOKENS joins the previous (else the next) group if that fits."""
+    def total(group):
+        return sum(size(atom) for atom in group)
+
+    out = []
+    for group in groups:
+        if out and (total(group) < MIN_SECTION_TOKENS or total(out[-1]) < MIN_SECTION_TOKENS) \
+                and total(out[-1]) + total(group) <= budget:
+            out[-1] = out[-1] + group
+        else:
+            out.append(group)
+    return out
+
+
+def stage_step(lines, budget):
+    """Numbered steps as atoms; model-condition lines right before a step move into it."""
+    if sum(bool(STEP_LINE.match(line.text)) for line in lines) < 2 or has_error_table(lines):
+        return None
+    before, steps, current = [], [], None
+    for line in lines:
+        if STEP_LINE.match(line.text):
+            source = current if current is not None else before
+            carry = []
+            while source and MODEL_CONDITION.match(source[-1].text.strip()):
+                carry.insert(0, source.pop())
+            if current:
+                steps.append(current)
+            current = carry + [line]
+        elif current is None:
+            before.append(line)
+        else:
+            current.append(line)
+    if current:
+        steps.append(current)
+    groups = pack_atoms(keep_tables(before) + steps, budget, tokens_of)
+    return [([line for atom in group for line in atom], "step") for group in groups]
+
+
+def has_error_table(lines):
+    for index in range(len(lines) - 1):
+        if TABLE_LINE.match(lines[index].text) and SEPARATOR_LINE.match(lines[index + 1].text.strip()):
+            header = cells(lines[index].text)
+            if header and "오류" in header[0]:
+                return True
+    return False
+
+
+def keep_tables(lines):
+    """Glued line atoms, except that a run of Markdown table lines stays one atom."""
+    atoms, plain, table = [], [], []
+    for line in lines:
+        if TABLE_LINE.match(line.text):
+            if plain:
+                atoms.extend(glue_lines(plain))
+                plain = []
+            table.append(line)
+        else:
+            if table:
+                atoms.append(table)
+                table = []
+            plain.append(line)
+    atoms.extend(glue_lines(plain))
+    if table:
+        atoms.append(table)
+    return atoms
+
+
+def split_record(atom, room):
+    """A non-error table record over `room` is cut before rows whose second cell is filled (the
+    next menu level), so each part still renders under the table header."""
+    if atom.first_table is None or atom.error or tokens_of(atom.lines) <= room:
+        return [atom]
+    groups, current = [], []
+    for line in atom.lines:
+        row = cells(line.text) if TABLE_LINE.match(line.text) and not SEPARATOR_LINE.match(line.text.strip()) else []
+        if current and len(row) > 1 and not row[0] and row[1]:
+            groups.append(current)
+            current = []
+        current.append(line)
+    groups.append(current)
+    if len(groups) == 1:
+        return [atom]
+    return [Atom(group, atom.first_table, atom.last_table if number == len(groups) - 1 else atom.first_table)
+            for number, group in enumerate(groups)]
+
+
+def stage_table(lines, budget, glue_fallout=True):
+    if not any(TABLE_LINE.match(line.text) for line in lines):
+        return None
+    atoms, headers = table_atoms(lines, glue_fallout)
+    if not any(atom.first_table is not None for atom in atoms):
+        return None
+    header_cost = max((tokens_of(header) for header in headers), default=0)
+    room = budget - header_cost
+    atoms = [piece for atom in atoms for piece in split_record(atom, room)]
+    parts, run = [], []
+
+    def flush_run():
+        nonlocal run
+        if run:
+            groups = pack_atoms(run, room, lambda atom: tokens_of(atom.lines))
+            method = "table_row" if any(atom.first_table is not None for atom in run) else "paragraph"
+            parts.extend((render(group, headers), method) for group in groups)
+            run = []
+
+    for atom in atoms:
+        if atom.error:
+            flush_run()
+            parts.append((render([atom], headers), "error_row"))
+        else:
+            run.append(atom)
+    flush_run()
+    return parts
+
+
+def stage_paragraph(lines, budget):
+    """Glued lines packed with ~12% overlap; a single atom over budget is cut by sentences."""
+    headers = [lines[i:i + 2] for i in range(len(lines) - 1)
+               if TABLE_LINE.match(lines[i].text) and SEPARATOR_LINE.match(lines[i + 1].text.strip())]
+    header_cost = max((tokens_of(header) for header in headers), default=0)
+    overlap_budget = int(budget * OVERLAP)
+    room = budget - overlap_budget - header_cost
+    atoms = []
+    for atom in glue_lines(lines):
+        if tokens_of(atom) <= room:
+            atoms.append(atom)
+            continue
+        for line in atom:
+            atoms.extend([[Line(piece, line.page)] for piece in split_long_line(line.text, room)])
+    # the table header in force at each atom (reset by a plain line), re-inserted when a piece
+    # starts inside a table
+    active, current = [], None
+    for index, atom in enumerate(atoms):
+        first = atom[0].text
+        if not TABLE_LINE.match(first):
+            current = None
+        elif index + 1 < len(atoms) and SEPARATOR_LINE.match(atoms[index + 1][0].text.strip()) \
+                and not SEPARATOR_LINE.match(first.strip()):
+            current = [atom[0], atoms[index + 1][0]]
+        active.append(current)
+    groups = pack_atoms(atoms, room, tokens_of)
+    parts, position = [], 0
+    for number, group in enumerate(groups):
+        body = [line for atom in group for line in atom]
+        if number:
+            tail, size = [], 0
+            for atom in reversed(groups[number - 1]):
+                atom_size = tokens_of(atom)
+                if size + atom_size > overlap_budget:
+                    break
+                tail = atom + tail
+                size += atom_size
+            body = tail + body
+            header = active[position]
+            starts_with_header = len(body) > 1 and SEPARATOR_LINE.match(body[1].text.strip())
+            if header and TABLE_LINE.match(body[0].text) and not starts_with_header:
+                body = [Line(line.text) for line in header] + body
+        parts.append((body, "paragraph"))
+        position += len(group)
+    return parts
+
+
+def cascade(lines, budget, stage, glue_fallout):
+    """Cut `lines` with the first applicable stage from `stage` on; recurse into pieces that are
+    still over budget. Returns [(lines, method)]; method None when nothing had to be cut."""
+    if tokens_of(lines) <= budget:
+        return [(lines, None)]
+    stages = (
+        stage_step,
+        lambda part, room: stage_table(part, room, glue_fallout),
+        stage_paragraph,
+    )
+    for number in range(stage, len(stages)):
+        parts = stages[number](lines, budget)
+        if not parts or len(parts) < 2:
+            continue
+        out = []
+        for part, method in parts:
+            if tokens_of(part) <= budget:
+                out.append((part, method))
+            else:
+                deeper = cascade(part, budget, number + 1, glue_fallout)
+                out.extend((piece, inner or method) for piece, inner in deeper)
+        return out
+    return stage_paragraph(lines, budget)
+
+
+def prefix_parts(prefix):
+    return {text.strip() for text in prefix} | {part.strip() for text in prefix for part in text.split(" > ")}
+
+
+def strip_prefix_lines(prefix, body):
+    """Drop body lines at the start that only repeat the prefix (title, heading, model group)."""
+    parts = prefix_parts(prefix)
+    start = 0
+    while start < len(body) and body[start].text.strip() in parts:
+        start += 1
+    return body[start:]
+
+
+def piece_text(prefix, body):
+    """Prefix lines on top, then the body without lines that repeat the prefix at its start."""
+    return "\n".join(prefix + [line.text for line in strip_prefix_lines(prefix, body)])
+
+
+def split_unit_b(unit, mapper, target_tokens, glue_fallout=True):
+    """Return [(text, method, page_start, page_end)] for a unit over the target."""
+    main = unit[-1]
+    lines = []
+    for block in unit:
+        lines.extend(mapper.map(block))
+    group_line = [heading for heading in main.get("headings") or [] if is_model_group_line(heading)][:1] \
+        if re.search(r"-g\d+$", main["block_id"]) else []
+    out = []
+    sections = heading_sections(main, lines)
+    for label, section in sections:
+        prefix = [f"{main['title']} > {label}" if label else main["title"]] + group_line
+        budget = target_tokens - count_tokens("\n".join(prefix)) - 2
+        method = "heading" if len(sections) > 1 else None
+        section = strip_prefix_lines(prefix, section) or section
+        for body, inner in cascade(section, budget, 0, glue_fallout):
+            pages = [line.page for line in body if line.page is not None]
+            start = min(pages) if pages else main["pdf_page_start"]
+            end = max(pages) if pages else start
+            out.append((piece_text(prefix, body), inner or method or "paragraph", start, end))
+    return out
+
+
+def chunk_b(units, sources, max_tokens, target_tokens, glue_fallout=True, page_range="piece"):
+    mapper = PageMapper()
+    chunks = []
+    for unit in units:
+        text = "\n".join(block["text"] for block in unit)
+        if count_tokens(text) <= target_tokens:
+            chunks.append(make_chunk("B", unit, text, "merged" if len(unit) > 1 else "whole", 1, 1, sources))
+            continue
+        pieces = split_unit_b(unit, mapper, min(target_tokens, max_tokens), glue_fallout)
+        for index, (piece, method, start, end) in enumerate(pieces, 1):
+            chunk = make_chunk("B", unit, piece, method, index, len(pieces), sources)
+            if page_range == "piece":
+                set_pages(chunk, start, end)
+            chunks.append(chunk)
+    return chunks
+
+
+def chunk_d(units, sources, max_tokens, target_tokens, **options):
     raise NotImplementedError("strategy D (small chunks + parent) is stage-2 step 5")
 
 
 CHUNKERS = {"A": chunk_a, "B": chunk_b, "D": chunk_d}
 
 
-def build_chunks(blocks_path, tables_path, strategy, max_tokens, target_tokens):
+def build_chunks(blocks_path, tables_path, strategy, max_tokens, target_tokens, **options):
+    """options (B): glue_fallout=True, page_range="piece" | "block"."""
     blocks, table_blocks = load_blocks(blocks_path, tables_path)
     units, excluded = prepare_units(blocks)
-    chunks = assign_chunk_ids(CHUNKERS[strategy](units, load_sources(), max_tokens, target_tokens))
+    chunks = assign_chunk_ids(CHUNKERS[strategy](units, load_sources(), max_tokens, target_tokens, **options))
     return blocks, table_blocks, units, chunks, excluded
 
 
@@ -339,13 +893,23 @@ def main(argv=None):
     parser.add_argument("--strategy", choices=STRATEGIES, default="A")
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--target-tokens", type=int, default=800)
+    parser.add_argument("--page-range", choices=("piece", "block"),
+                        help="pages of a split piece: its own lines (piece, default for B) or the whole "
+                             "block (block, default for A)")
+    parser.add_argument("--no-glue-fallout", action="store_true",
+                        help="B: keep plain lines between two tables apart from the table record before them")
     parser.add_argument("--out")
     args = parser.parse_args(argv)
     out = Path(args.out or ARTIFACTS / f"chunks_{args.strategy}.jsonl")
+    options = {}
+    if args.strategy == "A":
+        options = {"page_range": args.page_range or "block"}
+    elif args.strategy == "B":
+        options = {"glue_fallout": not args.no_glue_fallout, "page_range": args.page_range or "piece"}
 
     try:
         blocks, table_blocks, units, chunks, excluded = build_chunks(
-            args.blocks, args.tables_from or None, args.strategy, args.max_tokens, args.target_tokens)
+            args.blocks, args.tables_from or None, args.strategy, args.max_tokens, args.target_tokens, **options)
     except NotImplementedError as error:
         parser.exit(2, f"chunk.py: {error}\n")
 
@@ -358,6 +922,13 @@ def main(argv=None):
     print(f"blocks {len(blocks)} (table text from {tables_name}: {table_blocks}) -> "
           f"chunks {len(chunks)}, excluded {len(excluded)}, merged chunks {len(merged)}, split blocks {len(split)}")
     print(f"max tokens {max(chunk['tokens'] for chunk in chunks)} (limit {args.max_tokens})")
+    if args.strategy == "B":
+        from collections import Counter
+
+        methods = Counter(chunk["split_method"] for chunk in chunks)
+        print("split_method: " + ", ".join(f"{name} {methods[name]}" for name in SPLIT_METHODS if methods[name]))
+        print(f"target {args.target_tokens}: {sum(c['tokens'] > args.target_tokens for c in chunks)} chunks over "
+              f"(whole blocks under target are not cut); options {options}")
     print(f"wrote {out} and {excluded_path(out)}")
 
 

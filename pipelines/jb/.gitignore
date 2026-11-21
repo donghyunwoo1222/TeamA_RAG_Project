@@ -7,6 +7,8 @@
 !/artifacts/compare_parse.py
 !/artifacts/table_samples.py
 !/artifacts/check_chunks.py
+!/artifacts/compare_chunks.py
+!/artifacts/chunk_samples.py
 !/artifacts/stage1_review.md
 /.venv/
 __pycache__/
