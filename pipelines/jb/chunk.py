@@ -1,13 +1,15 @@
 """Turn section blocks (blocks.jsonl) into retrieval chunks (chunks_{strategy}.jsonl).
 
 Usage (repository root):
-    .\\.venv\\Scripts\\python.exe -m pipelines.jb.chunk --strategy A --out pipelines/jb/artifacts/chunks_A.jsonl
+    .\\.venv\\Scripts\\python.exe -m pipelines.jb.chunk                 # default D -> artifacts/chunks.jsonl
+    .\\.venv\\Scripts\\python.exe -m pipelines.jb.chunk --strategy B    # -> artifacts/chunks_B.jsonl
 
 Options (defaults first):
     --blocks       artifacts/blocks.jsonl       stage-1 blocks
     --tables-from  artifacts/blocks_e2.jsonl    blocks whose e2 text holds a Markdown table take
                                                 their text from here (same block_id); "" disables
-    --strategy     A   one block = one chunk (whole); blocks over --max-tokens are cut at
+    --strategy     (omitted) D, written to artifacts/chunks.jsonl (stage-2 default)
+                   A   one block = one chunk (whole); blocks over --max-tokens are cut at
                        paragraph (line) boundaries and every later piece starts with the section
                        title (paragraph)
                    B   structural split: units up to --target-tokens stay whole; larger ones are cut
@@ -28,7 +30,7 @@ Options (defaults first):
     --page-range   pages of a split piece: piece (its own lines; default for B) | block (the whole
                    block range; default for A, so chunks_A.jsonl is unchanged)
     --no-glue-fallout     B: do not join plain lines between two tables to the record before them
-    --out          artifacts/chunks_{strategy}.jsonl; excluded blocks go to <out stem>_excluded.jsonl
+    --out          artifacts/chunks.jsonl without --strategy, else artifacts/chunks_{strategy}.jsonl; excluded blocks go to <out stem>_excluded.jsonl
 
 Shared rules (docs/jb-stage2-chunking-tasks.md sections 3-4), reused by every strategy:
     prepare_units()   short blocks (< 70 chars): outline-only pages (title + "•" list) are excluded,
@@ -70,6 +72,9 @@ SOURCES = {
 }
 
 STRATEGIES = ("A", "B", "D")
+# Stage-2 default (artifacts/stage2_summary.md): D, small chunks for search + B parents for answers.
+DEFAULT_STRATEGY = "D"
+DEFAULT_OUT = ARTIFACTS / "chunks.jsonl"
 SPLIT_METHODS = ("whole", "merged", "heading", "step", "table_row", "error_row", "paragraph", "small")
 SHORT_CHARS = 70
 TOKEN_RATIO = 0.71
@@ -989,7 +994,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--blocks", default=str(DEFAULT_BLOCKS))
     parser.add_argument("--tables-from", default=str(DEFAULT_TABLES))
-    parser.add_argument("--strategy", choices=STRATEGIES, default="A")
+    parser.add_argument("--strategy", choices=STRATEGIES,
+                        help=f"default {DEFAULT_STRATEGY} (stage-2 choice), written to artifacts/chunks.jsonl")
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--target-tokens", type=int, default=800)
     parser.add_argument("--page-range", choices=("piece", "block"),
@@ -1003,7 +1009,11 @@ def main(argv=None):
                         help="D: a parent B chunk up to this many tokens stays one small chunk")
     parser.add_argument("--out")
     args = parser.parse_args(argv)
-    out = Path(args.out or ARTIFACTS / f"chunks_{args.strategy}.jsonl")
+    if args.strategy is None:
+        args.strategy = DEFAULT_STRATEGY
+        out = Path(args.out or DEFAULT_OUT)
+    else:
+        out = Path(args.out or ARTIFACTS / f"chunks_{args.strategy}.jsonl")
     options = {}
     if args.strategy == "A":
         options = {"page_range": args.page_range or "block"}
