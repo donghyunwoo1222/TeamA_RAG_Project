@@ -23,31 +23,32 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 
 INKJET, LASER = "MAN-INKJET-CVT830", "MAN-LASER-CVL2508"
+# (id, document, section title, table count listed in large_sections.md section 3)
 LARGE_SECTIONS = [
-    ("L01", INKJET, "제어판 개요"),
-    ("L02", INKJET, "제품의 제어판 설정 마법사를 사용하여 제품의 무선 네트워크 구성"),
-    ("L03", INKJET, "WPS(Wi-Fi Protected Setup™)의 PIN 방법을 사용하여 제품의 무선 네트워크 구성"),
-    ("L04", INKJET, "무선 LAN 보고서 오류 코드"),
-    ("L05", INKJET, "제품의 네트워크에 문제가 있을 경우"),
-    ("L06", INKJET, "설정 테이블(1줄 LCD)"),
-    ("L07", INKJET, "설정 테이블 (4.5cm(1.8인치) 컬러 LCD)"),
-    ("L08", INKJET, "기능 테이블 (4.5cm(1.8인치) 컬러 LCD)"),
-    ("L09", INKJET, "웹 기반 관리 액세스"),
-    ("L10", INKJET, "사양"),
-    ("L11", LASER, "제어판 개요"),
-    ("L12", LASER, "제품의 제어판 설정 마법사를 사용하여 제품의 무선 네트워크 구성"),
-    ("L13", LASER, "WPS(Wi-Fi Protected Setup™)의 PIN 방법을 사용하여 제품의 무선 네트워크 구성"),
-    ("L14", LASER, "SSID가 동보 전송이 아닐 때 무선 네트워크용으로 제품 구성"),
-    ("L15", LASER, "엔터프라이즈 무선 네트워크용 제품 구성"),
-    ("L16", LASER, "무선 LAN 보고서 오류 코드"),
-    ("L17", LASER, "인쇄 품질 개선"),
-    ("L18", LASER, "전화 및 팩스 문제"),
-    ("L19", LASER, "오류 메시지"),
-    ("L20", LASER, "설정 테이블 (2줄 LCD MFC 모델)"),
-    ("L21", LASER, "설정 테이블 (2줄 LCD DCP 모델)"),
-    ("L22", LASER, '설정표 (2.7" 터치패널 MFC 모델 및 3.5" 터치패널 MFC 모델)'),
-    ("L24", LASER, '기능 표 (2.7" 터치패널 MFC 모델 및 3.5" 터치패널 MFC 모델)'),
-    ("L26", LASER, "사양"),
+    ("L01", INKJET, "제어판 개요", 1),
+    ("L02", INKJET, "제품의 제어판 설정 마법사를 사용하여 제품의 무선 네트워크 구성", 0),
+    ("L03", INKJET, "WPS(Wi-Fi Protected Setup™)의 PIN 방법을 사용하여 제품의 무선 네트워크 구성", 0),
+    ("L04", INKJET, "무선 LAN 보고서 오류 코드", 2),
+    ("L05", INKJET, "제품의 네트워크에 문제가 있을 경우", 5),
+    ("L06", INKJET, "설정 테이블(1줄 LCD)", 12),
+    ("L07", INKJET, "설정 테이블 (4.5cm(1.8인치) 컬러 LCD)", 9),
+    ("L08", INKJET, "기능 테이블 (4.5cm(1.8인치) 컬러 LCD)", 9),
+    ("L09", INKJET, "웹 기반 관리 액세스", 0),
+    ("L10", INKJET, "사양", 15),
+    ("L11", LASER, "제어판 개요", 0),
+    ("L12", LASER, "제품의 제어판 설정 마법사를 사용하여 제품의 무선 네트워크 구성", 0),
+    ("L13", LASER, "WPS(Wi-Fi Protected Setup™)의 PIN 방법을 사용하여 제품의 무선 네트워크 구성", 0),
+    ("L14", LASER, "SSID가 동보 전송이 아닐 때 무선 네트워크용으로 제품 구성", 4),
+    ("L15", LASER, "엔터프라이즈 무선 네트워크용 제품 구성", 4),
+    ("L16", LASER, "무선 LAN 보고서 오류 코드", 2),
+    ("L17", LASER, "인쇄 품질 개선", 1),
+    ("L18", LASER, "전화 및 팩스 문제", 7),
+    ("L19", LASER, "오류 메시지", 4),
+    ("L20", LASER, "설정 테이블 (2줄 LCD MFC 모델)", 14),
+    ("L21", LASER, "설정 테이블 (2줄 LCD DCP 모델)", 14),
+    ("L22", LASER, '설정표 (2.7" 터치패널 MFC 모델 및 3.5" 터치패널 MFC 모델)', 19),
+    ("L24", LASER, '기능 표 (2.7" 터치패널 MFC 모델 및 3.5" 터치패널 MFC 모델)', 16),
+    ("L26", LASER, "사양", 14),
 ]
 # (label, document, section title, keyword that anchors the window, lines before, lines after)
 SAMPLES = [
@@ -106,22 +107,29 @@ def main(argv=None):
     base, variant = load(args.base), load(args.variant)
 
     out = [
-        "# 표 처리 변형 예시 (e1 vs e2)",
+        f"# 표 처리 변형 예시 (e1 vs {args.variant.stem.removeprefix('blocks_')})",
         "",
         f"- 기준: `{args.base.name}` · 변형: `{args.variant.name}`",
         "- 표 수는 변형 블록 텍스트의 Markdown 구분줄(`| --- |`) 개수입니다. 쪽마다 따로 검출되므로 여러 쪽에 걸친 표는 쪽 수만큼 셉니다.",
         "",
         "## 1. 큰 절별 표 검출 (L23·L25 제외)",
         "",
-        "| ID | 문서 | 절 제목 | 블록 수 | e2 표 수 | e1 글자 | e2 글자 | 판정 |",
-        "|---|---|---|---|---|---|---|---|",
+        "| ID | 문서 | 절 제목 | 블록 수 | 참고 표 수 | 변형 표 수 | e1 글자 | 변형 글자 | 판정 |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
-    for lid, doc, title in LARGE_SECTIONS:
+    for lid, doc, title, expected in LARGE_SECTIONS:
         key = (doc, ns(title))
         b, v = joined(base.get(key, [])), joined(variant.get(key, []))
         tables = count_tables(v)
-        verdict = "블록 없음" if not v else ("검출 실패" if tables == 0 else "검출")
-        out.append(f"| {lid} | {doc.split('-')[1]} | {title} | {len(variant.get(key, []))} | {tables} "
+        if not v:
+            verdict = "블록 없음"
+        elif expected == 0:
+            verdict = "표 없음(정상)" if tables == 0 else "참고에 없는 표"
+        elif tables == 0:
+            verdict = "검출 실패"
+        else:
+            verdict = "검출" if tables >= expected else "일부 검출"
+        out.append(f"| {lid} | {doc.split('-')[1]} | {title} | {len(variant.get(key, []))} | {expected} | {tables} "
                    f"| {len(b)} | {len(v)} | {verdict} |")
     total_base = sum(len(blocks) for blocks in base.values())
     with_tables = sum(1 for blocks in variant.values() for block in blocks if count_tables(block["text"]))
