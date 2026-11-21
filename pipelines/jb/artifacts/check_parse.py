@@ -78,7 +78,7 @@ def models(block):
 def related_model_pages(data_dir):
     """Pages with a "관련 모델:" line, counted straight from the PDFs (independent of the parser)."""
     try:
-        import fitz
+        import pymupdf
     except ImportError:
         return {}
     counts = {}
@@ -86,7 +86,7 @@ def related_model_pages(data_dir):
         path = data_dir / f"{doc_id}.pdf"
         if not path.exists():
             continue
-        with fitz.open(path) as pdf:
+        with pymupdf.open(path) as pdf:
             counts[doc_id] = sum(
                 1 for page in pdf if any(RELATED_MODELS.match(line) for line in page.get_text().splitlines())
             )
