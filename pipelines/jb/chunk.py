@@ -15,9 +15,16 @@ Options (defaults first):
                        chunk) -> paragraphs with ~12% overlap, stopping as soon as a piece fits.
                        Each piece starts with "절 제목 > 소제목"; table pieces repeat the header row.
                        Split pieces get the PDF pages of their own lines (read from data/*.pdf)
-                   D   small chunks + parent expansion (not implemented yet, stage-2 step 5)
+                   D   small chunks + parent expansion: every B chunk (built with the same options,
+                       same chunk_ids as chunks_B.jsonl) up to --small-max tokens is one small chunk;
+                       larger ones are cut to ~--small-tokens with B's order (steps -> table rows
+                       with the header repeated -> lines / sentences). split_method "small",
+                       parent_chunk_id = the B chunk; metadata inherited, pages narrowed to the
+                       piece's own lines. The output holds only small chunks (parents: chunks_B)
     --max-tokens   2048
-    --target-tokens 800   used by B/D
+    --target-tokens 800   used by B/D (D: size of the parent B chunks)
+    --small-tokens 300    D
+    --small-max    400    D
     --page-range   pages of a split piece: piece (its own lines; default for B) | block (the whole
                    block range; default for A, so chunks_A.jsonl is unchanged)
     --no-glue-fallout     B: do not join plain lines between two tables to the record before them
@@ -858,8 +865,100 @@ def chunk_b(units, sources, max_tokens, target_tokens, glue_fallout=True, page_r
     return chunks
 
 
-def chunk_d(units, sources, max_tokens, target_tokens, **options):
-    raise NotImplementedError("strategy D (small chunks + parent) is stage-2 step 5")
+# ---------------------------------------------------------------- strategy D: small chunks + parent
+#
+# Parents are the strategy-B chunks (same units, same options, same chunk_ids as chunks_B.jsonl).
+# A parent of at most --small-max tokens becomes one small chunk with the same text; a larger one is
+# cut to about --small-tokens with B's cascade (step groups -> table rows with the header repeated ->
+# glued lines / sentences). Small chunks keep the parent's metadata, point to it with
+# parent_chunk_id and are narrowed to the PDF pages of their own lines (within the parent's range).
+# chunks_D.jsonl holds only the small chunks; the parents stay in chunks_B.jsonl.
+
+SMALL_TOKENS = 300
+SMALL_MAX = 400
+
+
+def parent_prefix(parent):
+    """Lines repeated on top of every small piece: the parent's first line (title, or
+    "title > heading" for a B piece) plus a model-group line right under it."""
+    lines = parent["text"].split("\n")
+    prefix = [lines[0]]
+    if len(lines) > 2 and is_model_group_line(lines[1]):
+        prefix.append(lines[1].strip())
+    return prefix
+
+
+def split_parent_d(parent, mapper, small_tokens, glue_fallout=True):
+    """Return [(text, page_start, page_end)] for a parent B chunk over the small maximum."""
+    lines = mapper.map(parent)  # pages searched inside the parent's own range
+    prefix = parent_prefix(parent)
+    body = lines[len(prefix):]
+    headers = row_headers(body)
+    header_texts = {line.text.strip() for header in headers.values() for line in header}
+    budget = small_tokens - count_tokens("\n".join(prefix)) - 2
+    out = []
+    for piece, _ in cascade(body, budget, 0, glue_fallout):
+        # a row over the budget is cut by sentences and its header can end up alone in a piece;
+        # drop that piece (the header is repeated on the next one)
+        if all(not line.text.strip() or line.text.strip() in header_texts for line in piece):
+            continue
+        piece = repeat_row_header(piece, body, headers)  # may go over the budget by one header
+        pages = [line.page for line in piece if line.page is not None]
+        start = min(pages) if pages else parent["pdf_page_start"]
+        out.append((piece_text(prefix, piece), start, max(pages) if pages else start))
+    return out
+
+
+def row_headers(lines):
+    """{index of a table row: its header + separator lines} for rows under a Markdown header."""
+    headers, current = {}, None
+    for index, line in enumerate(lines):
+        if TABLE_LINE.match(line.text):
+            if index + 1 < len(lines) and SEPARATOR_LINE.match(lines[index + 1].text.strip()) \
+                    and not SEPARATOR_LINE.match(line.text.strip()):
+                current = [line, lines[index + 1]]
+            elif current is not None and not SEPARATOR_LINE.match(line.text.strip()):
+                headers[index] = current
+        else:
+            current = None
+    return headers
+
+
+def repeat_row_header(piece, body, headers):
+    """A piece that starts at a table row (or inside a row cut by sentences because it is over the
+    budget) without the header gets that table's header rows on top, like any other table piece."""
+    first = piece[0] if piece else None
+    if first is None or not first.text.strip() or (piece[1:2] and SEPARATOR_LINE.match(piece[1].text.strip())):
+        return piece
+    index = next((i for i, line in enumerate(body) if line is first), None)
+    if index is None:  # a sentence piece of a long line: find the row it was cut from
+        index = next((i for i, line in enumerate(body) if i in headers and first.text.strip() in line.text), None)
+    if index is None or index not in headers:
+        return piece
+    return [Line(header.text) for header in headers[index]] + piece
+
+
+def chunk_d(units, sources, max_tokens, target_tokens, glue_fallout=True, small_tokens=SMALL_TOKENS,
+            small_max=SMALL_MAX):
+    parents = assign_chunk_ids(chunk_b(units, sources, max_tokens, target_tokens, glue_fallout, "piece"))
+    mapper = PageMapper()
+    chunks = []
+    for parent in parents:
+        if parent["tokens"] <= small_max:
+            pieces = [(parent["text"], parent["pdf_page_start"], parent["pdf_page_end"])]
+        else:
+            pieces = split_parent_d(parent, mapper, min(small_tokens, max_tokens), glue_fallout)
+        for index, (text, start, end) in enumerate(pieces, 1):
+            chunk = dict(parent)
+            chunk.update({
+                "chunk_id": None, "strategy": "D", "parent_chunk_id": parent["chunk_id"],
+                "split_method": "small", "part_index": index, "part_count": len(pieces), "text": text,
+                "embed_text": embed_text(parent["document_id"], parent["section_path"], text),
+                "tokens": count_tokens(text),
+            })
+            set_pages(chunk, start, end)
+            chunks.append(chunk)
+    return chunks
 
 
 CHUNKERS = {"A": chunk_a, "B": chunk_b, "D": chunk_d}
@@ -897,7 +996,11 @@ def main(argv=None):
                         help="pages of a split piece: its own lines (piece, default for B) or the whole "
                              "block (block, default for A)")
     parser.add_argument("--no-glue-fallout", action="store_true",
-                        help="B: keep plain lines between two tables apart from the table record before them")
+                        help="B/D: keep plain lines between two tables apart from the table record before them")
+    parser.add_argument("--small-tokens", type=int, default=SMALL_TOKENS,
+                        help="D: size of the small chunks cut from a parent over --small-max")
+    parser.add_argument("--small-max", type=int, default=SMALL_MAX,
+                        help="D: a parent B chunk up to this many tokens stays one small chunk")
     parser.add_argument("--out")
     args = parser.parse_args(argv)
     out = Path(args.out or ARTIFACTS / f"chunks_{args.strategy}.jsonl")
@@ -906,6 +1009,9 @@ def main(argv=None):
         options = {"page_range": args.page_range or "block"}
     elif args.strategy == "B":
         options = {"glue_fallout": not args.no_glue_fallout, "page_range": args.page_range or "piece"}
+    else:
+        options = {"glue_fallout": not args.no_glue_fallout, "small_tokens": args.small_tokens,
+                   "small_max": args.small_max}
 
     try:
         blocks, table_blocks, units, chunks, excluded = build_chunks(
@@ -922,6 +1028,12 @@ def main(argv=None):
     print(f"blocks {len(blocks)} (table text from {tables_name}: {table_blocks}) -> "
           f"chunks {len(chunks)}, excluded {len(excluded)}, merged chunks {len(merged)}, split blocks {len(split)}")
     print(f"max tokens {max(chunk['tokens'] for chunk in chunks)} (limit {args.max_tokens})")
+    if args.strategy == "D":
+        parents = {chunk["parent_chunk_id"] for chunk in chunks}
+        cut = {chunk["parent_chunk_id"] for chunk in chunks if chunk["part_count"] > 1}
+        print(f"parents (B chunks) {len(parents)}: {len(parents) - len(cut)} kept whole (<= {args.small_max} tokens), "
+              f"{len(cut)} cut to ~{args.small_tokens}; small chunks over {args.small_max}: "
+              f"{sum(c['tokens'] > args.small_max for c in chunks)}; options {options}")
     if args.strategy == "B":
         from collections import Counter
 
