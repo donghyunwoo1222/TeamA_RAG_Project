@@ -6,5 +6,6 @@
 !/artifacts/check_parse.py
 !/artifacts/compare_parse.py
 !/artifacts/table_samples.py
+!/artifacts/stage1_review.md
 /.venv/
 __pycache__/
