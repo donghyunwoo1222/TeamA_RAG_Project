@@ -10,14 +10,15 @@ import os
 import sqlite3
 import struct
 import time
-from collections import Counter, defaultdict
+from collections import Counter
 from contextlib import closing
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from . import MODEL, QUIET_MODE, load_index, terms
+from . import load_index
 from .baseline import ANSWER_KEY, ARTIFACTS, INDEX, QUESTIONS, page_ids, read_jsonl
 from .generation import local_settings
+from .retrieval import bm25_ranking, bm25_weights, model_priority, models_in, search_query, terms, tfidf_ranking
 
 
 CACHE = INDEX.with_name("retrieval_embeddings.sqlite3")
@@ -31,48 +32,6 @@ BATCH_SIZE = 64
 METHODS = ("TF-IDF", "BM25", "벡터", "Hybrid (RRF)")
 
 
-def search_query(question):
-    if QUIET_MODE.search(question):
-        return question + " 인쇄 소음 감소 정숙 모드 저소음 모드 인쇄 속도 설정"
-    return question
-
-
-def tfidf_ranking(index, query_terms):
-    # Match the production scorer and its tie ordering, then retain the full ranking.
-    scores = Counter()
-    for term, count in query_terms.items():
-        if term in index["idf"]:
-            weight = (1 + math.log(count)) * index["idf"][term]
-            for page, document_weight in index["postings"][term]:
-                scores[page] += weight * document_weight
-    return [page for page, _ in scores.most_common()]
-
-
-def bm25_weights(chunks):
-    counts = [terms(chunk["text"]) for chunk in chunks]
-    lengths = [sum(vector.values()) for vector in counts]
-    average_length = sum(lengths) / len(lengths)
-    frequencies = Counter(term for vector in counts for term in vector)
-    postings = defaultdict(list)
-    k1, b = 1.2, 0.75
-    for page, (vector, length) in enumerate(zip(counts, lengths)):
-        length_factor = k1 * (1 - b + b * length / average_length)
-        for term, count in vector.items():
-            df = frequencies[term]
-            idf = math.log1p((len(chunks) - df + 0.5) / (df + 0.5))
-            weight = idf * (count * (k1 + 1)) / (count + length_factor)
-            postings[term].append((page, weight))
-    return postings
-
-
-def bm25_ranking(postings, query_terms):
-    scores = Counter()
-    for term in query_terms:
-        for page, weight in postings.get(term, ()):
-            scores[page] += weight
-    return [page for page, _ in scores.most_common()]
-
-
 def vector_ranking(pages, query):
     # Embeddings are L2-normalized when loaded, so dot product is cosine similarity.
     return sorted(range(len(pages)), key=lambda page: -math.sumprod(query, pages[page]))
@@ -84,10 +43,6 @@ def rrf_ranking(*rankings):
         for rank, page in enumerate(ranking, 1):
             scores[page] += 1 / (60 + rank)
     return [page for page, _ in scores.most_common()]
-
-
-def model_priority(ranking, query_models, page_models):
-    return sorted(ranking, key=lambda page: not query_models.intersection(page_models[page]))
 
 
 def fetch_batch(texts, key):
@@ -175,12 +130,12 @@ def fetch_and_save(cache, label, digest, batch, key):
 def evaluate(index, questions, page_vectors, query_vectors):
     chunks = index["chunks"]
     keys = [f"{chunk['document_id']}#p{chunk['pdf_page']}" for chunk in chunks]
-    page_models = [{m.upper() for m in MODEL.findall(chunk["text"])} for chunk in chunks]
+    page_models = [models_in(chunk["text"]) for chunk in chunks]
     postings = bm25_weights(chunks)
     configurations = {(method, priority): {} for method in METHODS for priority in (False, True)}
     for question, query_vector in zip(questions, query_vectors, strict=True):
         query_terms = terms(search_query(question["question"]))
-        query_models = {m.upper() for m in MODEL.findall(question["question"])}
+        query_models = models_in(question["question"])
         tfidf = tfidf_ranking(index, query_terms)
         bm25 = bm25_ranking(postings, query_terms)
         vector = vector_ranking(page_vectors, query_vector)

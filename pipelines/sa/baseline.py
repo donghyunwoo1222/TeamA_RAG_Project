@@ -1,4 +1,4 @@
-"""Run and score the SA practice baseline with the existing index."""
+"""Run and score SA practice answers with the existing page index."""
 
 import argparse
 import hashlib
@@ -17,6 +17,8 @@ QUESTIONS = DATA_DIR.parent / "eval" / "practice-questions.jsonl"
 ANSWER_KEY = ARTIFACTS / "answer_key.jsonl"
 RUN = ARTIFACTS / "run_baseline.jsonl"
 REPORT = ARTIFACTS / "score_baseline.md"
+BM25_RUN = ARTIFACTS / "run_bm25.jsonl"
+BM25_REPORT = ARTIFACTS / "score_bm25.md"
 INDEX = DATA_DIR / ".indexes" / "sa" / "pages.json.gz"
 MODEL = "gpt-6-luna"
 PRICING_URL = "https://developers.openai.com/api/docs/models/gpt-6-luna#pricing"
@@ -59,12 +61,13 @@ def token_metrics(usage):
     }
 
 
-def run_question(item, index_sha256):
+def run_question(item, index_sha256, *, retriever="tfidf"):
     row = {
         "id": item["id"],
         "question": item["question"],
         "requested_model": MODEL,
         "response_model": None,
+        "retriever": retriever,
         "index_sha256": index_sha256,
         "input_tokens": None,
         "cached_input_tokens": None,
@@ -84,7 +87,7 @@ def run_question(item, index_sha256):
 
     start = perf_counter()
     try:
-        results = search(item["question"])
+        results = search(item["question"], retriever=retriever)
         row["retrieved_chunk_ids"] = [
             f"{hit['document_id']}#p{hit['pdf_page']}" for hit in results
         ]
@@ -105,12 +108,16 @@ def run_question(item, index_sha256):
     return row
 
 
-def run_baseline(questions):
+def index_digest():
     with INDEX.open("rb") as stream:
-        index_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
-    with RUN.open("x", encoding="utf-8", newline="\n") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def run_baseline(questions, *, retriever="tfidf", run_path=RUN):
+    index_sha256 = index_digest()
+    with run_path.open("x", encoding="utf-8", newline="\n") as stream:
         for item in questions:
-            row = run_question(item, index_sha256)
+            row = run_question(item, index_sha256, retriever=retriever)
             stream.write(json.dumps(row, ensure_ascii=False) + "\n")
             stream.flush()
             print(f"{row['id']}: {row['status']} ({row['latency_seconds']:.3f}s)", flush=True)
@@ -177,49 +184,66 @@ def mark(value):
     return "✓" if value else "✗"
 
 
-def score_report(rows, key):
+def grade_rows(rows, key):
     by_id = {item["id"]: item for item in key}
     if any(row["id"] not in by_id for row in rows):
         raise ValueError("baseline contains question IDs missing from the answer key")
-    graded = [grade(row, by_id[row["id"]]) for row in rows]
+    return [grade(row, by_id[row["id"]]) for row in rows]
+
+
+def score_summary(rows, graded):
     answerable = [result for result in graded if result["hit"] is not None]
-    completed = sum(row["status"] == "ok" for row in rows)
     elapsed = sorted(row["latency_seconds"] for row in rows)
-    p95 = elapsed[math.ceil(0.95 * len(elapsed)) - 1]
     measured = [row for row in rows if row["input_tokens"] is not None]
-    totals = {
+    usage = {
         field: sum(row[field] for row in measured)
         for field in ("input_tokens", "cached_input_tokens", "output_tokens", "estimated_cost_usd")
     }
+    return {
+        **usage,
+        "completed": sum(row["status"] == "ok" for row in rows),
+        "measured": len(measured),
+        "retrieved": f"{sum(result['hit'] for result in answerable)}/{len(answerable)}",
+        "passed": f"{sum(result['correct'] for result in graded)}/{len(rows)}",
+        "evidence": f"{sum(result['evidence'] for result in answerable)}/{len(answerable)}",
+        "abstention": f"{sum(result['abstention'] for result in graded)}/{len(rows)}",
+        "keywords": f"{sum(result['keyword_hits'] for result in graded)}/{sum(result['keyword_count'] for result in graded)}",
+        "elapsed": sum(elapsed),
+        "p95": elapsed[math.ceil(0.95 * len(elapsed)) - 1],
+    }
+
+
+def score_report(rows, key, *, title="SA 3단계 기준 평가"):
+    graded = grade_rows(rows, key)
+    totals = score_summary(rows, graded)
+    completed = totals["completed"]
     models = ", ".join(sorted({row["response_model"] for row in rows if row["response_model"]})) or "미확인"
     lines = [
-        "# SA 3단계 기준 평가",
+        f"# {title}",
         "",
         f"- 요청 모델 `{MODEL}`, 응답 모델 `{models}`",
         f"- 질문 실행 {len(rows)}/{len(key)}개, 정상 응답 {completed}개",
-        f"- 검색 Hit@5 {sum(result['hit'] for result in answerable)}/{len(answerable)}",
+        f"- 검색 Hit@5 {totals['retrieved']}",
     ]
     if completed:
         lines.extend([
-            f"- 자동 통과 {sum(result['correct'] for result in graded)}/{len(rows)}문항",
-            f"- 근거 적중 {sum(result['evidence'] for result in answerable)}/{len(answerable)}, "
-            f"거부 판단 {sum(result['abstention'] for result in graded)}/{len(rows)}",
-            f"- 내용 키워드 합계 {sum(result['keyword_hits'] for result in graded)}/"
-            f"{sum(result['keyword_count'] for result in graded)}",
+            f"- 자동 통과 {totals['passed']}문항",
+            f"- 근거 적중 {totals['evidence']}, 거부 판단 {totals['abstention']}",
+            f"- 내용 키워드 합계 {totals['keywords']}",
         ])
     else:
         lines.append("- 답변·근거·거부 점수는 정상 응답이 없어 산정할 수 없습니다.")
     lines.append(
-        f"- 응답 시간 합계 {sum(elapsed):.3f}초, P95 {p95:.3f}초 (nearest-rank, 실행 {len(rows)}건)",
+        f"- 응답 시간 합계 {totals['elapsed']:.3f}초, P95 {totals['p95']:.3f}초 (nearest-rank, 실행 {len(rows)}건)",
     )
     if not completed:
         lines.append("- 위 시간은 실패한 요청의 경과 시간입니다.")
-    if measured:
+    if totals["measured"]:
         lines.append(
             f"- 입력 {totals['input_tokens']:,} 토큰(캐시 {totals['cached_input_tokens']:,}), "
             f"출력 {totals['output_tokens']:,} 토큰, "
             f"전체 {totals['input_tokens'] + totals['output_tokens']:,} 토큰, "
-            f"예상 비용 ${totals['estimated_cost_usd']:.6f} (사용량 기록 {len(measured)}/{len(rows)}건)"
+            f"예상 비용 ${totals['estimated_cost_usd']:.6f} (사용량 기록 {totals['measured']}/{len(rows)}건)"
         )
     else:
         lines.append("- API 사용량이 반환되지 않아 토큰과 비용은 미확인입니다.")
@@ -256,18 +280,75 @@ def score_report(rows, key):
     return "\n".join(lines) + "\n"
 
 
+def validate_comparison_run(rows, questions, retriever, digest):
+    if {row["id"]: row["question"] for row in rows} != {row["id"]: row["question"] for row in questions}:
+        raise ValueError("Comparison runs must include the same complete practice questions")
+    if any(
+        row["index_sha256"] != digest
+        or row["requested_model"] != MODEL
+        or row.get("retriever", "tfidf") != retriever
+        for row in rows
+    ):
+        raise ValueError(f"Unexpected index, requested model, or retriever in the {retriever} run")
+
+
+def comparison_report(baseline, current, key):
+    before = score_summary(baseline, grade_rows(baseline, key))
+    after = score_summary(current, grade_rows(current, key))
+    lines = [
+        "# SA BM25 답변 평가",
+        "",
+        "| 지표 | 3단계 TF-IDF | BM25 + 모델 필터 |",
+        "|---|---:|---:|",
+    ]
+    for label, field, spec, unit in (
+        ("자동 통과", "passed", "", ""),
+        ("근거 적중", "evidence", "", ""),
+        ("필수 키워드", "keywords", "", ""),
+        ("거부 판단", "abstention", "", ""),
+        ("검색 Hit@5", "retrieved", "", ""),
+        ("P95 시간", "p95", ".3f", "초"),
+        ("입력 토큰", "input_tokens", ",", ""),
+        ("출력 토큰", "output_tokens", ",", ""),
+        ("예상 비용(USD)", "estimated_cost_usd", ".6f", ""),
+    ):
+        cells = [f"${totals[field]:{spec}}" if field == "estimated_cost_usd"
+                 else f"{totals[field]:{spec}}{unit}" for totals in (before, after)]
+        lines.append(f"| {label} | {' | '.join(cells)} |")
+    lines.append(f"| 전체 토큰 | {before['input_tokens'] + before['output_tokens']:,} | "
+                 f"{after['input_tokens'] + after['output_tokens']:,} |")
+    lines.extend([
+        "",
+        f"두 실행에 같은 `{MODEL}`, 질문, 정답 키, 기존 PDF 인덱스와 상위 5개 근거 제한을 사용했습니다.",
+        "각 실행의 첫 질문에는 메모리에서 검색 자료를 준비한 시간이 포함됩니다.",
+        "",
+    ])
+    return "\n".join(lines) + "\n" + score_report(current, key, title="문항별 BM25 채점").replace("# ", "## ", 1)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--score-only", action="store_true", help="score an existing run without API calls")
+    parser.add_argument("--retriever", choices=("tfidf", "bm25"), default="tfidf")
     args = parser.parse_args()
     try:
         key = read_jsonl(ANSWER_KEY)
-        if not args.score_only:
-            questions = read_jsonl(QUESTIONS)
-            if {item["id"] for item in questions} != {item["id"] for item in key}:
-                raise ValueError("practice questions and answer key have different IDs")
-            run_baseline(questions)
-        REPORT.write_text(score_report(read_jsonl(RUN), key), encoding="utf-8")
+        questions = read_jsonl(QUESTIONS)
+        if {item["id"] for item in questions} != {item["id"] for item in key}:
+            raise ValueError("practice questions and answer key have different IDs")
+        if args.retriever == "bm25":
+            digest = index_digest()
+            baseline = read_jsonl(RUN)
+            validate_comparison_run(baseline, questions, "tfidf", digest)
+            if not args.score_only:
+                run_baseline(questions, retriever="bm25", run_path=BM25_RUN)
+            current = read_jsonl(BM25_RUN)
+            validate_comparison_run(current, questions, "bm25", digest)
+            BM25_REPORT.write_text(comparison_report(baseline, current, key), encoding="utf-8")
+        else:
+            if not args.score_only:
+                run_baseline(questions)
+            REPORT.write_text(score_report(read_jsonl(RUN), key), encoding="utf-8")
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
 
