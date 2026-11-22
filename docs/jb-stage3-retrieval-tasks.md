@@ -17,7 +17,7 @@
 | 평가셋 | 32문항(답 있음 29). 사양·설정 41%(목표 25%), 복합 조건 12.5%(목표 20%) | 0.02 차이를 가리기에 작고 치우침. 50문항 안팎으로 보강 |
 | jb 실행 경로 | `__init__.py`는 아직 페이지 TF-IDF(1,099쪽)와 저소음 모드 전용 추출 답변 | 청크 검색으로 교체 대상 |
 | 미해결(사람) | `parse.py`·`README.md` 미커밋(중요), `requirements.txt`에 kiwipiepy·rank_bm25·tiktoken 없음 | 3단계 시작 전에 처리. 깨끗한 체크아웃에서 `chunks.jsonl`을 다시 만들 수 있어야 함 |
-| 설치 상태 | `.venv`에 numpy·kiwipiepy·rank_bm25·tiktoken은 있음. openai·sentence-transformers·torch·chromadb·supabase는 **없음** | 임베딩·Re-ranker 패키지와 API 키는 사람이 준비 |
+| 설치 상태 | `.venv`에 numpy·kiwipiepy·rank_bm25·tiktoken은 있음. openai·google-genai·sentence-transformers·torch·python-dotenv·chromadb·supabase는 **없음**. `.env`도 없음(2026-11-22 확인) | 임베딩·Re-ranker 패키지와 API 키는 사람이 준비 |
 
 ## 2. 범위
 
@@ -26,7 +26,7 @@
 1. 2단계 잔여 정리: D 표 분할 보완(D′), `compare_chunks.py`의 `--parents` 옵션
 2. 평가셋 보강(50문항 안팎)과 판정 규칙을 실험 전에 문서로 고정
 3. 검색 모듈 `pipelines/jb/retrieve.py`: 청크·부모 로더, 질문 모델 추출과 필터, BM25, 검색 결과 기록 형식
-4. 임베딩과 검색 A(Vector): 임베딩 백엔드 2종(API 1, 로컬 1), 메모리 내 numpy 벡터 저장소, 임베딩 캐시
+4. 임베딩과 검색 A(Vector): 임베딩 백엔드 3종(API 2: OpenAI·Gemini, 로컬 1: KURE-v1), 모델별 연결 확인(`--check`), 메모리 내 numpy 벡터 저장소, 임베딩 캐시
 5. 검색 B(Hybrid): BM25 + Vector RRF, 후보 수·k 값 비교
 6. jb 실행 경로 연결: `build_index`가 청크 색인을 만들고, `answer`가 부모 기준 evidence와 `retrieved_chunk_ids`를 돌려줌. 거절 임계값
 7. 검색 C(Hybrid + Re-ranking): bge-reranker-v2-m3, 후보 수와 지연 측정
@@ -39,7 +39,7 @@
 | LLM 답변 생성·프롬프트·생성 모델 2종 비교 | 4단계 | 3단계 `answer`는 검색 근거만 돌려줌. 답변 문장은 저소음 모드 추출 답변을 유지하고, 나머지는 근거 쪽을 안내하는 고정 문장 |
 | Supabase pgvector·Chroma 등 DB 연결 | 4단계 이후 | 청크 2,473개는 numpy 메모리 검색으로 충분하고 지연 하한선도 됨. DB 교체는 검색 품질이 아니라 운영·재현 문제라 구성이 고정된 뒤에 함 |
 | 쿼리 리라이트·캐싱(필수 최적화) | 4단계 | 생성 모델이 정해져야 리라이트 비용·효과를 잴 수 있음. 3단계는 동의어 없이 측정한 기준선을 남김 |
-| 임베딩 모델 3~4종 전수 비교 | 4단계(11/24~25) | 3단계는 필수 1종 + 로컬 1종으로 구성을 정함. 나머지(gemini-embedding-001, text-embedding-3-large)는 같은 하네스로 나중에 추가 |
+| 나머지 임베딩 모델 비교 | 4단계(11/24~25) | 3단계는 OpenAI·Gemini·KURE-v1 3종으로 구성을 정함. text-embedding-3-large와 이전 Gemini 모델(gemini-embedding-001)은 같은 하네스로 나중에 추가 |
 | `main.py`, FastAPI, Streamlit | 하지 않음 / 4단계 | `main.py`는 `build_index(data_dir)`·`answer(question)`만 부르므로 바꿀 필요 없음 |
 | 파서·청킹 전략 재비교 | 하지 않음 | 2단계에서 확정. 청킹 수정은 Step 0의 D′와 Step 3의 B 복귀 판정만 |
 
@@ -69,7 +69,8 @@
 | 색인 텍스트 | `embed_text` (절 경로 머리말 + 본문) | Vector에서 `text`만 쓴 경우(E1 재확인) |
 | 모델 필터 | 질문 속 대상 모델 코드가 `applicable_models`에 하나라도 있는 청크만. 모델 코드가 없으면 필터 없음 | off는 참고 |
 | 다중 모델 질문 | 모델별로 따로 검색해 RRF로 합침. 모델마다 상위 근거가 최소 1개 들어가게 함 | 합집합 필터 한 번 검색 |
-| 임베딩 | 필수: `text-embedding-3-small`(API). 로컬: `nlpai-lab/KURE-v1` | 두 모델의 MRR·질문 임베딩 P95·비용 |
+| 임베딩 | 필수: `text-embedding-3-small`(OpenAI API, 1,536차원). Gemini: `gemini-embedding-2`(API, 1,536차원으로 줄여 받음). 로컬: `nlpai-lab/KURE-v1`(1,024차원) | 세 모델의 MRR·질문 임베딩 P95·비용 |
+| Gemini 입력 형식 | `task_type` 대신 글 앞에 접두어를 붙임. 문서: `title: {절 경로} \| text: {본문}`, 질문: `task: search result \| query: {질문}`. 문서는 `embed_text`의 머리말 줄을 떼어 `title`에 넣음 | 접두어 없이 `embed_text`만 넣은 경우 |
 | 벡터 저장소 | numpy 메모리 정확 검색(코사인). `data/.indexes/jb/` 아래에 `emb_{모델}_{청킹}.npy` + 메타 JSON으로 캐시 | — |
 | BM25 | 2단계 설정 그대로 | — |
 | Hybrid | RRF, k=60, 각 검색기 상위 50개 후보 | k 20·60, 후보 20·50·100, 가중 RRF(BM25:Vector 1:1, 1:2, 2:1) |
@@ -84,8 +85,8 @@
 
 - 커밋하지 않은 `pipelines/jb/parse.py`·`README.md`를 커밋합니다(`stage2_review.md` 중요 1).
 - `pipelines/jb/requirements.txt`에 `kiwipiepy==0.25.1`, `rank_bm25==0.2.2`, `tiktoken==0.14.0`을 추가합니다.
-- 임베딩·Re-ranker 패키지를 `.venv`에 설치하고 requirements에 추가합니다: `openai`, `sentence-transformers`(torch 포함), 필요하면 `python-dotenv`. WorkPlace 작업 안에서는 설치할 수 없습니다.
-- 프로젝트 루트 `.env`에 `OPENAI_API_KEY`를 넣고 `.gitignore`에 `.env`가 있는지 확인합니다. 설명서 본문을 외부 API로 보내도 되는지 수업 정책을 확인합니다(안 되면 KURE-v1만으로 진행).
+- 임베딩·Re-ranker 패키지를 `.venv`에 설치하고 requirements에 추가합니다: `openai`, `google-genai`, `sentence-transformers`(torch 포함), `python-dotenv`. WorkPlace 작업 안에서는 설치할 수 없습니다.
+- 프로젝트 루트 `.env`에 `OPENAI_API_KEY`와 `GEMINI_API_KEY`(Google AI Studio에서 발급)를 넣습니다. `.env`는 루트 `.gitignore`에 이미 있습니다. 설명서 본문을 외부 API로 보내도 되는지 수업 정책을 확인합니다(안 되면 KURE-v1만으로 진행). 키 하나만 준비되면 그 모델만 진행합니다.
 - KURE-v1(약 2.3GB)과 bge-reranker-v2-m3(약 2.3GB) 모델을 한 번 내려받아 Hugging Face 캐시에 둡니다. GPU 유무를 Step 3 결과에 적을 수 있게 알려 줍니다.
 - Step 0과 Step 1은 동시에 돌려도 됩니다. Step 2 이후는 순서대로 실행합니다.
 
@@ -175,16 +176,20 @@ pipelines/jb/retrieve.py를 새로 만들어 청크 검색의 공통 부분을 �
 [pipelines/jb/embed.py]
 - Embedder 인터페이스: name, dim, embed_documents(texts), embed_query(text)
 - OpenAIEmbedder: text-embedding-3-small. 배치 처리, 네트워크·5xx 오류만 재시도, 사용 토큰 수를 돌려줌
+- GeminiEmbedder: google-genai(from google import genai)로 gemini-embedding-2. output_dimensionality=1536. task_type은 쓰지 않고 접두어를 붙입니다. 문서는 embed_text의 머리말 줄을 떼어 "title: {절 경로} | text: {본문}", 질문은 "task: search result | query: {질문}" 형식입니다. 줄인 차원의 정규화 여부와 관계없이 우리 쪽에서 한 번 더 정규화합니다. 배치 처리, 429·5xx·네트워크 오류만 재시도, 응답에 토큰 수가 있으면 기록합니다.
 - LocalEmbedder: sentence-transformers로 nlpai-lab/KURE-v1. 장치(cpu/cuda)를 출력
 - 패키지나 키가 없으면 그 백엔드는 건너뛰고 이유를 출력합니다.
+- 연결 확인: python -m pipelines.jb.embed --check [--embedder openai gemini kure]. 모델마다 ① 패키지 버전 ② 짧은 문장 임베딩 성공(인증·로딩, 오류면 401/429/네트워크를 구분해 출력) ③ 차원(1,536 / 1,536 / 1,024) ④ 길이 1 확인 ⑤ "종이가 끼었어요"와 "용지 걸림 해결"의 유사도가 "무선 LAN 설정"보다 높은지 ⑥ 같은 문장 두 번의 코사인(0.999 이상) ⑦ 호출 시간을 표로 출력합니다. 키 값은 출력하지 않습니다.
 - 캐시: data/.indexes/jb/emb_{모델}_{청킹}.npy와 같은 이름의 .json(chunk_id 순서, 모델, 차원, 청크 파일 SHA-256, 만든 시각). 청크 파일 해시가 같으면 다시 임베딩하지 않습니다.
 
 [retrieve.py] VectorRetriever: 정규화한 벡터의 내적(코사인)으로 정확 검색, 모델 마스크 적용.
 
-[compare_retrieval.py] --retriever vector, --embedder openai kure 추가.
+[compare_retrieval.py] --retriever vector, --embedder openai gemini kure 추가.
 
 [실행]
-1. D·D′·B를 두 임베딩으로 색인하고, 걸린 시간과 OpenAI 토큰·예상 비용을 기록합니다.
+0. embed --check로 세 모델의 연결 상태를 먼저 확인하고 표를 결과 요약에 붙입니다. 실패한 모델은 이유를 적고 나머지로 진행합니다.
+1. D·D′·B를 연결된 임베딩으로 모두 색인하고, 걸린 시간과 API 토큰·예상 비용을 기록합니다(단가는 실행 시점 공식 가격표 기준으로 적고 출처를 남김).
+1-1. Gemini는 기본 청킹 하나에서 접두어를 붙인 경우와 embed_text만 넣은 경우를 비교합니다.
 2. 두 질문셋, 필터 on/off로 vector를 bm25와 비교합니다.
 3. E1 재확인: 기본 청킹 하나에서 embed_text 대신 text를 임베딩한 경우를 비교합니다.
 4. N04·N01·E07·E04·Q08의 bm25 대 vector 순위를 따로 표로 냅니다.
@@ -293,7 +298,7 @@ docs/jb-stage3-retrieval-tasks.md의 Stage 3 - Step 0~7이 완료 기준대로 �
 - 공통: 바뀐 파일이 pipelines/jb/ 안에만 있는지, main.py 변경 없음, requirements.txt에 2·3단계 패키지, 깨끗한 체크아웃에서 parse → chunk → build가 되는지
 - Step 0: D′ 결정성, 조건 분리 검사 건수, D 기본 동작 불변
 - Step 1: 문항 수·유형 비율, 신규 문항 gold 쪽 PDF 대조(표본 10개 이상), 베끼기 0
-- Step 2~4: compare_retrieval의 bm25가 compare_chunks와 같은지, 임베딩 캐시 무효화(청크 해시) 동작, RRF 구현을 손으로 계산한 예 1개와 대조, 청킹 판정이 3절 규칙대로인지
+- Step 2~4: compare_retrieval의 bm25가 compare_chunks와 같은지, embed --check 재실행 결과(모델별 차원·정규화·유사도), Gemini 문서·질문 접두어가 지시대로인지, 임베딩 캐시 무효화(청크 해시) 동작, RRF 구현을 손으로 계산한 예 1개와 대조, 청킹 판정이 3절 규칙대로인지
 - Step 5: API 규격(빈 answer 0, evidence 5개 이하·정수 pdf_page, retrieved_chunk_ids 20개 이하, 64KB), 거절 혼동표 재계산, 범위 밖 모델 질문 처리, 색인 실패 시 이전 색인 유지, 로그 형식
 - Step 6: A/B/C 수치 재실행 일치, 지연표
 - Step 7: summary 수치 = compare_retrieval.md, 재현 확인
