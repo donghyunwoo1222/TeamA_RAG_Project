@@ -11,6 +11,7 @@
 !/artifacts/chunk_samples.py
 !/artifacts/compare_e1.py
 !/artifacts/check_condition_split.py
+!/artifacts/compare_retrieval.py
 !/artifacts/stage1_review.md
 /.venv/
 __pycache__/
