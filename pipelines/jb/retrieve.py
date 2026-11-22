@@ -6,6 +6,7 @@ Design: docs/jb-stage3-retrieval-tasks.md section 4.
 - question_models(question)               target model codes of a question (+ out-of-scope codes)
 - model_mask(chunks, models)              model filter (None = filter off)
 - BM25Retriever                           BM25Okapi over `embed_text`, stage-2 tokenizer
+- VectorRetriever                         exact cosine search over normalised vectors (embed.py)
 - to_evidence(ranked, chunks, parents)    parent-level evidence + retrieved_chunk_ids
 - new_record / add_stage                  per-question retrieval log record (JSONL line)
 
@@ -144,6 +145,52 @@ class BM25Retriever:
         scores = self.bm25.get_scores(tokens)
         ranked = [(i, float(s)) for i, s in enumerate(scores) if s > 0 and (mask is None or mask[i])]
         ranked.sort(key=lambda item: (-item[1], item[0]))
+        return ranked[:k]
+
+
+# ---------------------------------------------------------------- vector
+
+class VectorRetriever:
+    """Exact cosine search: dot product of L2-normalised chunk vectors and the query vector.
+
+    `matrix` is (n_chunks, dim) in chunk order (embed.load_or_build), `embedder` embeds the
+    query. search() takes the query text, or a precomputed vector via `query_vector`, and
+    returns [(chunk_index, cosine)] sorted by score then index, only chunks allowed by `mask`.
+    """
+
+    name = "vector"
+
+    def __init__(self, matrix, embedder=None):
+        import numpy as np
+
+        self.np = np
+        matrix = np.asarray(matrix, dtype=np.float32)
+        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+        self.matrix = matrix / np.maximum(norms, 1e-12)
+        self.embedder = embedder
+        self.size = len(matrix)
+
+    def search(self, query, mask=None, k=10, query_vector=None):
+        np = self.np
+        if query_vector is None:
+            query_vector = self.embedder.embed_query(query)
+        q = np.asarray(query_vector, dtype=np.float32)
+        q = q / max(float(np.linalg.norm(q)), 1e-12)
+        scores = self.matrix @ q
+        if mask is not None:
+            allowed = np.flatnonzero(np.asarray(mask, dtype=bool))
+        else:
+            allowed = np.arange(self.size)
+        if allowed.size == 0:
+            return []
+        sub = scores[allowed]
+        if sub.size > k:
+            top = np.argpartition(-sub, k - 1)[:k]
+            # include ties with the k-th score so the (score, index) order is deterministic
+            top = np.flatnonzero(sub >= sub[top].min())
+        else:
+            top = np.arange(sub.size)
+        ranked = sorted(((int(allowed[i]), float(sub[i])) for i in top), key=lambda item: (-item[1], item[0]))
         return ranked[:k]
 
 

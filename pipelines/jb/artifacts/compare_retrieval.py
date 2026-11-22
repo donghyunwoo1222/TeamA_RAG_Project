@@ -19,7 +19,13 @@ Usage (repository root):
         --chunks pipelines/jb/artifacts/chunks_D.jsonl pipelines/jb/artifacts/chunks_B.jsonl \\
         --parents pipelines/jb/artifacts/chunks_B.jsonl \\
         --questions pipelines/jb/artifacts/jb_questions.jsonl pipelines/jb/artifacts/jb_eval.jsonl \\
-        --retriever bm25 --model-filter on off --log pipelines/jb/artifacts/compare_retrieval.jsonl
+        --retriever bm25 vector --embedder openai kure --model-filter on off \\
+        --log pipelines/jb/artifacts/compare_retrieval.jsonl
+
+--retriever vector: chunk vectors come from pipelines/jb/embed.py (cache under data/.indexes/jb/,
+rebuilt only when the chunk file hash changes). --text-field text embeds `text` instead of
+`embed_text` (E1 re-check; vector labels get a "[text]" suffix). --focus lists the question ids
+of the separate bm25 vs vector rank table.
 
 --parents: one file for every chunk file, or one per chunk file ("-" = none, the chunk file is
 its own parent). Default artifacts/chunks_B.jsonl.
@@ -36,6 +42,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import compare_parse as cp  # noqa: E402  (also puts the repository root on sys.path)
+from pipelines.jb import embed as emb  # noqa: E402
 from pipelines.jb import retrieve as rt  # noqa: E402
 
 ROOT = cp.ROOT
@@ -45,10 +52,31 @@ CANDIDATES = 50  # candidates kept per stage (log, evidence, retrieved_chunk_ids
 DEFAULT_OUT = HERE / "compare_retrieval.md"
 DEFAULT_PARENTS = HERE / "chunks_B.jsonl"
 DEFAULT_QUESTIONS = [HERE / "jb_questions.jsonl", HERE / "jb_eval.jsonl"]
-RETRIEVERS = ("bm25",)
+RETRIEVERS = ("bm25", "vector")
+FOCUS = ["N04", "N01", "E07", "E04", "Q08"]
 
 fmt = cp.fmt
 table = cp.table
+
+
+class QueryCache:
+    """Query vectors per embedder. The first call for a text is a real, timed embed_query call;
+    later variants (other chunk files, filter on/off) reuse the vector and that first time."""
+
+    def __init__(self, embedder):
+        self.embedder = embedder
+        self.store = {}
+        self.tokens = 0
+
+    def get(self, text):
+        if text not in self.store:
+            vector, seconds = rt.timed(self.embedder.embed_query, text)
+            self.store[text] = (vector, seconds)
+            self.tokens += int(getattr(self.embedder, "last_tokens", 0) or 0)
+        return self.store[text]
+
+    def times_ms(self):
+        return [s * 1000 for _, s in self.store.values()]
 
 
 def percentile(values, p):
@@ -77,12 +105,17 @@ def make_retriever(name, chunks, tokenizer):
 
 # ---------------------------------------------------------------- evaluation
 
-def evaluate(retriever, chunks, parents, questions, use_filter, meta, log):
+def evaluate(retriever, chunks, parents, questions, use_filter, meta, log, qcache=None):
     rows = []
     for q in questions:
         targets, others = rt.question_models(q["question"])
         mask = rt.model_mask(chunks, targets) if use_filter else None
-        ranked, seconds = rt.timed(retriever.search, q["question"], mask, CANDIDATES)
+        embed_seconds = None
+        if qcache is not None:
+            qvec, embed_seconds = qcache.get(q["question"])
+            ranked, seconds = rt.timed(retriever.search, q["question"], mask, CANDIDATES, query_vector=qvec)
+        else:
+            ranked, seconds = rt.timed(retriever.search, q["question"], mask, CANDIDATES)
         gold = q.get("gold") or []
         top = ranked[:MRR_K]
         rank = next((r for r, (i, _) in enumerate(top, 1) if cp.is_hit(unit(chunks[i]), gold)), None)
@@ -105,6 +138,7 @@ def evaluate(retriever, chunks, parents, questions, use_filter, meta, log):
             "evidence_rank": next((r for r, e in enumerate(evidence, 1) if evidence_hit([e], gold)), None),
             "evidence_tokens": sum(int(parents[e["parent_chunk_id"]].get("tokens") or 0) for e in evidence),
             "seconds": seconds,
+            "embed_seconds": embed_seconds,
         }
         rows.append(row)
         if log is not None:
@@ -113,7 +147,10 @@ def evaluate(retriever, chunks, parents, questions, use_filter, meta, log):
                 question_id=q["id"], **meta, models=sorted(targets), out_of_scope_models=sorted(others),
                 filter_applied=mask is not None,
             )
-            rt.add_stage(record, meta["retriever"], ranked, chunks, seconds)
+            stage = "vector" if meta["retriever"].startswith("vector") else meta["retriever"]
+            rt.add_stage(record, stage, ranked, chunks, seconds)
+            if embed_seconds is not None:
+                record["timings_ms"]["embed_query"] = round(embed_seconds * 1000, 3)
             record.update({
                 "evidence": evidence, "retrieved_chunk_ids": retrieved, "gold": gold,
                 "first_hit_rank": rank, "evidence_hit_rank": row["evidence_rank"],
@@ -132,6 +169,9 @@ def summarize(rows):
         "ms_median": statistics.median(times) if times else None,
         "ms_p95": percentile(times, 95),
     })
+    embed = [r["embed_seconds"] * 1000 for r in rows if r.get("embed_seconds") is not None]
+    s["embed_ms_median"] = statistics.median(embed) if embed else None
+    s["embed_ms_p95"] = percentile(embed, 95)
     return s
 
 
@@ -145,13 +185,15 @@ def report_set(name, questions, variants):
     out = [f"## 질문셋 `{name}` ({len(questions)}개, 답 있음 {sum(answerable(q) for q in questions)}개)", ""]
     out += ["### 요약", ""]
     header = ["청크", "검색기", "필터", "단위 수", "Hit@1", f"Hit@{TOP_K}", "MRR", f"Evidence@{TOP_K}",
-              f"Model@{TOP_K}", f"부모 토큰@{TOP_K}", "Ans top1", "NoAns top1", "검색 ms 중앙값", "P95"]
+              f"Model@{TOP_K}", f"부모 토큰@{TOP_K}", "Ans top1", "NoAns top1", "검색 ms 중앙값", "P95",
+              "질문 임베딩 ms 중앙값", "P95"]
     rows = []
     for v in variants:
         s = v["summary"]
         rows.append([v["name"], v["retriever"], v["filter"], v["units"], fmt(s["hit1"]), fmt(s["hit5"]),
                      fmt(s["mrr"]), fmt(s["evidence5"]), fmt(s["model5"]), f"{s['evidence_tokens']:,.0f}",
-                     fmt(s["ans_top1"]), fmt(s["noans_top1"]), fmt(s["ms_median"], 1), fmt(s["ms_p95"], 1)])
+                     fmt(s["ans_top1"]), fmt(s["noans_top1"]), fmt(s["ms_median"], 1), fmt(s["ms_p95"], 1),
+                     fmt(s["embed_ms_median"], 1), fmt(s["embed_ms_p95"], 1)])
     out += table(header, rows)
 
     types = list(dict.fromkeys(q.get("type", "") for q in questions if answerable(q)))
@@ -183,14 +225,72 @@ def report_set(name, questions, variants):
     return out + [""]
 
 
-def report(sets, args, notes):
+def cell(r):
+    return f"{r['rank'] or '-'} · {r['evidence_rank'] or '-'}" if r["answerable"] else f"({r['top1_score']:.2f})"
+
+
+def report_focus(sets, focus):
+    """bm25 vs vector ranks of the focus questions, one table per filter mode."""
+    out = []
+    found = [(name, q, i, variants) for name, questions, variants in sets
+             for i, q in enumerate(questions) if q["id"] in focus]
+    found.sort(key=lambda item: focus.index(item[1]["id"]))
+    if not found:
+        return out
+    variants = found[0][3]
+    for mode in dict.fromkeys(v["filter"] for v in variants):
+        cols = [j for j, v in enumerate(variants) if v["filter"] == mode]
+        out += [f"## 대표 질문 bm25 대 vector (필터 {mode}, 첫 적중 순위 · 근거 적중 순위)", ""]
+        header = ["질문", "질문셋", "유형", "질문 내용"] + [f"{variants[j]['name']} {variants[j]['retriever']}" for j in cols]
+        rows = []
+        for name, q, i, vs in found:
+            text = q["question"] if len(q["question"]) <= 40 else q["question"][:40] + "…"
+            rows.append([q["id"], name, q.get("type", ""), text] + [cell(vs[j]["rows"][i]) for j in cols])
+        out += table(header, rows) + [""]
+    return out
+
+
+def report_cost(index_info, qcaches):
+    out = ["## 색인 비용 (청크 임베딩)", ""]
+    header = ["모델", "청킹", "색인 텍스트", "청크 수", "차원", "장치", "임베딩 시간 s", "API 토큰", "예상 비용 USD", "캐시"]
+    rows = [[m["model"], m["chunking"], m["text_field"], m["count"], m["dim"], m.get("device", "-"),
+             f"{m['build_seconds']:.1f}", f"{m['tokens']:,}" if m.get("tokens") is not None else "-",
+             f"{m['cost_usd']:.4f}" if m.get("cost_usd") is not None else "-",
+             "이번 실행에서 생성" if built else f"재사용({m['created_at']} 생성)"] for m, built in index_info]
+    out += table(header, rows)
+    out += ["", "임베딩 시간·토큰·비용은 캐시를 만든 실행의 값(.json 메타)입니다. 비용은 text-embedding-3-small "
+            f"${emb.OPENAI_USD_PER_1M} / 1M 토큰, gemini-embedding-2 ${emb.GEMINI_USD_PER_1M} / 1M 토큰(텍스트 입력, "
+            "구글 공식 표가 아니라 집계 사이트 값)으로 계산했습니다. 토큰은 API가 돌려준 값입니다. "
+            "KURE-v1은 로컬 실행이라 API 비용이 없습니다.", ""]
+    if qcaches:
+        out += ["## 질문 임베딩 시간 (질문마다 첫 호출 1회, 두 질문셋 합계)", ""]
+        header = ["모델", "질문 수", "중앙값 ms", "P95 ms", "최대 ms", "API 토큰"]
+        rows = []
+        for key, qc in qcaches.items():
+            times = qc.times_ms()
+            tokens = qc.tokens if qc.embedder.usd_per_1m is not None else None
+            rows.append([qc.embedder.name, len(times), fmt(statistics.median(times) if times else None, 1),
+                         fmt(percentile(times, 95), 1), fmt(max(times) if times else None, 1),
+                         f"{tokens:,}" if tokens is not None else "-"])
+        out += table(header, rows) + [""]
+    return out
+
+
+def report(sets, args, notes, index_info=(), qcaches=None):
     out = [
         "# 검색 구성 비교",
         "",
         f"- 실행: {datetime.now():%Y-%m-%d %H:%M}",
         "- 입력: " + ", ".join(f"`{c.name}` (부모 `{p.name if p else '자기 자신'}`)" for c, p in args.pairs),
-        "- 색인 텍스트: `embed_text`",
+        f"- 색인 텍스트: bm25 `embed_text`, vector `{args.text_field}`",
         "- bm25: BM25Okapi + kiwipiepy NN*·VV*·VA*·SL·SN, 모델 코드는 한 토큰, 질의 확장 없음(retrieve.BM25Retriever)",
+        "- vector: 정규화한 벡터의 내적(코사인) 정확 검색(retrieve.VectorRetriever), 필터는 bm25와 같은 마스크. "
+        "vector-openai = text-embedding-3-small(1,536), vector-kure = nlpai-lab/KURE-v1(1,024): 접두어 없음. "
+        "vector-gemini = gemini-embedding-2(1,536으로 줄여 받고 다시 정규화), task_type 없이 접두어 사용: "
+        "문서 `title: {절 경로} | text: {본문}`(embed_text 머리말 줄을 title로), 질문 `task: search result | query: {질문}`. "
+        "vector-gemini-raw = 같은 모델에 접두어 없이 원문 그대로",
+        "- vector의 검색 ms는 질문 벡터가 있는 상태의 내적+마스크+정렬 시간. 질문 임베딩 ms는 질문마다 처음 한 번 실제로 호출한 시간"
+        "(다른 청킹·필터 변형은 같은 벡터와 같은 시간을 재사용)",
         "- 필터 on: 질문 속 대상 모델 10개 중 하나라도 `applicable_models`에 있는 청크만. 대상 모델이 없으면(범위 밖 코드만 있어도) 필터 없음. 다중 모델은 합집합 필터 한 번",
         f"- Hit·MRR: 작은 청크 자신의 쪽 범위로 판정(compare_chunks.py와 같음), MRR은 상위 {MRR_K}개",
         f"- Evidence@{TOP_K}: 작은 청크를 parent_chunk_id로 중복 제거한 상위 {TOP_K}개 부모의 쪽 범위에 gold가 있는 비율. 부모 토큰@{TOP_K}은 그 부모들의 `tokens` 합 평균",
@@ -201,6 +301,10 @@ def report(sets, args, notes):
         out.append(f"- 질문별 기록: `{args.log.name}`")
     out += [f"- 참고: {note}" for note in notes]
     out.append("")
+    if index_info or qcaches:
+        out += report_cost(index_info, qcaches)
+    if args.focus:
+        out += report_focus(sets, args.focus)
     for name, questions, variants in sets:
         out += report_set(name, questions, variants)
     return "\n".join(out) + "\n"
@@ -215,9 +319,16 @@ def parse_args(argv=None):
                         help='parent file for all chunk files, or one per chunk file ("-" = none)')
     parser.add_argument("--questions", type=Path, nargs="+", default=DEFAULT_QUESTIONS)
     parser.add_argument("--retriever", nargs="+", choices=RETRIEVERS, default=["bm25"])
+    parser.add_argument("--embedder", nargs="+", choices=emb.EMBEDDERS + emb.EXTRA_EMBEDDERS,
+                        default=list(emb.EMBEDDERS),
+                        help="embedding backends for --retriever vector")
+    parser.add_argument("--text-field", choices=("embed_text", "text"), default="embed_text",
+                        help="chunk field embedded for vector (bm25 always uses embed_text)")
+    parser.add_argument("--focus", nargs="*", default=FOCUS, help="question ids for the bm25 vs vector table")
     parser.add_argument("--model-filter", nargs="+", choices=("on", "off"), default=["on", "off"])
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--log", type=Path, help="per-question JSONL log")
+    parser.add_argument("--quiet", action="store_true", help="do not echo the report to stdout")
     args = parser.parse_args(argv)
     if len(args.parents) not in (1, len(args.chunks)):
         parser.error("--parents takes one file or one per --chunks file")
@@ -239,13 +350,37 @@ def main(argv=None):
         if tokenizer is None:
             raise SystemExit(f"bm25 unavailable: {reason}")
 
-    indexes = []  # (name, retriever name, chunks, parents, retriever)
+    embedders = {}  # key -> embedder
+    if "vector" in retrievers:
+        for key in dict.fromkeys(args.embedder):
+            embedder, reason = emb.make_embedder(key)
+            if embedder is None:
+                print(f"skip embedder {key}: {reason}")
+                notes.append(f"임베딩 `{key}` 건너뜀: {reason}")
+            else:
+                embedders[key] = embedder
+    qcaches = {key: QueryCache(e) for key, e in embedders.items()}
+    suffix = "" if args.text_field == "embed_text" else f"[{args.text_field}]"
+
+    indexes = []  # (name, retriever label, chunks, parents, retriever, query cache)
+    index_info = []  # (cache meta, built in this run)
     for chunks_path, parents_path in args.pairs:
         chunks, parents = rt.load_chunks(chunks_path, parents_path)
         n_parents = len({rt.parent_of(c, parents)["chunk_id"] for c in chunks})
         print(f"{chunks_path.name}: {len(chunks)} chunks, {n_parents} parents")
         for name in retrievers:
-            indexes.append((chunks_path.stem, name, chunks, parents, make_retriever(name, chunks, tokenizer)))
+            if name != "vector":
+                indexes.append((chunks_path.stem, name, chunks, parents, make_retriever(name, chunks, tokenizer), None))
+                continue
+            chunking = chunks_path.stem.removeprefix("chunks_") + ("" if not suffix else f"-{args.text_field}")
+            for key, embedder in embedders.items():
+                matrix, meta, built = emb.load_or_build(embedder, chunks, chunks_path, chunking, args.text_field)
+                state = "built" if built else "cache"
+                cost = f", {meta['tokens']:,} tokens, ${meta['cost_usd']:.4f}" if meta.get("tokens") is not None else ""
+                print(f"  {key} {chunking}: {state}, {meta['build_seconds']:.1f}s{cost}")
+                index_info.append((meta, built))
+                indexes.append((chunks_path.stem, f"vector-{key}{suffix}", chunks, parents,
+                                rt.VectorRetriever(matrix, embedder), qcaches[key]))
 
     log = None
     if args.log:
@@ -259,10 +394,10 @@ def main(argv=None):
             if out_of_scope:
                 notes.append(f"`{qpath.name}` 범위 밖 모델 코드가 있는 질문: {', '.join(out_of_scope)}")
             variants = []
-            for name, rname, chunks, parents, retriever in indexes:
+            for name, rname, chunks, parents, retriever, qcache in indexes:
                 for mode in filters:
                     meta = {"question_set": qpath.name, "name": name, "retriever": rname, "filter": mode}
-                    rows = evaluate(retriever, chunks, parents, questions, mode == "on", meta, log)
+                    rows = evaluate(retriever, chunks, parents, questions, mode == "on", meta, log, qcache)
                     variants.append({"name": name, "retriever": rname, "filter": mode, "units": len(chunks),
                                      "rows": rows, "summary": summarize(rows)})
             sets.append((qpath.name, questions, variants))
@@ -270,8 +405,9 @@ def main(argv=None):
         if log is not None:
             log.close()
 
-    text = report(sets, args, notes)
-    print(text)
+    text = report(sets, args, notes, index_info, qcaches)
+    if not args.quiet:
+        print(text)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(text, encoding="utf-8")
     print(f"saved {args.out}")
