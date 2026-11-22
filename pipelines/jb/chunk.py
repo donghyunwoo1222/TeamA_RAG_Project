@@ -1,14 +1,14 @@
 """Turn section blocks (blocks.jsonl) into retrieval chunks (chunks_{strategy}.jsonl).
 
 Usage (repository root):
-    .\\.venv\\Scripts\\python.exe -m pipelines.jb.chunk                 # default D -> artifacts/chunks.jsonl
+    .\\.venv\\Scripts\\python.exe -m pipelines.jb.chunk                 # default Dp (D′) -> artifacts/chunks.jsonl
     .\\.venv\\Scripts\\python.exe -m pipelines.jb.chunk --strategy B    # -> artifacts/chunks_B.jsonl
 
 Options (defaults first):
     --blocks       artifacts/blocks.jsonl       stage-1 blocks
     --tables-from  artifacts/blocks_e2.jsonl    blocks whose e2 text holds a Markdown table take
                                                 their text from here (same block_id); "" disables
-    --strategy     (omitted) D, written to artifacts/chunks.jsonl (stage-2 default)
+    --strategy     (omitted) Dp (D′), written to artifacts/chunks.jsonl (stage-3 Step-4 default)
                    A   one block = one chunk (whole); blocks over --max-tokens are cut at
                        paragraph (line) boundaries and every later piece starts with the section
                        title (paragraph)
@@ -72,8 +72,10 @@ SOURCES = {
 }
 
 STRATEGIES = ("A", "B", "D", "Dp")  # Dp = D′: D with the table-split fixes (split_parent_d)
-# Stage-2 default (artifacts/stage2_summary.md): D, small chunks for search + B parents for answers.
-DEFAULT_STRATEGY = "D"
+# Stage-3 Step-4 default (artifacts/stage3_step4_summary.md): D′ (Dp), small chunks for search + B
+# parents for answers. Hybrid MRR D 0.766 / D′ 0.755 / B 0.738: B not ahead, D vs D′ within 0.02, and
+# the fixed tie rule (docs/jb-stage3-retrieval-tasks.md section 3, B -> D′ -> D) picks D′.
+DEFAULT_STRATEGY = "Dp"
 DEFAULT_OUT = ARTIFACTS / "chunks.jsonl"
 SPLIT_METHODS = ("whole", "merged", "heading", "step", "table_row", "error_row", "paragraph", "small")
 SHORT_CHARS = 70
@@ -1178,7 +1180,7 @@ def main(argv=None):
     parser.add_argument("--blocks", default=str(DEFAULT_BLOCKS))
     parser.add_argument("--tables-from", default=str(DEFAULT_TABLES))
     parser.add_argument("--strategy", choices=STRATEGIES,
-                        help=f"default {DEFAULT_STRATEGY} (stage-2 choice), written to artifacts/chunks.jsonl")
+                        help=f"default {DEFAULT_STRATEGY} (stage-3 Step-4 choice), written to artifacts/chunks.jsonl")
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--target-tokens", type=int, default=800)
     parser.add_argument("--page-range", choices=("piece", "block"),

@@ -12,7 +12,14 @@ Added here:
 
 Model filter (on): retrieve.question_models keeps only the 10 target models; a question with no
 target code (none printed, or only out-of-scope codes such as MFC-L2750DW) is searched
-unfiltered. Multi-model questions use one union filter (per-model RRF comes with Step 4).
+unfiltered. bm25 / vector use one union filter for multi-model questions; hybrid follows
+--multi-model (per_model = one search per model fused with RRF + per-model evidence guarantee,
+union = one union-filter search; retrieve.search_question).
+
+--retriever hybrid: retrieve.HybridRetriever (BM25 + vector of each --embedder, RRF). Grid over
+--k-rrf, --hybrid-candidates, --weights (BM25:Vector) and --multi-model; non-default settings are
+added to the label, e.g. "hybrid-gemini k20 c50 w1:2 [union]". --only-multi keeps only questions
+with two or more target models.
 
 Usage (repository root):
     .venv/Scripts/python.exe pipelines/jb/artifacts/compare_retrieval.py \\
@@ -52,7 +59,7 @@ CANDIDATES = 50  # candidates kept per stage (log, evidence, retrieved_chunk_ids
 DEFAULT_OUT = HERE / "compare_retrieval.md"
 DEFAULT_PARENTS = HERE / "chunks_B.jsonl"
 DEFAULT_QUESTIONS = [HERE / "jb_questions.jsonl", HERE / "jb_eval.jsonl"]
-RETRIEVERS = ("bm25", "vector")
+RETRIEVERS = ("bm25", "vector", "hybrid")
 FOCUS = ["N04", "N01", "E07", "E04", "Q08"]
 
 fmt = cp.fmt
@@ -103,15 +110,34 @@ def make_retriever(name, chunks, tokenizer):
     raise ValueError(name)
 
 
+def hybrid_suffix(k_rrf, candidates, weights, multi_model):
+    parts = []
+    if k_rrf != rt.HYBRID_K_RRF:
+        parts.append(f"k{k_rrf}")
+    if candidates != rt.HYBRID_CANDIDATES:
+        parts.append(f"c{candidates}")
+    if tuple(weights) != tuple(rt.HYBRID_WEIGHTS):
+        parts.append(f"w{weights[0]}:{weights[1]}")
+    text = (" " + " ".join(parts)) if parts else ""
+    return text + (" [union]" if multi_model == "union" else "")
+
+
 # ---------------------------------------------------------------- evaluation
 
-def evaluate(retriever, chunks, parents, questions, use_filter, meta, log, qcache=None):
+def evaluate(retriever, chunks, parents, questions, use_filter, meta, log, qcache=None, multi_model="per_model"):
     rows = []
+    hybrid = isinstance(retriever, rt.HybridRetriever)
     for q in questions:
         targets, others = rt.question_models(q["question"])
         mask = rt.model_mask(chunks, targets) if use_filter else None
         embed_seconds = None
-        if qcache is not None:
+        detail = None
+        if hybrid:
+            qvec, embed_seconds = qcache.get(q["question"])
+            detail = {}
+            ranked, seconds = rt.timed(rt.search_question, retriever, q["question"], chunks, parents,
+                                       targets if use_filter else None, CANDIDATES, qvec, multi_model, detail)
+        elif qcache is not None:
             qvec, embed_seconds = qcache.get(q["question"])
             ranked, seconds = rt.timed(retriever.search, q["question"], mask, CANDIDATES, query_vector=qvec)
         else:
@@ -147,8 +173,13 @@ def evaluate(retriever, chunks, parents, questions, use_filter, meta, log, qcach
                 question_id=q["id"], **meta, models=sorted(targets), out_of_scope_models=sorted(others),
                 filter_applied=mask is not None,
             )
-            stage = "vector" if meta["retriever"].startswith("vector") else meta["retriever"]
-            rt.add_stage(record, stage, ranked, chunks, seconds)
+            if hybrid:
+                record["hybrid_config"] = {**retriever.config(), "multi_model": multi_model}
+                rt.add_hybrid_detail(record, detail, chunks, keep=CANDIDATES)
+                record["timings_ms"]["search_total"] = round(seconds * 1000, 3)
+            else:
+                stage = "vector" if meta["retriever"].startswith("vector") else meta["retriever"]
+                rt.add_stage(record, stage, ranked, chunks, seconds)
             if embed_seconds is not None:
                 record["timings_ms"]["embed_query"] = round(embed_seconds * 1000, 3)
             record.update({
@@ -289,6 +320,10 @@ def report(sets, args, notes, index_info=(), qcaches=None):
         "vector-gemini = gemini-embedding-2(1,536으로 줄여 받고 다시 정규화), task_type 없이 접두어 사용: "
         "문서 `title: {절 경로} | text: {본문}`(embed_text 머리말 줄을 title로), 질문 `task: search result | query: {질문}`. "
         "vector-gemini-raw = 같은 모델에 접두어 없이 원문 그대로",
+        "- hybrid: BM25와 vector 각각 상위 c개 후보를 가중 RRF(score = Σ w / (k + rank))로 합침(retrieve.HybridRetriever). "
+        f"기본 k={rt.HYBRID_K_RRF}, c={rt.HYBRID_CANDIDATES}, BM25:Vector={rt.HYBRID_WEIGHTS[0]}:{rt.HYBRID_WEIGHTS[1]}. "
+        "다중 모델 질문은 per_model(모델별 hybrid 검색 → RRF → 모델마다 상위 5개 부모 안에 근거 1개 이상 보장)이 기본, "
+        "[union]은 합집합 필터 한 번 검색. hybrid 검색 ms는 BM25+vector+RRF(질문 임베딩 제외)",
         "- vector의 검색 ms는 질문 벡터가 있는 상태의 내적+마스크+정렬 시간. 질문 임베딩 ms는 질문마다 처음 한 번 실제로 호출한 시간"
         "(다른 청킹·필터 변형은 같은 벡터와 같은 시간을 재사용)",
         "- 필터 on: 질문 속 대상 모델 10개 중 하나라도 `applicable_models`에 있는 청크만. 대상 모델이 없으면(범위 밖 코드만 있어도) 필터 없음. 다중 모델은 합집합 필터 한 번",
@@ -325,6 +360,12 @@ def parse_args(argv=None):
     parser.add_argument("--text-field", choices=("embed_text", "text"), default="embed_text",
                         help="chunk field embedded for vector (bm25 always uses embed_text)")
     parser.add_argument("--focus", nargs="*", default=FOCUS, help="question ids for the bm25 vs vector table")
+    parser.add_argument("--k-rrf", type=int, nargs="+", default=[rt.HYBRID_K_RRF])
+    parser.add_argument("--hybrid-candidates", type=int, nargs="+", default=[rt.HYBRID_CANDIDATES])
+    parser.add_argument("--weights", nargs="+", default=[f"{rt.HYBRID_WEIGHTS[0]}:{rt.HYBRID_WEIGHTS[1]}"],
+                        help="BM25:Vector RRF weights, e.g. 1:1 1:2 2:1")
+    parser.add_argument("--multi-model", nargs="+", choices=rt.MULTI_MODEL_MODES, default=["per_model"])
+    parser.add_argument("--only-multi", action="store_true", help="only questions with 2+ target models")
     parser.add_argument("--model-filter", nargs="+", choices=("on", "off"), default=["on", "off"])
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--log", type=Path, help="per-question JSONL log")
@@ -345,13 +386,13 @@ def main(argv=None):
     notes = []
 
     tokenizer = None
-    if "bm25" in retrievers:
+    if "bm25" in retrievers or "hybrid" in retrievers:
         tokenizer, reason = rt.make_bm25_tokenizer()
         if tokenizer is None:
             raise SystemExit(f"bm25 unavailable: {reason}")
 
     embedders = {}  # key -> embedder
-    if "vector" in retrievers:
+    if "vector" in retrievers or "hybrid" in retrievers:
         for key in dict.fromkeys(args.embedder):
             embedder, reason = emb.make_embedder(key)
             if embedder is None:
@@ -362,16 +403,17 @@ def main(argv=None):
     qcaches = {key: QueryCache(e) for key, e in embedders.items()}
     suffix = "" if args.text_field == "embed_text" else f"[{args.text_field}]"
 
-    indexes = []  # (name, retriever label, chunks, parents, retriever, query cache)
+    indexes = []  # (name, retriever label, chunks, parents, retriever, query cache, multi_model)
+    grid = [(k, c, tuple(int(x) for x in w.split(":")), mm) for k in args.k_rrf for c in args.hybrid_candidates
+            for w in args.weights for mm in args.multi_model]
     index_info = []  # (cache meta, built in this run)
     for chunks_path, parents_path in args.pairs:
         chunks, parents = rt.load_chunks(chunks_path, parents_path)
         n_parents = len({rt.parent_of(c, parents)["chunk_id"] for c in chunks})
         print(f"{chunks_path.name}: {len(chunks)} chunks, {n_parents} parents")
-        for name in retrievers:
-            if name != "vector":
-                indexes.append((chunks_path.stem, name, chunks, parents, make_retriever(name, chunks, tokenizer), None))
-                continue
+        bm25 = make_retriever("bm25", chunks, tokenizer) if tokenizer is not None else None
+        vectors = {}
+        if embedders:
             chunking = chunks_path.stem.removeprefix("chunks_") + ("" if not suffix else f"-{args.text_field}")
             for key, embedder in embedders.items():
                 matrix, meta, built = emb.load_or_build(embedder, chunks, chunks_path, chunking, args.text_field)
@@ -379,8 +421,19 @@ def main(argv=None):
                 cost = f", {meta['tokens']:,} tokens, ${meta['cost_usd']:.4f}" if meta.get("tokens") is not None else ""
                 print(f"  {key} {chunking}: {state}, {meta['build_seconds']:.1f}s{cost}")
                 index_info.append((meta, built))
-                indexes.append((chunks_path.stem, f"vector-{key}{suffix}", chunks, parents,
-                                rt.VectorRetriever(matrix, embedder), qcaches[key]))
+                vectors[key] = rt.VectorRetriever(matrix, embedder)
+        for name in retrievers:
+            if name == "bm25":
+                indexes.append((chunks_path.stem, name, chunks, parents, bm25, None, None))
+            elif name == "vector":
+                for key, vector in vectors.items():
+                    indexes.append((chunks_path.stem, f"vector-{key}{suffix}", chunks, parents, vector, qcaches[key], None))
+            else:
+                for key, vector in vectors.items():
+                    for k_rrf, cand, weights, mm in grid:
+                        label = f"hybrid-{key}{suffix}" + hybrid_suffix(k_rrf, cand, weights, mm)
+                        retriever = rt.HybridRetriever(bm25, vector, k_rrf=k_rrf, candidates=cand, weights=weights)
+                        indexes.append((chunks_path.stem, label, chunks, parents, retriever, qcaches[key], mm))
 
     log = None
     if args.log:
@@ -390,14 +443,17 @@ def main(argv=None):
         sets = []
         for qpath in args.questions:
             questions = rt.read_jsonl(qpath)
+            if args.only_multi:
+                questions = [q for q in questions if len(rt.question_models(q["question"])[0]) >= 2]
             out_of_scope = [q["id"] for q in questions if rt.question_models(q["question"])[1]]
             if out_of_scope:
                 notes.append(f"`{qpath.name}` 범위 밖 모델 코드가 있는 질문: {', '.join(out_of_scope)}")
             variants = []
-            for name, rname, chunks, parents, retriever, qcache in indexes:
+            for name, rname, chunks, parents, retriever, qcache, mm in indexes:
                 for mode in filters:
                     meta = {"question_set": qpath.name, "name": name, "retriever": rname, "filter": mode}
-                    rows = evaluate(retriever, chunks, parents, questions, mode == "on", meta, log, qcache)
+                    rows = evaluate(retriever, chunks, parents, questions, mode == "on", meta, log, qcache,
+                                    mm or "per_model")
                     variants.append({"name": name, "retriever": rname, "filter": mode, "units": len(chunks),
                                      "rows": rows, "summary": summarize(rows)})
             sets.append((qpath.name, questions, variants))

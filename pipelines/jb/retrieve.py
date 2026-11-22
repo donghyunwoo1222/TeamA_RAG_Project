@@ -7,6 +7,8 @@ Design: docs/jb-stage3-retrieval-tasks.md section 4.
 - model_mask(chunks, models)              model filter (None = filter off)
 - BM25Retriever                           BM25Okapi over `embed_text`, stage-2 tokenizer
 - VectorRetriever                         exact cosine search over normalised vectors (embed.py)
+- HybridRetriever / rrf                   BM25 + Vector fused with (weighted) RRF, per-stage trace
+- search_question                         model filter + multi-model search (per model, then RRF)
 - to_evidence(ranked, chunks, parents)    parent-level evidence + retrieved_chunk_ids
 - new_record / add_stage                  per-question retrieval log record (JSONL line)
 
@@ -194,6 +196,164 @@ class VectorRetriever:
         return ranked[:k]
 
 
+# ---------------------------------------------------------------- hybrid (RRF)
+
+HYBRID_K_RRF = 60
+HYBRID_CANDIDATES = 50
+HYBRID_WEIGHTS = (1, 1)  # (BM25, Vector)
+MULTI_MODEL_MODES = ("per_model", "union")
+# Step-4 decision (artifacts/stage3_step4_summary.md): gemini-embedding-2, k and candidates kept,
+# BM25:Vector 1:2 (+0.053 MRR on the extended set), multi-model questions searched with one union filter
+# (per-model RRF −0.209 MRR on the 9 multi-model questions). The class defaults above stay the plain 1:1.
+STEP4_HYBRID = {"k_rrf": 60, "candidates": 50, "weights": (1, 2), "multi_model": "union"}
+
+
+def rrf(ranked_lists, k_rrf=HYBRID_K_RRF, weights=None):
+    """Weighted Reciprocal Rank Fusion: score(i) = sum_j w_j / (k_rrf + rank_j(i)), rank from 1.
+
+    `ranked_lists` are [(chunk_index, score)] lists already in rank order. Returns
+    [(chunk_index, rrf_score)] sorted by score, then by the best rank in any list, then index.
+    """
+    weights = weights or (1,) * len(ranked_lists)
+    scores, best = {}, {}
+    for weight, ranked in zip(weights, ranked_lists):
+        for rank, (i, _) in enumerate(ranked, 1):
+            scores[i] = scores.get(i, 0.0) + weight / (k_rrf + rank)
+            best[i] = min(best.get(i, rank), rank)
+    return sorted(scores.items(), key=lambda item: (-item[1], best[item[0]], item[0]))
+
+
+class HybridRetriever:
+    """BM25 + Vector fused with RRF over each retriever's top `candidates`.
+
+    search() returns the fused [(chunk_index, rrf_score)]; with `detail` (a dict) it also fills
+    detail["stages"] = {"bm25": [...], "vector": [...], "hybrid": [...]}, detail["timings"]
+    (seconds per stage) and detail["components"] = {chunk_index: {bm25_rank, bm25_score,
+    vector_rank, vector_score}} for the fused candidates, so every hybrid hit can be traced back
+    to its per-stage rank and score.
+    """
+
+    name = "hybrid"
+
+    def __init__(self, bm25, vector, k_rrf=HYBRID_K_RRF, candidates=HYBRID_CANDIDATES, weights=HYBRID_WEIGHTS):
+        self.bm25 = bm25
+        self.vector = vector
+        self.k_rrf = k_rrf
+        self.candidates = candidates
+        self.weights = tuple(weights)
+
+    def config(self):
+        return {"k_rrf": self.k_rrf, "candidates": self.candidates, "weights": list(self.weights)}
+
+    def search(self, query, mask=None, k=10, query_vector=None, detail=None):
+        bm, t_bm = timed(self.bm25.search, query, mask, self.candidates)
+        if query_vector is None:
+            query_vector, t_emb = timed(self.vector.embedder.embed_query, query)
+        else:
+            t_emb = None
+        ve, t_ve = timed(self.vector.search, query, mask, self.candidates, query_vector=query_vector)
+        fused, t_rrf = timed(rrf, [bm, ve], self.k_rrf, self.weights)
+        if detail is not None:
+            components = {}
+            for stage, ranked in (("bm25", bm), ("vector", ve)):
+                for rank, (i, score) in enumerate(ranked, 1):
+                    components.setdefault(i, {})[f"{stage}_rank"] = rank
+                    components[i][f"{stage}_score"] = score
+            detail.setdefault("stages", {}).update({"bm25": bm, "vector": ve, "hybrid": fused})
+            timings = detail.setdefault("timings", {})
+            for stage, seconds in (("bm25", t_bm), ("embed_query", t_emb), ("vector", t_ve), ("rrf", t_rrf)):
+                if seconds is not None:
+                    timings[stage] = timings.get(stage, 0.0) + seconds
+            detail.setdefault("components", {}).update(components)
+        return fused[:k]
+
+
+def covered_models(parent, chunk, models):
+    return set(models) & (set(parent.get("applicable_models") or ()) | set(chunk.get("applicable_models") or ()))
+
+
+def ensure_model_coverage(ranked, per_model, chunks, parents, models, k=EVIDENCE_K):
+    """Reorder `ranked` so every model in `models` is covered by one of the top-k parents.
+
+    A parent covers a model when the model is in the parent's or its first-appearing small chunk's
+    applicable_models. For a missing model, its best chunk (first in per_model[model]) whose parent
+    is not yet in the top k is moved to the position of the lowest top-k parent that no other
+    model depends on. Returns (ranked, promoted chunk indices).
+    """
+    ranked = list(ranked)
+    promoted = []
+    for model in sorted(models):
+        top = []  # (position of the parent's first chunk, parent_id, models covered)
+        seen = set()
+        for pos, (i, _) in enumerate(ranked):
+            parent = parent_of(chunks[i], parents)
+            if parent["chunk_id"] in seen:
+                continue
+            seen.add(parent["chunk_id"])
+            top.append((pos, parent["chunk_id"], covered_models(parent, chunks[i], models)))
+            if len(top) == k:
+                break
+        if any(model in cover for _, _, cover in top) or len(top) < k:
+            continue
+        top_ids = {pid for _, pid, _ in top}
+        candidate = next((item for item in per_model.get(model, ())
+                          if parent_of(chunks[item[0]], parents)["chunk_id"] not in top_ids), None)
+        if candidate is None:
+            continue
+        victim = None
+        for pos, pid, cover in reversed(top):
+            others = [c for p, q, c in top if q != pid]
+            if all(any(m in c for c in others) for m in cover):
+                victim = pos
+                break
+        if victim is None:
+            continue
+        ranked = [item for item in ranked if item[0] != candidate[0]]
+        score = next((s for i, s in per_model[model] if i == candidate[0]), candidate[1])
+        ranked.insert(victim, (candidate[0], score))
+        promoted.append(candidate[0])
+    return ranked, promoted
+
+
+def search_question(retriever, query, chunks, parents, models=None, k=10, query_vector=None,
+                    multi_model="per_model", detail=None):
+    """Hybrid search for one question with the model filter.
+
+    models empty/None: no filter. One model, or multi_model="union": one search with the union
+    mask. Two or more models with multi_model="per_model": one hybrid search per model (mask of
+    that model only), the per-model lists fused with plain RRF (same k_rrf), then
+    ensure_model_coverage so each model has evidence in the top 5 parents. `detail` also gets
+    detail["per_model"] = {model: [(chunk_index, score)]} and detail["promoted"].
+    """
+    models = sorted(models or ())
+    if len(models) < 2 or multi_model == "union":
+        return retriever.search(query, model_mask(chunks, models), k, query_vector=query_vector, detail=detail)
+    if multi_model != "per_model":
+        raise ValueError(f"multi_model must be one of {MULTI_MODEL_MODES}")
+    per_model = {}
+    for model in models:
+        sub = {} if detail is not None else None
+        per_model[model] = retriever.search(query, model_mask(chunks, [model]), retriever.candidates,
+                                            query_vector=query_vector, detail=sub)
+        if detail is not None:
+            for stage, ranked in sub["stages"].items():
+                detail.setdefault("stages", {})[f"{stage}[{model}]"] = ranked
+            timings = detail.setdefault("timings", {})
+            for stage, seconds in sub["timings"].items():
+                timings[stage] = timings.get(stage, 0.0) + seconds
+            for i, comp in sub["components"].items():
+                detail.setdefault("components", {}).setdefault(i, {}).update(
+                    {f"{key}[{model}]": value for key, value in comp.items()})
+    fused, t_fuse = timed(rrf, [per_model[m] for m in models], retriever.k_rrf)
+    fused, promoted = ensure_model_coverage(fused, per_model, chunks, parents, models)
+    if detail is not None:
+        detail["stages"]["hybrid"] = fused
+        detail["timings"]["rrf"] = detail["timings"].get("rrf", 0.0) + t_fuse
+        detail["per_model"] = per_model
+        detail["promoted"] = promoted
+    return fused[:k]
+
+
 # ---------------------------------------------------------------- evidence
 
 def to_evidence(ranked, chunks, parents, k=EVIDENCE_K, max_ids=MAX_RETRIEVED_IDS):
@@ -241,6 +401,30 @@ def add_stage(record, stage, ranked, chunks, seconds):
         for r, (i, score) in enumerate(ranked, 1)
     ]
     record["timings_ms"][stage] = round(seconds * 1000, 3)
+    return record
+
+
+def add_hybrid_detail(record, detail, chunks, keep=None):
+    """Store every stage of a search_question/HybridRetriever detail dict, plus the per-stage rank
+    and score of each hybrid candidate (`components`) and promoted chunk ids."""
+    for stage, ranked in detail.get("stages", {}).items():
+        ranked = ranked[:keep] if keep else ranked
+        record["stages"][stage] = [
+            {"rank": r, "chunk_id": chunks[i]["chunk_id"], "score": round(float(score), 6)}
+            for r, (i, score) in enumerate(ranked, 1)
+        ]
+    for stage, seconds in detail.get("timings", {}).items():
+        record["timings_ms"][stage] = round(seconds * 1000, 3)
+    hybrid = detail.get("stages", {}).get("hybrid", [])
+    hybrid = hybrid[:keep] if keep else hybrid
+    components = detail.get("components", {})
+    record["hybrid_components"] = [
+        {"chunk_id": chunks[i]["chunk_id"],
+         **{key: (round(float(v), 6) if isinstance(v, float) else v) for key, v in components.get(i, {}).items()}}
+        for i, _ in hybrid
+    ]
+    if detail.get("promoted"):
+        record["promoted_chunk_ids"] = [chunks[i]["chunk_id"] for i in detail["promoted"]]
     return record
 
 
