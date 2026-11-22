@@ -1,33 +1,42 @@
 """Split the two Brother manuals into section blocks (blocks.jsonl).
 
 Usage (repository root):
-    .\\.venv\\Scripts\\python.exe -m pipelines.jb.parse --out pipelines/jb/artifacts/blocks_base.jsonl
+    .\\.venv\\Scripts\\python.exe -m pipelines.jb.parse          # stage-1 default -> artifacts/blocks.jsonl
+
+Stage-1 default (task 7): --extractor pymupdf_blocks --models c1 --clean d2 --tables e1.
+The old baseline (task 3/4) is --extractor pymupdf --out pipelines/jb/artifacts/blocks_base.jsonl.
 
 Variant options (defaults first):
-    --extractor pymupdf   text + line geometry from pymupdf
-                pypdf     text from pypdf (no geometry; wrapped lines guessed from line length);
-                          TOC and table detection still come from pymupdf
-                pymupdf_blocks
+    --extractor pymupdf_blocks
                           pymupdf + span size/bold from get_text("dict") -> line roles
                           (title / heading / figure / body). Headings anchor the model-group
                           split and are never merged; single figure numbers are dropped by d2.
-                          Blocks get a "headings" list.
+                          Blocks get a "headings" list: heading lines ending with "/" are joined
+                          with the next heading line; notice labels (중요/참고/경고/주의) and
+                          letters/digits printed inside figures are left out of the list.
+                pymupdf   text + line geometry from pymupdf (no roles)
+                pypdf     text from pypdf (no geometry; wrapped lines guessed from line length);
+                          TOC and table detection still come from pymupdf
     --models    c1       document default -> "관련 모델:" line -> ">> model group" heading
                 c2        c1 without the model-group split ("관련 모델:" line only)
                 c3        c1 + a section without "관련 모델:" inherits its nearest TOC ancestor's tags
                           (model_source "inherited")
-    --clean     d2        drop blanks/figure numbers, merge mid-word line breaks, NFC
+    --clean     d2        drop blanks/figure numbers (runs of 2+, or one right after its "(n)"
+                          reference), merge mid-word line breaks, NFC
                 d1        minimal: drop blanks, strip, NFC (Home path, page number and 관련 정보
                           are still split off; no line merge, no figure-number removal)
     --tables    e1        tables stay as plain extracted text
                 e2        pymupdf page.find_tables() -> Markdown table (rows/columns kept, header row
                           kept); the plain lines inside the table area are dropped from the body
                 e3        e2 + pages with no detected table inside a table-like section (설정 테이블,
-                          기능 테이블/표, 사양) are retried with pdfplumber (needs pdfplumber installed)
+                          기능 테이블/표, 사양) are retried with pdfplumber's ruling-line strategy
+                          (needs pdfplumber installed)
+    --table-workers N     processes for find_tables() in e2/e3 (default min(8, CPUs)); same output
 """
 
 import argparse
 import json
+import os
 import re
 import statistics
 import sys
@@ -38,7 +47,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_OUT = ROOT / "pipelines" / "jb" / "artifacts" / "blocks_base.jsonl"
+DEFAULT_OUT = ROOT / "pipelines" / "jb" / "artifacts" / "blocks.jsonl"
 
 DOCUMENTS = {
     "MAN-INKJET-CVT830": {
@@ -193,7 +202,7 @@ def assign_roles(pages, stats):
                 role = "body"
             elif line.size >= body + 2:
                 role = "title"
-            elif line.bold and len(text) <= 80 and not LIST_START.match(text):
+            elif line.bold and 2 <= len(text) <= 80 and not LIST_START.match(text):
                 role = "heading"
             else:
                 role = "body"
@@ -203,16 +212,16 @@ def assign_roles(pages, stats):
 
 def extract_pypdf(path, page_offset, stats, tables=None):
     """pypdf text per page. pypdf gives no line geometry, so tables are matched by text."""
-    import fitz
+    import pymupdf
     from pypdf import PdfReader
 
     reader = PdfReader(str(path))
     pages = []
-    with fitz.open(path) as doc:
+    with pymupdf.open(path) as doc:
         toc = read_toc(doc)
         table_like = table_like_pages(toc, doc.page_count) if tables and tables.fallback else set()
         stats["table_like_pages"] = len(table_like)
-        for number, (page, fitz_page) in enumerate(zip(reader.pages, doc), 1):
+        for number, (page, mupdf_page) in enumerate(zip(reader.pages, doc), 1):
             try:
                 text = page.extract_text() or ""
             except Exception:  # noqa: BLE001 - a broken page must not stop the whole parse
@@ -221,7 +230,7 @@ def extract_pypdf(path, page_offset, stats, tables=None):
             lines = [Line(nfc(part).rstrip(), number) for part in text.split("\n") if part.strip()]
             lines = drop_page_number_text(lines, number, page_offset, stats)
             if tables:
-                tables.mark(fitz_page, number, lines, number in table_like, stats, by_text=True)
+                tables.mark(mupdf_page, number, lines, number in table_like, stats, by_text=True)
             pages.append({"pdf_page": number, "text": "\n".join(line.text for line in lines), "lines": lines})
     if tables:
         tables.close()
@@ -364,11 +373,63 @@ def protected(line):
     return bool(HOME.match(text) or RELATED_MODELS.match(text) or RELATED_HEADER.match(text) or text.startswith(">>"))
 
 
+def detect_pages(job):
+    """Worker: run pymupdf find_tables() on some pages and return plain (picklable) data.
+
+    {pdf_page: [table, ...]} where a table is {"bbox", "header", "cells", "extracted"};
+    a page whose detection raised maps to None.
+    """
+    import pymupdf
+
+    path, numbers = job
+    found = {}
+    with pymupdf.open(path) as doc:
+        for number in numbers:
+            page = doc[number - 1]  # keep a reference: table.header reads the page lazily
+            try:
+                tables = page.find_tables().tables
+            except Exception:  # noqa: BLE001 - a broken page must not stop the whole parse
+                found[number] = None
+                continue
+            items = []
+            for table in tables:
+                bbox, header = tuple(table.bbox), None
+                info = getattr(table, "header", None)
+                if info is not None and info.external and any(info.names):
+                    header = list(info.names)
+                    hx0, hy0, hx1, hy1 = info.bbox
+                    bbox = (min(bbox[0], hx0), min(bbox[1], hy0), max(bbox[2], hx1), max(bbox[3], hy1))
+                cells = [[None if box is None else tuple(box) for box in row.cells] for row in table.rows]
+                items.append({"bbox": bbox, "header": header, "cells": cells, "extracted": table.extract()})
+            found[number] = items
+    return found
+
+
+def detect_all(path, page_count, workers):
+    """find_tables() takes 0.5-1 s per page, so the pages are spread over worker processes."""
+    numbers = list(range(1, page_count + 1))
+    if workers <= 1:
+        return detect_pages((path, numbers))
+    from concurrent.futures import ProcessPoolExecutor
+
+    chunks = [numbers[i :: workers * 2] for i in range(workers * 2)]
+    found = {}
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        for part in pool.map(detect_pages, [(str(path), chunk) for chunk in chunks if chunk]):
+            found.update(part)
+    return found
+
+
 class TableDetector:
     """Detect tables per page and tag the lines inside each table with its Markdown."""
 
-    def __init__(self, path, fallback=False):
+    def __init__(self, path, fallback=False, workers=1):
+        import pymupdf
+
         self.fallback, self.plumber = fallback, None
+        with pymupdf.open(path) as doc:
+            page_count = doc.page_count
+        self.found = detect_all(path, page_count, workers)
         if fallback:
             import pdfplumber
 
@@ -379,37 +440,60 @@ class TableDetector:
             self.plumber.close()
             self.plumber = None
 
-    def pymupdf_tables(self, page, stats):
-        try:
-            found = page.find_tables().tables
-        except Exception:  # noqa: BLE001 - a broken page must not stop the whole parse
+    @staticmethod
+    def rows_from_lines(table, lines):
+        """Cell texts rebuilt from our extracted lines (centre inside the cell box).
+
+        table.extract() re-assembles characters itself and moves "-" and "." to the end of a cell
+        line when a superscript footnote digit sits on it ("AC 220 240V 50/60Hz -", "약 2 .5W");
+        the lines from get_text("dict") keep the right order. A cell without any line falls back
+        to the extract() text; a merged (None) cell stays empty.
+        """
+        extracted = table["extracted"]
+        rows = []
+        for r, row in enumerate(table["cells"]):
+            cells = []
+            for c, box in enumerate(row):
+                if box is None:
+                    cells.append(None)
+                    continue
+                inner = [line for line in lines if inside(line, box)]  # extraction order, like e1
+                if inner:
+                    cells.append("\n".join(line.text.strip() for line in inner))
+                else:
+                    cells.append(extracted[r][c] if r < len(extracted) and c < len(extracted[r]) else None)
+            rows.append(cells)
+        return rows
+
+    def pymupdf_tables(self, number, stats, lines=None):
+        found = self.found.get(number, [])
+        if found is None:
             stats["tables_error_pages"] += 1
             return []
         tables = []
         for table in found:
-            bbox, header = tuple(table.bbox), None
-            info = getattr(table, "header", None)
-            if info is not None and info.external and any(info.names):
-                header = info.names
-                hx0, hy0, hx1, hy1 = info.bbox
-                bbox = (min(bbox[0], hx0), min(bbox[1], hy0), max(bbox[2], hx1), max(bbox[3], hy1))
-            markdown = table_markdown(table.extract(), header)
+            rows = self.rows_from_lines(table, lines) if lines else table["extracted"]
+            markdown = table_markdown(rows, table["header"])
             if markdown is None:
                 stats["tables_rejected_shape"] += 1
                 continue
-            tables.append((bbox, markdown))
+            tables.append((table["bbox"], markdown))
         return tables
 
     def plumber_tables(self, number, stats):
         page = self.plumber.pages[number - 1]
-        for name, settings in (("lines", None), ("text", {"vertical_strategy": "text", "horizontal_strategy": "text"})):
+        dx, dy = page.bbox[0], page.bbox[1]  # pdfplumber is relative to the media box; pymupdf to the page origin
+        # ruling lines only: on these manuals the "text" strategy turned bullet lists into tables
+        # (inkjet p430 "설정 및 기능 표") and found nothing the lines strategy missed
+        for name, settings in (("lines", None),):
             tables = []
             for table in page.find_tables(settings):
                 markdown = table_markdown(table.extract())
                 if markdown is None or (name == "text" and markdown.count("\n") < 4):
                     stats["tables_rejected_shape"] += 1
                     continue
-                tables.append((tuple(table.bbox), markdown))
+                x0, y0, x1, y1 = table.bbox
+                tables.append(((x0 - dx, y0 - dy, x1 - dx, y1 - dy), markdown))
             if tables:
                 stats[f"fallback_found_{name}"] += 1
                 return tables
@@ -428,7 +512,8 @@ class TableDetector:
                 if line.table is None and len(ns(line.text)) >= 2 and ns(line.text) in cells]
 
     def mark(self, page, number, lines, table_like, stats, by_text=False):
-        tables = self.pymupdf_tables(page, stats)
+        # pypdf lines have no geometry, so only pymupdf lines can rebuild the cell texts
+        tables = self.pymupdf_tables(number, stats, None if by_text else lines)
         stats["tables_pymupdf"] += len(tables)
         if tables:
             stats["table_pages_pymupdf"] += 1
@@ -749,10 +834,18 @@ def clean_d2(lines):
         kept.extend(lines[i : max(j, i + 1)])
         i = max(j, i + 1)
 
+    # a single callout number right after the line that refers to it: "...커버(1)를 엽니다." + "1".
+    # Footnote digits inside a line ("첫 복사본 출력 시간 1") never stand alone, so they stay.
+    kept = [line for n, line in enumerate(kept)
+            if not (n and FIGURE_NUMBER.match(line.text)
+                    and f"({line.text.strip()})" in kept[n - 1].text)]
+
     bullets = []  # "•" alone on a line belongs to the next line
     for line in kept:
         if bullets and bullets[-1].text.strip() == "•":
-            bullets[-1] = replace(line, text="• " + line.text.strip())
+            # a bulleted item (often a bold link list) is a list entry, never a heading
+            role = "body" if line.role in HEADING_ROLES else line.role
+            bullets[-1] = replace(line, text="• " + line.text.strip(), role=role)
         else:
             bullets.append(line)
 
@@ -784,8 +877,52 @@ def tables_markdown(lines):
         key, markdown = line.table
         if key not in seen:
             seen.add(key)
-            out.append(replace(line, text=markdown, full=False, table=None))
+            # the first table line may be a callout-sized digit (role "figure"); the table itself is
+            # body text, otherwise clean_d2 would drop the whole table with that role
+            role = None if line.role is None else "body"
+            out.append(replace(line, text=markdown, full=False, table=None, role=role))
     return out
+
+
+NOTICE_LABELS = {"중요", "참고", "경고", "주의"}
+HANGUL = re.compile(r"[가-힣]")
+ALPHABET = "abcdefghijklmnopqrstuvwxyz"
+
+
+def join_heading_lines(lines):
+    """pymupdf_blocks: a heading ending with "/" continues on the next heading line.
+
+    Model-group headings wrap as "DCP-T530DW/…/DCP-T735DW/" + "DCP-T830DW/DCP-T835DW"; menu
+    names do the same ("[SSL/" + "TLS]"). The pair becomes one heading line (also in the text).
+    """
+    out = []
+    for line in lines:
+        previous = out[-1] if out else None
+        if (previous is not None and previous.role in HEADING_ROLES and line.role in HEADING_ROLES
+                and previous.text.rstrip().endswith("/")):
+            out[-1] = replace(previous, text=previous.text.rstrip() + line.text.strip())
+        else:
+            out.append(line)
+    return out
+
+
+def alphabet_run(word):
+    """'ABCDEFGH', 'efghijk', 'A': consecutive letters of one case (callout letters in a figure)."""
+    return word.isascii() and word.isalpha() and (word.islower() or word.isupper()) \
+        and word.lower() in ALPHABET
+
+
+def is_heading(text):
+    """Heading lines worth listing: no notice labels, no letters/digits printed inside figures."""
+    text = text.strip()
+    if text in NOTICE_LABELS:
+        return False
+    if HANGUL.search(text):
+        return True
+    compact = re.sub(r"\s+", "", text)
+    if len(compact) <= 3 or re.fullmatch(r"[\d\s]+", text):
+        return False  # "a", "2 1", "0 1 2 3 4", "Max"
+    return not all(alphabet_run(word) for word in text.split())  # "ABCDEFGH", "abc efghijk"
 
 
 CLEANERS = {"d1": clean_d1, "d2": clean_d2}
@@ -797,7 +934,8 @@ TABLE_RULES = {"e1": tables_e1, "e2": tables_markdown, "e3": tables_markdown}
 
 def parse_document(doc_id, path, cfg, args):
     stats = Counter()
-    tables = TableDetector(path, fallback=args.tables == "e3") if args.tables in ("e2", "e3") else None
+    tables = (TableDetector(path, fallback=args.tables == "e3", workers=args.table_workers)
+              if args.tables in ("e2", "e3") else None)
     pages, toc = EXTRACTORS[args.extractor](path, cfg["page_offset"], stats, tables=tables)
     stats["pages"] = len(pages)
     blocks, excluded, warnings, context = [], [], [], {}
@@ -836,10 +974,15 @@ def parse_document(doc_id, path, cfg, args):
                 excluded.append({**meta, "reason": "no target model"})
                 continue
             lines = CLEANERS[args.clean](TABLE_RULES[args.tables](part["lines"]))
+            if args.extractor == "pymupdf_blocks":
+                lines = join_heading_lines(lines)
             text = "\n".join([section.title] + [line.text for line in lines])
             block = {**meta, "text": nfc(text), "related_sections": [nfc(item) for item in related]}
             if args.extractor == "pymupdf_blocks":
-                block["headings"] = [line.text for line in lines if line.role in HEADING_ROLES]
+                heads = [line.text for line in lines if line.role in HEADING_ROLES]
+                block["headings"] = [h for h in heads if is_heading(h)]
+                stats["headings_raw"] += len(heads)
+                stats["headings_kept"] += len(block["headings"])
             blocks.append(block)
         warnings.extend(f"{base_id} {section.title}: {warning}" for warning in section.warnings)
     return blocks, excluded, warnings, stats
@@ -847,10 +990,12 @@ def parse_document(doc_id, path, cfg, args):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Split the Brother manuals into section blocks.")
-    parser.add_argument("--extractor", choices=sorted(EXTRACTORS), default="pymupdf")
+    parser.add_argument("--extractor", choices=sorted(EXTRACTORS), default="pymupdf_blocks")
     parser.add_argument("--models", choices=sorted(MODEL_RULES), default="c1")
     parser.add_argument("--clean", choices=sorted(CLEANERS), default="d2")
     parser.add_argument("--tables", choices=sorted(TABLE_RULES), default="e1")
+    parser.add_argument("--table-workers", type=int, default=min(8, os.cpu_count() or 1),
+                        help="processes for pymupdf table detection (e2/e3); results do not depend on it")
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     return parser.parse_args(argv)
@@ -900,6 +1045,8 @@ def main(argv=None):
         if args.extractor == "pymupdf_blocks":
             print(f"  roles (body size {stats['body_font_size']}): "
                   + ", ".join(f"{k} {stats['role_' + k]}" for k in ("title", "heading", "figure", "body")))
+            print(f"  headings listed {stats['headings_kept']} of {stats['headings_raw']} heading lines "
+                  "(notice labels and figure letters/digits left out)")
         if args.extractor == "pypdf" and stats["pypdf_error_pages"]:
             print(f"  pypdf extract_text errors on {stats['pypdf_error_pages']} pages")
         if args.models == "c3":
