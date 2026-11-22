@@ -3,3 +3,19 @@
 # Add dependencies used only by this pipeline below.
 pymupdf>=1.24
 pdfplumber>=0.11
+
+# Stage 2-3: token counting, Korean BM25, vector search
+numpy==2.5.5
+tiktoken==0.14.0
+kiwipiepy==0.25.1
+rank_bm25==0.2.2
+
+# Stage 3: embeddings (OpenAI, Gemini, local KURE-v1) and re-ranking
+openai==3.57.0
+google-genai==3.6.1
+python-dotenv==1.2.4
+sentence-transformers==6.3.0
+# torch: install first with the build that matches the machine, e.g.
+#   GPU (CUDA 12.8): pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+#   CPU only:        pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu
+torch==2.11.0
