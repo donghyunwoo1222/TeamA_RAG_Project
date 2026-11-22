@@ -11,6 +11,11 @@ For every chunk text (lines after the "절 제목" / model-group header lines):
              row), so the start of its record - possibly with the condition - is in another chunk
   lost       an orphan whose record-head cell (in an earlier piece of the same block for B, the
              same parent for D) carries model codes that this chunk does not contain
+  group tail a model-group line ("DCP-T730DW/DCP-T735DW/…", the sub-heading of the part below it)
+             is the last line of a chunk that has later pieces, so it is apart from what it heads
+  char cut   a table row cut by characters: a row fragment (a line with cells "a | b" that does
+             not start or does not end with "|") whose end is neither "|" nor a sentence end, e.g.
+             "… Mexico L" / "egal, …". All row fragments (also sentence cuts) are counted in stats.
 Also counts every condition-only cell/line and how many are followed by content in the same chunk.
 """
 
@@ -22,6 +27,21 @@ from collections import Counter
 CODE = r"(?:DCP|MFC|HL)-[A-Z0-9]+"
 CONDITION = re.compile(rf"^\s*(?:•\s*)?\(?\s*{CODE}(?:\s*/\s*{CODE})*\s*\)?\s*$", re.I)
 SEPARATOR = re.compile(r"^\|(?:\s*:?-{3,}:?\s*\|)+\s*$")
+GROUP_LINE = re.compile(rf"^\s*{CODE}(?:\s*/\s*{CODE})*\s*/?\s*$", re.I)
+
+
+def header_lines(chunk_text):
+    """Number of lines on top that are the title and the model-group line right under it."""
+    lines = chunk_text.splitlines()
+    return 2 if len(lines) > 2 and GROUP_LINE.match(lines[1]) else 1
+
+
+SENTENCE_END = re.compile(r"[.!?。다)\]]\s*$")
+
+
+def is_row_fragment(line):
+    text = line.strip()
+    return text.count("|") >= 2 and not SEPARATOR.match(text) and not (text.startswith("|") and text.endswith("|"))
 
 
 def cells(line):
@@ -62,7 +82,7 @@ def head_condition(previous_text, chunk_text):
 
 
 def check(path):
-    stats, dangling, orphan, lost = Counter(), [], [], []
+    stats, dangling, orphan, lost, group_tail, char_cut = Counter(), [], [], [], [], []
     seen_text = {}  # group (parent chunk or block) -> text of the pieces read so far
     for raw in open(path, encoding="utf-8"):
         chunk = json.loads(raw)
@@ -77,6 +97,14 @@ def check(path):
                     dangling.append((chunk["chunk_id"], chunk["split_method"], line[-90:]))
                 else:
                     stats["followed by content in same chunk"] += 1
+        body = [l for l in chunk["text"].splitlines()[header_lines(chunk["text"]):] if l.strip()]
+        if body and GROUP_LINE.match(body[-1]) and chunk.get("part_index", 1) < chunk.get("part_count", 1):
+            group_tail.append((chunk["chunk_id"], chunk["split_method"], body[-1].strip()[:90]))
+        fragments = [l.strip() for l in body if is_row_fragment(l)]
+        stats["table-row fragments (any cut)"] += len(fragments)
+        cut = [l for l in fragments if not l.endswith("|") and not SENTENCE_END.search(l)]
+        if cut:
+            char_cut.append((chunk["chunk_id"], len(cut), "…" + cut[0][-40:]))
         for i, line in enumerate(lines):
             if SEPARATOR.match(line) and i + 1 < len(lines):
                 first = lines[i + 1]
@@ -95,6 +123,12 @@ def check(path):
     print(f"  {'orphan continuation row at table start':40} {len(orphan)}")
     print(f"  {'  of which: record-head model condition lost':40} {len(lost)}")
     for item in lost:
+        print("     ", *item)
+    print(f"  {'group tail (model-group line ends piece)':40} {len(group_tail)}")
+    for item in group_tail:
+        print("     ", *item)
+    print(f"  {'char cut (row cut mid-text)':40} {sum(n for _, n, _ in char_cut)} in {len(char_cut)} chunks")
+    for item in char_cut:
         print("     ", *item)
 
 

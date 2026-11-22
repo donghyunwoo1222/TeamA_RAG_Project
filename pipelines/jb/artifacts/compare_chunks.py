@@ -77,13 +77,15 @@ def chunk_unit(chunk):
     }
 
 
-def load_parents(path, records):
-    """Token counts of parent chunks: same file first, then sibling chunks_B*.jsonl files."""
+def load_parents(path, records, parent_files=None):
+    """Token counts of parent chunks: same file first, then `parent_files` (--parents) or, when
+    none are given, sibling chunks_B*.jsonl files."""
     wanted = {r.get("parent_chunk_id") for r in records} - {None}
     if not wanted:
         return {}
     tokens = {r["chunk_id"]: int(r["tokens"]) for r in records if r["chunk_id"] in wanted}
-    for sibling in sorted(path.parent.glob("chunks_B*.jsonl")):
+    candidates = parent_files if parent_files else sorted(path.parent.glob("chunks_B*.jsonl"))
+    for sibling in candidates:
         if wanted <= tokens.keys():
             break
         if sibling.resolve() == path.resolve() or "excluded" in sibling.stem:
@@ -97,11 +99,11 @@ def load_parents(path, records):
     return tokens
 
 
-def load_units(path):
+def load_units(path, parent_files=None):
     """Return (units, parent_tokens). chunks_* use embed_text; blocks.jsonl is read like stage 1."""
     records = read_jsonl(path)
     if records and "chunk_id" in records[0]:
-        return [chunk_unit(r) for r in records], load_parents(path, records)
+        return [chunk_unit(r) for r in records], load_parents(path, records, parent_files)
     units = cp.load_blocks(path)
     for unit in units:
         unit["tokens"] = count_tokens(unit["text"])
@@ -308,6 +310,8 @@ def report(sets, args, page_source, notes):
         "- Hit·MRR은 답 있는 질문만, NoAns top1은 답 없는 질문의 1위 점수 평균(같은 행의 Ans top1과 비교, 행끼리는 척도가 다름)",
         "- 쪽 기준선은 모델 태그가 없어 항상 필터 off",
     ]
+    if args.parents:
+        out.append("- 부모 파일(--parents): " + ", ".join(f"`{p.name}`" for p in args.parents))
     out += [f"- 참고: {note}" for note in notes]
     out.append("")
     for name, questions, variants in sets:
@@ -326,6 +330,9 @@ def parse_args(argv=None):
     parser.add_argument("--retriever", nargs="+", choices=("tfidf", "bm25"), default=["tfidf", "bm25"])
     parser.add_argument("--model-filter", nargs="+", choices=("on", "off"), default=["on", "off"])
     parser.add_argument("--baseline-pages", action="store_true", help="include the page baseline")
+    parser.add_argument("--parents", type=Path, nargs="+",
+                        help="files holding the parent chunks (parent_chunk_id) for Evidence@5; "
+                             "default: the chunk file itself, then sibling chunks_B*.jsonl")
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     return parser.parse_args(argv)
@@ -355,7 +362,7 @@ def main(argv=None):
         pages, page_source = load_page_units(args.data_dir)
         inputs.append(("pages", pages, {}, ["off"]))
     for path in args.chunks:
-        units, parents = load_units(path)
+        units, parents = load_units(path, args.parents)
         inputs.append((path.stem, units, parents, filters))
 
     indexes = []  # (name, retriever, units, parents, filters, index)
