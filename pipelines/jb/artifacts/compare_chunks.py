@@ -16,6 +16,7 @@ Retrievers:
     bm25   rank_bm25 BM25Okapi over kiwipiepy tokens: nouns (NN*), verb/adjective stems
            (VV*, VA*), foreign words (SL, lower-cased) and numbers (SN). Model codes are cut out
            with the jb MODEL regex first and kept as one upper-case token. No query expansion.
+           Implemented by pipelines.jb.retrieve.BM25Retriever / make_bm25_tokenizer.
            Skipped (with a printed note) when kiwipiepy or rank_bm25 is missing.
 
 Model filter (on): only units whose applicable_models contain a model code of the question
@@ -45,8 +46,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import compare_parse as cp  # noqa: E402  (also puts the repository root on sys.path)
-from pipelines.jb import MODEL  # noqa: E402
 from pipelines.jb.chunk import TOKEN_METHOD, count_tokens  # noqa: E402
+from pipelines.jb.retrieve import BM25Retriever, make_bm25_tokenizer  # noqa: E402,F401  (re-exported for compare_e1.py)
 
 ROOT = cp.ROOT
 TOP_K = cp.TOP_K
@@ -126,51 +127,15 @@ class TfidfIndex(cp.Index):
 
 
 class Bm25Index:
-    def __init__(self, units, tokenizer):
-        from rank_bm25 import BM25Okapi
+    """Unit-level adapter over pipelines.jb.retrieve.BM25Retriever (same index and ranking)."""
 
+    def __init__(self, units, tokenizer):
         self.units = units
-        self.tokenize = tokenizer
-        self.bm25 = BM25Okapi([tokenizer(unit["text"]) or ["\u0000"] for unit in units])
+        self.retriever = BM25Retriever([unit["text"] for unit in units], tokenizer)
 
     def search(self, question, allowed_models=None, k=MRR_K):
-        query = self.tokenize(question)
-        if not query:
-            return []
-        scores = self.bm25.get_scores(query)
-        ranked = [
-            (i, s) for i, s in enumerate(scores)
-            if s > 0 and (not allowed_models or self.units[i]["models"] & allowed_models)
-        ]
-        ranked.sort(key=lambda item: (-item[1], item[0]))
-        return [(self.units[i], float(s)) for i, s in ranked[:k]]
-
-
-def make_bm25_tokenizer():
-    """Return a tokenizer, or (None, reason) when kiwipiepy / rank_bm25 is missing."""
-    try:
-        import rank_bm25  # noqa: F401
-    except ImportError:
-        return None, "rank_bm25 is not installed"
-    try:
-        from kiwipiepy import Kiwi
-    except ImportError:
-        return None, "kiwipiepy is not installed"
-    kiwi = Kiwi()
-    keep = ("NN", "VV", "VA")
-
-    def tokenize(text):
-        codes = [code.upper() for code in MODEL.findall(text)]
-        rest = MODEL.sub(" ", text)
-        tokens = list(codes)
-        for token in kiwi.tokenize(rest):
-            if token.tag.startswith(keep):
-                tokens.append(token.form)
-            elif token.tag in ("SL", "SN"):
-                tokens.append(token.form.lower())
-        return tokens
-
-    return tokenize, None
+        mask = [bool(unit["models"] & allowed_models) for unit in self.units] if allowed_models else None
+        return [(self.units[i], s) for i, s in self.retriever.search(question, mask, k)]
 
 
 # ---------------------------------------------------------------- evaluation
