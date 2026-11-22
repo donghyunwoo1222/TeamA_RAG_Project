@@ -8,6 +8,8 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
 
+from .generation import generate
+
 
 DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 MANUALS = {
@@ -15,8 +17,10 @@ MANUALS = {
     "MAN-LASER-CVL2508": "b53fe97856ebb4cf5c7c1a1f0c21893452bd70337363a4e16e4f5b64e0992280",
 }
 MODEL = re.compile(r"\b(?:DCP|MFC|HL)-[A-Z0-9]+\b", re.ASCII | re.I)
-MODEL_GROUP = re.compile(r"((?:DCP|MFC|HL)-[A-Z0-9]+(?:/\s*(?:DCP|MFC|HL)-[A-Z0-9]+)*)")
 QUIET_MODE = re.compile(r"인쇄\s*소음|(?:정숙|저소음)\s*모드|quiet\s*mode", re.I)
+LEGACY_BUTTON_TEXT = re.compile(r"(?<![\w-])[abc](?=\s*(?:[을를]|또는))")
+BUTTON_CMAP_RANGE = re.compile(rb"1\s+beginbfrange\s*<61>\s*<64>\s*<0061>\s*endbfrange")
+BUTTON_CMAP_FIX = b"4 beginbfchar\n<61><25B2>\n<62><25BC>\n<63><25B6>\n<64><0064>\nendbfchar"
 
 
 def terms(text):
@@ -27,6 +31,29 @@ def terms(text):
         if len(word) > 2 and "가" <= word[0] <= "힣":
             counts.update(word[i : i + 2] for i in range(len(word) - 1))
     return counts
+
+
+def extract_page_text(page):
+    from pypdf.generic import DecodedStreamObject, NameObject
+
+    resources = page.get("/Resources")
+    fonts = resources.get_object().get("/Font") if resources is not None else None
+    if fonts is not None:
+        for reference in fonts.get_object().values():
+            font = reference.get_object()
+            cmap = font.get("/ToUnicode")
+            if not font.get("/BaseFont", "").endswith("+BSymbolFont") or cmap is None:
+                continue
+            # In both official PDFs this font renders a, b, c as ▲, ▼, ▶.
+            # Repair only the verified mapping. Ordinary letters keep their meaning.
+            original = cmap.get_object().get_data()
+            corrected, count = BUTTON_CMAP_RANGE.subn(BUTTON_CMAP_FIX, original)
+            if count:
+                stream = DecodedStreamObject()
+                stream.set_data(corrected)
+                font[NameObject("/ToUnicode")] = stream
+
+    return (page.extract_text() or "").strip()
 
 
 def build_index(data_dir):
@@ -43,9 +70,14 @@ def build_index(data_dir):
     # shortcut: a page is the initial chunk; split procedures and preserve cross-page table notes when expanding beyond Q01.
     for doc, path in paths.items():
         for page_number, page in enumerate(PdfReader(path).pages, 1):
-            body = (page.extract_text() or "").strip()
+            body = extract_page_text(page)
             if body:
-                chunks.append({"document_id": doc, "pdf_page": page_number, "text": body})
+                chunks.append({
+                    "document_id": doc,
+                    "pdf_page": page_number,
+                    "text": body,
+                    "button_glyphs_fixed": True,
+                })
 
     counts = [terms(chunk["text"]) for chunk in chunks]
     frequency = Counter(term for vector in counts for term in vector)
@@ -96,45 +128,52 @@ def search(question):
     return [index["chunks"][page] for page, _ in scores.most_common(5)]
 
 
-def quiet_mode_answer(text, model):
-    # shortcut: extract this procedure from retrieved text; add support for other intents after Q01 validation.
-    if not re.search(r"^인쇄 소음 감소\s*$", text, re.M):
-        return None
-    effect = re.search(r"(?:정숙|저소음) 모드를 켜면 인쇄 속도가[^.\n]+\.", text)
-    if not effect:
-        return None
+def generation_context(results):
+    from pypdf import PdfReader
 
-    for group in re.finditer(rf"^{MODEL_GROUP.pattern}[ \t]*\n((?:^\d+\..*\n|^[a-z]\..*\n)+)", text + "\n", re.M):
-        models, steps = group.groups()
-        if model not in MODEL.findall(models):
-            continue
-        first_button = re.search(r"^1\. (\S+?)(?:을|를) 누릅니다", steps, re.M)
-        labels = re.findall(r"^[a-z]\. \[([^\]]+)\].*선택합니다", steps, re.M)
-        if first_button and labels:
-            labels = [label.split("(", 1)[-1].strip(" )") for label in labels]
-            route = " → ".join([first_button[1], *labels])
-            return f"{model}의 제어판에서 {route} 순서로 선택하세요. 각 항목에서 OK를 누릅니다. {effect[0]}"
-    return None
+    readers = {}
+    context = {}
+    for item in results:
+        document_id = item["document_id"]
+        pdf_page = item["pdf_page"]
+        chunk_id = f"{document_id}#p{pdf_page}"
+        body = item["text"]
+        if not item.get("button_glyphs_fixed") and LEGACY_BUTTON_TEXT.search(body):
+            # Older page indexes still work. Re-read only selected pages with
+            # possible button corruption, without changing their search ranks.
+            if document_id not in readers:
+                readers[document_id] = PdfReader(DATA_DIR / f"{document_id}.pdf")
+            body = extract_page_text(readers[document_id].pages[pdf_page - 1]) or body
+        context[chunk_id] = {"document_id": document_id, "pdf_page": pdf_page, "text": body}
+    return context
 
 
-def answer(question):
-    results = search(question)
-    chunk_ids = [f"{item['document_id']}#p{item['pdf_page']}" for item in results]
-    models = {model.upper() for model in MODEL.findall(question)}
-    if len(models) == 1 and QUIET_MODE.search(question):
-        model = next(iter(models))
-        for item in results:
-            response = quiet_mode_answer(item["text"], model)
-            if response:
-                return {
-                    "answer": response,
-                    "evidence": [{"document_id": item["document_id"], "pdf_page": item["pdf_page"]}],
-                    "abstained": False,
-                    "retrieved_chunk_ids": chunk_ids,
-                }
-    return {
+def answer(question, *, model_override=None, on_usage=None):
+    return answer_from_results(question, search(question), model_override=model_override, on_usage=on_usage)
+
+
+def answer_from_results(question, results, *, model_override=None, on_usage=None):
+    context = generation_context(results)
+    abstention = {
         "answer": "검색된 설명서에서 이 질문에 답할 근거를 확인하지 못했습니다.",
         "evidence": [],
         "abstained": True,
-        "retrieved_chunk_ids": chunk_ids,
+        "retrieved_chunk_ids": list(context),
+    }
+    if not context:
+        return abstention
+
+    response = generate(question, context, model_override=model_override, on_usage=on_usage)
+    citations = list(dict.fromkeys(response["citation_ids"]))
+    if response["abstained"] or not citations or any(citation not in context for citation in citations):
+        return abstention
+
+    return {
+        "answer": response["answer"].strip(),
+        "evidence": [
+            {"document_id": context[citation]["document_id"], "pdf_page": context[citation]["pdf_page"]}
+            for citation in citations
+        ],
+        "abstained": False,
+        "retrieved_chunk_ids": list(context),
     }
