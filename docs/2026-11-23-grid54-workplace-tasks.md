@@ -33,10 +33,10 @@ docs/2026-11-23-grid54-eval-plan.md(검색 구성 54가지 비교 평가 계획)
    - chunks.jsonl과 chunks_Dp.jsonl의 SHA-256이 같은지 확인합니다.
    - 문제가 있으면 멈추고 보고합니다.
 
-2. R1을 실행합니다:
+2. R1을 실행합니다. 기본 질문셋인 공개 DEV(`eval/dev-questions.jsonl`), 공통셋(`jb_questions.jsonl`), 확장셋(`jb_eval.jsonl`)이 모두 평가되고 결과에서 세 세트가 각각 표시되는지 확인합니다:
    .venv/Scripts/python.exe pipelines/jb/artifacts/compare_retrieval.py --chunks pipelines/jb/artifacts/chunks_D.jsonl pipelines/jb/artifacts/chunks_Dp.jsonl pipelines/jb/artifacts/chunks_B.jsonl --retriever bm25 vector hybrid --embedder openai --weights 1:2 --multi-model union --model-filter on off --out pipelines/jb/artifacts/compare_grid54_openai.md --log pipelines/jb/artifacts/compare_grid54_openai.jsonl --quiet
 
-3. S1을 실행합니다:
+3. S1도 같은 기본 질문셋 세 개로 실행합니다:
    .venv/Scripts/python.exe pipelines/jb/artifacts/compare_retrieval.py --chunks pipelines/jb/artifacts/chunks_D.jsonl pipelines/jb/artifacts/chunks_Dp.jsonl pipelines/jb/artifacts/chunks_B.jsonl --retriever hybrid --embedder openai --weights 1:1 2:1 --multi-model union --model-filter on --out pipelines/jb/artifacts/compare_grid54_openai_weights.md --log pipelines/jb/artifacts/compare_grid54_openai_weights.jsonl --quiet
    - --out을 빼면 compare_retrieval.md를 덮어쓰므로 절대 빼지 않습니다.
 
@@ -91,7 +91,8 @@ pipelines/jb/artifacts/grid54_summary.md의 '공식 구성 결정' 절을 읽고
    - 지금의 0.736은 Gemini 코사인 기준이라 그대로 쓰면 안 됩니다.
    - 여유(답 있음 최솟값 − 답 없음 최댓값)도 기록합니다.
 
-4. main.py --pipeline jb --eval 을 공통셋(pipelines/jb/artifacts/jb_questions.jsonl)과 확장셋(jb_eval.jsonl)으로 실행합니다. 정확한 인자는 README.md와 pipelines/jb/README.md를 보고 정합니다. 다음을 확인합니다.
+4. 먼저 공개 DEV 10문항을 실행합니다: `.venv/Scripts/python.exe main.py --pipeline jb --eval eval/dev-questions.jsonl`. DEV-01~08 근거 적중(분모 8), DEV-09·10 정보 부족 거부 여부, 응답 형식과 P95를 기록합니다.
+   이어서 공통셋(`pipelines/jb/artifacts/jb_questions.jsonl`)과 확장셋(`pipelines/jb/artifacts/jb_eval.jsonl`)을 각각 `--eval`로 실행합니다. 세 질문셋 결과를 섞지 말고 각각 기록합니다. 정확한 인자는 README.md와 pipelines/jb/README.md를 확인합니다. 다음을 점검합니다.
    - evidence 적중, 부당 거절 수, 답 없음 거절 수, P95
    - 형식: 빈 answer 0건, evidence ≤ 5, pdf_page 정수
 
