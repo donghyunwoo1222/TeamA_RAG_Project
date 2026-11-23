@@ -59,7 +59,8 @@ def local_settings():
             name, separator, value = line.partition("=")
             name = name.strip()
             if separator and name in {
-                "OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_EMBEDDING_MODEL", "SA_OPENAI_MODEL", "SA_RETRIEVER",
+                "OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_EMBEDDING_MODEL", "SA_OPENAI_MODEL",
+                "SA_RETRIEVER", "SA_SPEC_BOOST", "SA_LLM_RERANK",
             }:
                 settings[name] = value.strip().strip("\"'")
     return settings
@@ -121,27 +122,13 @@ async def request_completion(payload, api_key, deadline):
             await asyncio.sleep(RETRY_DELAY)
 
 
-def generate(question, context, *, model_override=None, on_usage=None, deadline=None):
+def complete(payload, *, model_override=None, on_usage=None, deadline=None):
     settings = local_settings()
     require_official_models(settings, model_override)
     api_key = os.environ.get("OPENAI_API_KEY", settings.get("OPENAI_API_KEY", "")).strip()
     if not api_key:
         raise GenerationError("sa: set OPENAI_API_KEY in the environment or pipelines/sa/.env")
 
-    user_data = {
-        "question": question,
-        "chunks": [{"chunk_id": chunk_id, **item} for chunk_id, item in context.items()],
-    }
-    payload = {
-        "model": DEFAULT_MODEL,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": json.dumps(user_data, ensure_ascii=False)},
-        ],
-        "response_format": RESPONSE_FORMAT,
-        "max_completion_tokens": MAX_COMPLETION_TOKENS,
-        "store": False,
-    }
     if deadline is None:
         deadline = monotonic() + REQUEST_BUDGET
     # Do not wait on the loop's DNS executor after an attempt is cancelled.
@@ -165,6 +152,27 @@ def generate(question, context, *, model_override=None, on_usage=None, deadline=
     actual_usage = response_usage(completion["model"], input_tokens, output_tokens)
     if on_usage is not None:
         on_usage(usage, actual_usage["model"])
+    return completion, actual_usage
+
+
+def generate(question, context, *, model_override=None, on_usage=None, deadline=None):
+    user_data = {
+        "question": question,
+        "chunks": [{"chunk_id": chunk_id, **item} for chunk_id, item in context.items()],
+    }
+    payload = {
+        "model": DEFAULT_MODEL,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(user_data, ensure_ascii=False)},
+        ],
+        "response_format": RESPONSE_FORMAT,
+        "max_completion_tokens": MAX_COMPLETION_TOKENS,
+        "store": False,
+    }
+    completion, actual_usage = complete(
+        payload, model_override=model_override, on_usage=on_usage, deadline=deadline,
+    )
 
     finish_reason = None
     try:
