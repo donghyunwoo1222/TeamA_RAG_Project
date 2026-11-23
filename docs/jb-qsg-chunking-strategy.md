@@ -174,7 +174,17 @@
 
 ### 7.1 카탈로그
 
-모델 정보를 `pipelines/jb/models.json` 한 곳에 둡니다. 지금 `parse.DOCUMENTS`의 `targets`·`out_of_scope`도 이 파일에서 읽도록 옮깁니다.
+모델 정보는 `pipelines/jb/models.json` 한 곳에 둡니다. 지금 `parse.DOCUMENTS`의 `targets`·`out_of_scope`도 이 파일에서 읽도록 옮깁니다.
+
+카탈로그를 읽고 해석하는 코드는 새 모듈 `pipelines/jb/models.py`에 모읍니다(2026-11-24 결정). `parse.py`, `retrieve.py`, `qsg.py`는 이 모듈만 부르고 `models.json`을 직접 읽지 않습니다. 모듈이 제공할 함수는 다음과 같습니다.
+
+| 함수 | 하는 일 | 쓰는 곳 |
+| --- | --- | --- |
+| `load_catalog()` | `models.json`을 읽고 검증해 캐시합니다. 키 누락, 알 수 없는 속성 값, 모델 중복이 있으면 예외를 냅니다. | 전부 |
+| `targets(doc_id)`, `out_of_scope(doc_id)` | 매뉴얼별 범위 안·밖 모델 튜플을 돌려줍니다. 순서는 지금 `parse.DOCUMENTS`와 같습니다. | `parse.py`, `retrieve.py` |
+| `resolve_codes(text)` | 질문의 모델 표기(정확한 코드와 변형 표기)를 정식 코드로 풀어 `(범위 안, 범위 밖, 모르는 코드)`를 돌려줍니다. | `retrieve.question_models` |
+| `hint_signals(text)` | "잉크·토너·팩스·터치스크린" 같은 약한 신호를 `{family, fax, display}`로 돌려줍니다. | `retrieve.py`(가중치, Step Q6) |
+| `models_for_condition(condition_text, doc_models)` | "MFC 모델의 경우" 같은 분류 표기를 모델 집합으로 바꿉니다. 모르는 표기면 예외를 냅니다. | `qsg.py` |
 
 ```json
 {
@@ -221,7 +231,7 @@
 
 ## 8. 평가 계획
 
-1. **QSG 질문셋**을 15문항 안팎으로 새로 만듭니다(`pipelines/jb/artifacts/qsg_eval.jsonl`). 각 문항에 정답 `document_id`·PDF 쪽을 둡니다.
+1. **QSG 질문셋**을 15문항 안팎으로 새로 만듭니다(`pipelines/jb/artifacts/qsg/qsg_eval.jsonl`). 각 문항에 정답 `document_id`·PDF 쪽을 둡니다.
    - 순서형 질문. 예: "DCP-T830DW 처음 설치할 때 잉크 채우기 전에 뭘 해야 하나요?"
    - 분기 질문. 예: "MFC-L2885DW에서 언어 바꾸는 방법", "DCP-L2640DW 수동 무선 설정"
    - 범위 밖 모델 질문(거절 확인). 예: "HL-L2480DW 토너 설치"
@@ -232,6 +242,8 @@
    - (b) 같은 단계 내용이 매뉴얼에 있으면 상위 5개에 QSG를 1개까지만 허용
 4. **결정성.** 두 번 빌드해서 QSG 청크의 SHA-256이 같은지 확인합니다. 매뉴얼 청크(`chunks.jsonl`·`chunks_B.jsonl` 중 매뉴얼 부분)의 SHA-256이 이전과 같은지도 확인합니다.
 5. **보충 효과(5.3절).** 보충한 경우와 하지 않은 경우를 QSG 질문셋으로 비교합니다.
+
+비교 방법(2026-11-24 결정): 새 비교 스크립트는 만들지 않습니다. `qsg.py --merge`로 매뉴얼 청크 뒤에 QSG 청크를 이어 붙인 파일(`chunks_Dp_qsg.jsonl`, 부모 `chunks_B_qsg.jsonl`)을 만들고, 기존 `artifacts/compare_retrieval.py`에 `--chunks`·`--parents`로 넣어 넣기 전과 후를 비교합니다. 3번 밀어내기 집계만 작은 스크립트 `artifacts/check_qsg_pushout.py`가 `compare_retrieval.py --log` 결과를 읽어 계산합니다.
 
 ## 9. 결정이 필요한 것
 
@@ -244,12 +256,31 @@
 | 반영 시점 | 청크가 바뀌면 `index_run_id`(현재 `a2ceaa3932aa`)가 달라지고, Preflight와 제출 기록을 새로 해야 합니다. 공식 제출 결과가 FINALIZED되기 전에는 색인을 바꾸지 않습니다. | 제출 일정에 맞춰 결정 |
 | `check_pdfs` 대상 | QSG 두 파일의 SHA-256을 추가 대상으로 등록할지 | 평가 규칙 확인 후 |
 
-## 10. 작업 순서
+## 10. 단계(Step)
 
-1. 7.3절 질문 모델 해석 수정과 `models.json` 카탈로그(범위·계열만). 색인은 그대로이고, 51문항 회귀를 확인합니다.
-2. 카탈로그 속성(`display`·`wired_lan`·`wireless`)을 레이저 매뉴얼 사양에서 채웁니다.
-3. `qsg_spec.json` 명세 작성. 쪽 이미지와 블록 좌표를 대조하고, 4절의 "확인 필요" 항목(② 2-A/2-B, ⑧ 분기 위치, ⑫ 분할 여부)을 확정합니다.
-4. `pipelines/jb/qsg.py` 어댑터: 명세 → `chunks_qsg.jsonl`·`chunks_qsg_B.jsonl`. 단위 테스트는 `tests/test_jb.py`에 추가합니다.
-5. QSG 질문셋 작성.
-6. 실험 색인(별도 폴더)을 만들고 8절 평가를 진행해 `artifacts/qsg_summary.md`를 씁니다.
-7. 9절 결정에 따라 `build_index`에 연결할지 정합니다.
+WorkPlace 등록용 작업은 [QSG 청킹 WorkPlace 작업 등록용](2026-11-24-qsg-workplace-tasks.md)에 있습니다.
+
+모든 단계에 다음 규칙이 적용됩니다.
+
+- 공식 색인 `data/.indexes/jb/`, 매뉴얼 청크(`chunks.jsonl`·`chunks_B.jsonl`), `__init__.py`의 `DEFAULTS`는 바꾸지 않습니다. 공식 제출 결과가 FINALIZED되기 전에는 `--build`도 실행하지 않습니다.
+- 실험 산출물은 `pipelines/jb/artifacts/qsg/` 아래에 둡니다.
+
+| Step | 내용 | 산출물 | 선행 | 완료 기준 |
+| --- | --- | --- | --- | --- |
+| Q0 | 평가 규칙 확인(사람). QSG 근거가 채점되는지, 문서 추가가 허용되는지 확인 | `docs/official-submission.md`에 결과 한 줄 | 없음 | 허용·불허·불명 중 하나로 기록. 불허면 Q7 이후는 실험으로만 둠 |
+| Q1 | 모델 카탈로그와 `models.py` 도입(범위·계열만). `parse.py`·`retrieve.py`가 카탈로그를 읽게 바꿈 | `models.json`, `models.py`, 테스트 | 없음 | `targets()`·`out_of_scope()`가 지금 `DOCUMENTS` 값과 순서까지 같음. `parse` 재실행 시 `blocks.jsonl` SHA-256 불변. 기존 테스트 통과 |
+| Q2 | 질문 모델 해석: 변형 표기 인식, 범위 밖 거절 조건 수정(7.3절 강한 신호) | `retrieve.question_models` 수정, 테스트 | Q1 | 7.3절 표의 네 질문이 기대대로 동작. 확장셋 51문항·DEV 10문항 필터 on MRR이 0.02 넘게 떨어지지 않음. 부당 거절 증가 0. `index_run_id` 불변 |
+| Q3 | 카탈로그 속성(`display`·`wired_lan`·`wireless`)을 매뉴얼에서 채움. 매뉴얼에 없는 5개 모델 기록 | `models.json` 속성과 출처 쪽, `models_attr_check.md` | Q1 | 범위 안 10개 모델 전부 속성과 출처 쪽이 있음. 확인 못 한 값은 `null`과 사유 |
+| Q4 | QSG 쪽 이미지 렌더링과 `qsg_spec.json` 작성. 4절의 "확인 필요" 항목 확정 | `qsg/pages/*.png`, `qsg_spec.json`, `qsg/spec_review.md` | 없음 | 모든 텍스트 블록이 영역 하나 또는 무시 목록에 속함. **사람 검토 통과** |
+| Q5 | `qsg.py` 어댑터: 명세 → 청크·부모, `--merge`로 합친 파일 | `qsg.py`, `chunks_qsg.jsonl`, `chunks_qsg_B.jsonl`, `qsg_excluded.jsonl`, `chunks_Dp_qsg.jsonl`, `chunks_B_qsg.jsonl`, 테스트 | Q3, Q4 | 스키마 검사 통과(`check_chunks.py`), 400토큰 초과 0, 두 번 빌드 SHA-256 같음, 범위 밖 모델 태그 0 |
+| Q6 | QSG 질문셋(15문항 안팎) 작성 | `qsg/qsg_eval.jsonl` | 없음(정답 쪽 확인에 Q4 이미지 사용) | 8절 1번의 네 유형을 모두 포함. **사람 검토 통과** |
+| Q7 | 실험 비교: 넣기 전과 후, 밀어내기, 보충 효과, 약한 신호 가중치 | `qsg/compare_qsg*.md/.jsonl`, `check_qsg_pushout.py`, `qsg_summary.md` | Q2, Q5, Q6 | 8절 2~5번 결과와 반영 여부 권고가 `qsg_summary.md`에 있음 |
+| Q8 | 반영(별도 결정 후). `build_index`에 QSG 연결, `check_pdfs` 대상 추가, 빌드, Preflight | 코드, 새 `index_run_id` | Q0 허용, Q7 권고, 제출 FINALIZED | 이 문서 범위 밖. 결정 후 따로 작업을 만듦 |
+
+병렬로 진행할 수 있는 묶음은 다음과 같습니다.
+
+- Q1 → Q2 → Q3 (같은 파일을 고치므로 순서대로)
+- Q4 (명세)
+- Q6 (질문셋)
+
+세 줄기가 모이는 Q5 → Q7은 순서대로 진행합니다.
