@@ -16,6 +16,7 @@ Retrievers:
     bm25   rank_bm25 BM25Okapi over kiwipiepy tokens: nouns (NN*), verb/adjective stems
            (VV*, VA*), foreign words (SL, lower-cased) and numbers (SN). Model codes are cut out
            with the jb MODEL regex first and kept as one upper-case token. No query expansion.
+           Implemented by pipelines.jb.retrieve.BM25Retriever / make_bm25_tokenizer.
            Skipped (with a printed note) when kiwipiepy or rank_bm25 is missing.
 
 Model filter (on): only units whose applicable_models contain a model code of the question
@@ -45,8 +46,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import compare_parse as cp  # noqa: E402  (also puts the repository root on sys.path)
-from pipelines.jb import MODEL  # noqa: E402
 from pipelines.jb.chunk import TOKEN_METHOD, count_tokens  # noqa: E402
+from pipelines.jb.retrieve import BM25Retriever, make_bm25_tokenizer  # noqa: E402,F401  (re-exported for compare_e1.py)
 
 ROOT = cp.ROOT
 TOP_K = cp.TOP_K
@@ -77,13 +78,15 @@ def chunk_unit(chunk):
     }
 
 
-def load_parents(path, records):
-    """Token counts of parent chunks: same file first, then sibling chunks_B*.jsonl files."""
+def load_parents(path, records, parent_files=None):
+    """Token counts of parent chunks: same file first, then `parent_files` (--parents) or, when
+    none are given, sibling chunks_B*.jsonl files."""
     wanted = {r.get("parent_chunk_id") for r in records} - {None}
     if not wanted:
         return {}
     tokens = {r["chunk_id"]: int(r["tokens"]) for r in records if r["chunk_id"] in wanted}
-    for sibling in sorted(path.parent.glob("chunks_B*.jsonl")):
+    candidates = parent_files if parent_files else sorted(path.parent.glob("chunks_B*.jsonl"))
+    for sibling in candidates:
         if wanted <= tokens.keys():
             break
         if sibling.resolve() == path.resolve() or "excluded" in sibling.stem:
@@ -97,11 +100,11 @@ def load_parents(path, records):
     return tokens
 
 
-def load_units(path):
+def load_units(path, parent_files=None):
     """Return (units, parent_tokens). chunks_* use embed_text; blocks.jsonl is read like stage 1."""
     records = read_jsonl(path)
     if records and "chunk_id" in records[0]:
-        return [chunk_unit(r) for r in records], load_parents(path, records)
+        return [chunk_unit(r) for r in records], load_parents(path, records, parent_files)
     units = cp.load_blocks(path)
     for unit in units:
         unit["tokens"] = count_tokens(unit["text"])
@@ -124,51 +127,15 @@ class TfidfIndex(cp.Index):
 
 
 class Bm25Index:
-    def __init__(self, units, tokenizer):
-        from rank_bm25 import BM25Okapi
+    """Unit-level adapter over pipelines.jb.retrieve.BM25Retriever (same index and ranking)."""
 
+    def __init__(self, units, tokenizer):
         self.units = units
-        self.tokenize = tokenizer
-        self.bm25 = BM25Okapi([tokenizer(unit["text"]) or ["\u0000"] for unit in units])
+        self.retriever = BM25Retriever([unit["text"] for unit in units], tokenizer)
 
     def search(self, question, allowed_models=None, k=MRR_K):
-        query = self.tokenize(question)
-        if not query:
-            return []
-        scores = self.bm25.get_scores(query)
-        ranked = [
-            (i, s) for i, s in enumerate(scores)
-            if s > 0 and (not allowed_models or self.units[i]["models"] & allowed_models)
-        ]
-        ranked.sort(key=lambda item: (-item[1], item[0]))
-        return [(self.units[i], float(s)) for i, s in ranked[:k]]
-
-
-def make_bm25_tokenizer():
-    """Return a tokenizer, or (None, reason) when kiwipiepy / rank_bm25 is missing."""
-    try:
-        import rank_bm25  # noqa: F401
-    except ImportError:
-        return None, "rank_bm25 is not installed"
-    try:
-        from kiwipiepy import Kiwi
-    except ImportError:
-        return None, "kiwipiepy is not installed"
-    kiwi = Kiwi()
-    keep = ("NN", "VV", "VA")
-
-    def tokenize(text):
-        codes = [code.upper() for code in MODEL.findall(text)]
-        rest = MODEL.sub(" ", text)
-        tokens = list(codes)
-        for token in kiwi.tokenize(rest):
-            if token.tag.startswith(keep):
-                tokens.append(token.form)
-            elif token.tag in ("SL", "SN"):
-                tokens.append(token.form.lower())
-        return tokens
-
-    return tokenize, None
+        mask = [bool(unit["models"] & allowed_models) for unit in self.units] if allowed_models else None
+        return [(self.units[i], s) for i, s in self.retriever.search(question, mask, k)]
 
 
 # ---------------------------------------------------------------- evaluation
@@ -308,6 +275,8 @@ def report(sets, args, page_source, notes):
         "- Hit·MRR은 답 있는 질문만, NoAns top1은 답 없는 질문의 1위 점수 평균(같은 행의 Ans top1과 비교, 행끼리는 척도가 다름)",
         "- 쪽 기준선은 모델 태그가 없어 항상 필터 off",
     ]
+    if args.parents:
+        out.append("- 부모 파일(--parents): " + ", ".join(f"`{p.name}`" for p in args.parents))
     out += [f"- 참고: {note}" for note in notes]
     out.append("")
     for name, questions, variants in sets:
@@ -326,6 +295,9 @@ def parse_args(argv=None):
     parser.add_argument("--retriever", nargs="+", choices=("tfidf", "bm25"), default=["tfidf", "bm25"])
     parser.add_argument("--model-filter", nargs="+", choices=("on", "off"), default=["on", "off"])
     parser.add_argument("--baseline-pages", action="store_true", help="include the page baseline")
+    parser.add_argument("--parents", type=Path, nargs="+",
+                        help="files holding the parent chunks (parent_chunk_id) for Evidence@5; "
+                             "default: the chunk file itself, then sibling chunks_B*.jsonl")
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     return parser.parse_args(argv)
@@ -355,7 +327,7 @@ def main(argv=None):
         pages, page_source = load_page_units(args.data_dir)
         inputs.append(("pages", pages, {}, ["off"]))
     for path in args.chunks:
-        units, parents = load_units(path)
+        units, parents = load_units(path, args.parents)
         inputs.append((path.stem, units, parents, filters))
 
     indexes = []  # (name, retriever, units, parents, filters, index)

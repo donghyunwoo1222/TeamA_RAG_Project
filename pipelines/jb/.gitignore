@@ -9,6 +9,13 @@
 !/artifacts/check_chunks.py
 !/artifacts/compare_chunks.py
 !/artifacts/chunk_samples.py
+!/artifacts/compare_e1.py
+!/artifacts/check_condition_split.py
+!/artifacts/compare_retrieval.py
+!/artifacts/stage3_step5_threshold.py
+!/artifacts/stage3_step7_repro.py
+!/artifacts/check_parents.py
+!/artifacts/show_chunks.py
 !/artifacts/stage1_review.md
 /.venv/
 __pycache__/

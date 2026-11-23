@@ -13,9 +13,51 @@ $ragPython = '.\.venv\Scripts\python.exe'
 
 - `__init__.py`에서 파싱, 검색, 답변을 변경하세요. 공용 실행기는 `build_index(data_dir)`와 `answer(question)`을 호출합니다.
 - 공용 패키지에 더 필요한 패키지는 이 폴더의 `requirements.txt`에 추가하세요.
-- Q01은 키 없이 실행됩니다. API를 추가할 때는 `.env.example`을 같은 폴더의 `.env`로 복사하고 필요한 키만 입력하세요. 파이프라인에서 해당 파일을 읽는 코드를 추가하면 됩니다.
-- 절 단위 파싱: `& $ragPython -m pipelines.jb.parse --out pipelines/jb/artifacts/blocks_base.jsonl` (모델 태그가 없어 제외된 절은 `blocks_base_excluded.jsonl`에 기록)
-- 블록 점검: `& $ragPython pipelines/jb/artifacts/check_parse.py pipelines/jb/artifacts/blocks_base.jsonl --out pipelines/jb/artifacts/check_base.txt --make-tag-review` (파일 두 개를 주면 나란히 비교, `tag_review.csv`에 정답이 있으면 태깅 정확도도 출력)
-- 파서 비교: `& $ragPython pipelines/jb/artifacts/compare_parse.py --blocks pipelines/jb/artifacts/blocks_base.jsonl --questions pipelines/jb/artifacts/jb_questions.jsonl --model-filter on off` (jb TF-IDF 검색기를 고정하고 쪽 단위 기준선과 블록 변형을 비교, 결과는 `artifacts/compare_results.md`)
-- 표 처리 변형: `& $ragPython -m pipelines.jb.parse --tables e2 --out pipelines/jb/artifacts/blocks_e2.jsonl` (pymupdf `find_tables()` → Markdown 표). `--tables e3`는 표가 없는 설정·기능·사양 쪽을 pdfplumber로 다시 시도하며, pdfplumber가 없으면 아무것도 쓰지 않고 종료합니다. e1/e2 예시는 `& $ragPython pipelines/jb/artifacts/table_samples.py`로 `artifacts/table_samples.md`에 씁니다.
+- API 키는 저장소 루트의 `.env`에 넣습니다(`embed.load_env()`가 읽음, Git 무시 대상). 키 이름은 아래 "3단계 > 필요한 것"을 보세요.
+- 테스트: pytest가 없으므로 `& $ragPython -m unittest tests.test_jb`로 실행합니다.
+- 절 단위 파싱(1단계 최종 기본값): `& $ragPython -m pipelines.jb.parse` → `artifacts/blocks.jsonl` (모델 태그가 없어 제외된 절은 `blocks_excluded.jsonl`에 기록). 기본 조합은 `--extractor pymupdf_blocks --models c1 --clean d2 --tables e1`이고, 블록마다 `headings`(굵은·큰 글씨 소제목) 목록이 붙습니다. "/"로 끝난 소제목 줄은 다음 줄과 합치고, 알림 라벨(중요·참고·경고·주의)과 그림 속 글자·숫자는 목록에서 뺍니다(본문에는 남김). 정리 전 결과는 `artifacts/blocks_stage1.jsonl`입니다. 근거는 `artifacts/stage1_summary.md`에 있습니다.
+- 이전 기준선 재현: `& $ragPython -m pipelines.jb.parse --extractor pymupdf --out pipelines/jb/artifacts/blocks_base.jsonl`. 추출·정제 변형은 `--extractor pypdf`(텍스트만 pypdf), `--clean d1`(줄 병합·그림 번호 제거 없음)입니다.
+- 블록 점검: `& $ragPython pipelines/jb/artifacts/check_parse.py pipelines/jb/artifacts/blocks_stage1.jsonl pipelines/jb/artifacts/blocks.jsonl --out pipelines/jb/artifacts/check_stage1_vs_final.txt` (headings 정리 전 `blocks_stage1.jsonl`과 현재 `blocks.jsonl`을 나란히 비교. 파일 하나만 주면 단일 리포트, `--make-tag-review`로 `tag_review.csv` 생성, 정답이 있으면 태깅 정확도도 출력)
+- 파서 비교: `& $ragPython pipelines/jb/artifacts/compare_parse.py --blocks pipelines/jb/artifacts/blocks.jsonl --questions pipelines/jb/artifacts/jb_questions.jsonl --model-filter on off` (jb TF-IDF 검색기를 고정하고 쪽 단위 기준선과 블록 변형을 비교, 결과는 `artifacts/compare_results.md`)
+- 표 처리 변형: `& $ragPython -m pipelines.jb.parse --tables e2 --out pipelines/jb/artifacts/blocks_e2.jsonl` (pymupdf `find_tables()` → Markdown 표). `--tables e3`는 표가 없는 설정·기능·사양 쪽을 pdfplumber(괘선 기준)로 다시 시도하며, pdfplumber가 없으면 아무것도 쓰지 않고 종료합니다. 표 검출은 쪽당 0.5~1초라 `--table-workers`(기본 min(8, CPU 수)) 프로세스로 나눠 돌립니다(실행 5~10분). e1/e2 예시는 `& $ragPython pipelines/jb/artifacts/table_samples.py --variant pipelines/jb/artifacts/blocks_e2.jsonl`로 `artifacts/table_samples.md`에 씁니다(기준은 `blocks.jsonl`).
+- 청킹(현재 기본값 D′, 3단계에서 D에서 바뀜): `& $ragPython -m pipelines.jb.chunk` → `artifacts/chunks.jsonl`(청킹 D′, 제외 블록은 `chunks_excluded.jsonl`). D·D′는 검색용 작은 청크(300토큰 안팎, 최대 400)이고, 답변에 넘길 부모 청크는 `parent_chunk_id`로 `artifacts/chunks_B.jsonl`에서 찾습니다. 그래서 `chunks.jsonl`을 쓰려면 `chunks_B.jsonl`도 같은 입력으로 만들어 두어야 합니다. 토큰은 tiktoken `cl100k_base`(없으면 `글자 수 × 0.71` 근사)로 셉니다. 근사로 세면 분할과 `chunk_id`가 달라지므로 두 파일은 같은 환경에서 만듭니다. 근거는 `artifacts/stage2_summary.md`에 있습니다.
+  - 전략별 파일: `--strategy A`(절 그대로) / `B`(구조 분할) / `D`를 주면 `artifacts/chunks_{A,B,D}.jsonl`에 씁니다. 2단계 기본값은 D였고, 3단계에서 D′로 바꿨습니다(근거 `artifacts/stage3_summary.md`).
+  - `--strategy Dp`(D′): D와 같은 부모(B 청크)를 쓰되, 표 조각의 이어지는 행에 행 머리 칸을 다시 채우고, 조각 끝 모델 그룹 줄을 다음 조각으로 넘기고, 예산을 넘는 표 행은 "•" 항목 경계로 자릅니다(`artifacts/chunks_Dp.jsonl`). 현재 기본값이며 옵션 없이 실행한 `chunks.jsonl`과 같습니다.
+  - 청크 점검: `& $ragPython pipelines/jb/artifacts/check_chunks.py pipelines/jb/artifacts/chunks_B.jsonl pipelines/jb/artifacts/chunks.jsonl --out pipelines/jb/artifacts/check_chunks.txt` (스키마, 2,048토큰 초과, 부모 블록과 태그·쪽 일치 여부를 봅니다. 파일 2개를 주면 나란히 비교하고, `--determinism`을 주면 두 번 다시 만들어 비교합니다)
+  - 청킹 비교: `& $ragPython pipelines/jb/artifacts/compare_chunks.py --baseline-pages --chunks pipelines/jb/artifacts/blocks.jsonl pipelines/jb/artifacts/chunks_A.jsonl pipelines/jb/artifacts/chunks_B.jsonl pipelines/jb/artifacts/chunks_D.jsonl --questions pipelines/jb/artifacts/jb_questions.jsonl pipelines/jb/artifacts/jb_eval.jsonl` (TF-IDF와 BM25(kiwipiepy)를 각각 필터 on/off로 돌리고, 결과를 `artifacts/compare_chunks.md`에 씁니다)
+  - 머리말(E1) 효과와 상위 5개 몰림: `& $ragPython pipelines/jb/artifacts/compare_e1.py pipelines/jb/artifacts pipelines/jb/artifacts/compare_e1.md`
+  - 모델 조건 분리 점검: `& $ragPython pipelines/jb/artifacts/check_condition_split.py pipelines/jb/artifacts/chunks_B.jsonl pipelines/jb/artifacts/chunks.jsonl` (조건만 있는 칸·줄이 청크 끝에 남은 경우와, 첫 칸이 빈 이어지는 행으로 시작해 행 머리의 모델 조건을 잃은 청크를 셉니다)
+  - 분할 예시: `& $ragPython pipelines/jb/artifacts/chunk_samples.py` → `artifacts/chunk_samples.md`(긴 블록 3개의 A·B 분할을 나란히)
+  - 근사 토큰(`글자 수 × 0.71`)으로 만든 이전 청크·비교·점검 파일은 `artifacts/stage2_approx/`에, 일회성 보조 스크립트는 `artifacts/stage2_scratch/`에 있습니다.
 - 검색 인덱스는 `data/.indexes/jb/`에 저장됩니다. 로컬 실험 결과는 이 폴더의 `artifacts/`에 두세요.
+
+## 3단계: 검색 (기본 구성 고정, 근거 `artifacts/stage3_summary.md`)
+
+기본 구성은 `__init__.py`의 `DEFAULTS` 한곳에 있습니다: 청킹 D′(`chunks.jsonl`, 부모 `chunks_B.jsonl`) · 임베딩 `gemini-embedding-2`(1,536차원, 접두어 입력) · 검색 A Vector(`retriever: "vector"`, 모델 필터 on, 다중 모델은 합집합 필터) · Re-ranking 끔 · 거절은 Vector 1위 코사인 < 0.736. `retriever: "hybrid"`로 바꾸면 검색 B(RRF k=60, 검색기별 후보 50, BM25:Vector = 1:2, 다중 모델 union)를 쓰며, 다시 빌드해야 합니다(검색기는 `index_run_id`에 들어감). BM25 토큰은 A에서도 색인에 남아 질문 임베딩 실패 시 대체 검색에 쓰입니다. `build_index`는 검색기 값, `chunk.DEFAULT_STRATEGY`·`retrieve.STEP4_HYBRID`가 이 값과 다르면 멈춥니다.
+
+### 필요한 것
+
+- 패키지: `requirements.txt`의 3단계 항목(numpy, tiktoken, kiwipiepy, rank_bm25, google-genai, python-dotenv, openai). torch·sentence-transformers는 KURE-v1 비교와 Re-ranking(검색 C) 실험에만 필요하고, 기본 실행(`--build`·`--question`·`--eval`·`--serve`)에는 필요 없습니다.
+- 환경 변수(루트 `.env`, `embed.load_env()`가 읽음): `GEMINI_API_KEY`는 기본 구성에 필수입니다. 색인을 만들 때 청크 임베딩, 질문마다 질문 임베딩에 씁니다. `OPENAI_API_KEY`는 `--embedder openai` 비교에만 필요합니다. 키가 없거나 질문 임베딩이 실패하면 answer는 BM25만으로 근거를 찾고 답 앞에 "검색 오류: …"를 붙입니다.
+
+### 명령
+
+```powershell
+& $ragPython main.py --pipeline jb --build        # PDF SHA-256 확인 → (없으면) parse → chunk D′·B → BM25 토큰 + Gemini 임베딩 → 색인
+& $ragPython main.py --pipeline jb --eval data/questions.jsonl
+& $ragPython main.py --pipeline jb --eval pipelines/jb/artifacts/jb_eval.jsonl   # 확장셋 51문항
+# 검색 A/B/C × 청킹 × 임베딩 비교 (결과 md + 질문별 jsonl)
+& $ragPython pipelines/jb/artifacts/compare_retrieval.py --chunks pipelines/jb/artifacts/chunks_D.jsonl pipelines/jb/artifacts/chunks_Dp.jsonl pipelines/jb/artifacts/chunks_B.jsonl --retriever bm25 vector hybrid --embedder gemini --weights 1:2 --multi-model union --out pipelines/jb/artifacts/compare_retrieval_stage3_final.md --log pipelines/jb/artifacts/compare_retrieval_stage3_final.jsonl
+& $ragPython pipelines/jb/artifacts/compare_retrieval.py --chunks pipelines/jb/artifacts/chunks_Dp.jsonl --retriever vector hybrid rerank --embedder gemini --weights 1:2 --multi-model union --model-filter on --rerank-top-n 30 20 50 --rerank-input text parent --log pipelines/jb/artifacts/compare_retrieval.jsonl   # 검색 C (GPU 권장)
+& $ragPython pipelines/jb/artifacts/stage3_step7_repro.py   # 빈 색인 폴더에서 다시 빌드해 index_run_id·--eval 응답이 같은지 확인 (data/.indexes/jb_step7_clean이 있으면 먼저 지움)
+& $ragPython pipelines/jb/artifacts/stage3_step5_threshold.py --prefix stage3_step7           # 거절 신호 분포·임계값 규칙
+& $ragPython pipelines/jb/artifacts/stage3_step5_threshold.py --check --prefix stage3_step7   # answer() 혼동표·evidence 적중·P95
+```
+
+`compare_retrieval.py`는 `--out`을 주지 않으면 `artifacts/compare_retrieval.md`를 덮어씁니다(그 파일의 손으로 쓴 Step 6 결론 절도 사라짐). `--embedder openai gemini kure`, `--model-filter on off`, `--k-rrf`, `--hybrid-candidates`, `--weights`, `--quiet` 등은 `--help`를 보세요.
+
+### 산출물과 색인 위치
+
+- 색인: `data/.indexes/jb/chunk_index.npz`(벡터 2,477×1,536 + gzip JSON: 메타·청크·부모 text·BM25 토큰), 사람용 메타 `chunk_index.json`(`index_run_id`는 청크·부모 SHA-256, 임베딩 모델, 구성으로 정해짐). 임베딩 캐시 `emb_{모델}_{청킹}.npy/.json`도 같은 폴더에 있습니다. `data/`는 Git에 올라가지 않습니다.
+- 질문별 검색 로그: `data/.logs/jb/retrieval.jsonl`(단계별 후보·점수·ms, 거절 신호)
+- 비교·요약: `artifacts/compare_retrieval*.md`(+ 같은 이름 `.jsonl`), `artifacts/stage3_step3~5_summary.md`, `artifacts/stage3_summary.md`, 재현 확인 `artifacts/stage3_step7_repro.txt`
