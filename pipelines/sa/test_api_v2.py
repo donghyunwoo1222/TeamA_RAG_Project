@@ -8,8 +8,10 @@ from unittest.mock import patch
 
 import httpx
 
-from . import answer_from_results
+from . import answer, answer_from_results
 from . import generation as api
+from .rerank import select_pages
+from .retrieval import page_sections
 
 
 QUESTION = "테스트 질문"
@@ -77,6 +79,49 @@ class ResponseTest(unittest.TestCase):
              patch.object(api, "request_completion", return_value=incomplete):
             with self.assertRaisesRegex(api.GenerationError, "did not report token usage"):
                 answer_from_results(QUESTION, PAGES)
+
+
+class RetrievalExperimentTest(unittest.TestCase):
+    def test_breadcrumb_continues_within_document_until_new_heading(self):
+        chunks = [
+            {"document_id": "a", "text": "Home > 부록 > 사양\n표 제목"},
+            {"document_id": "a", "text": "표 이어짐\nHome > 본문 예시"},
+            {"document_id": "a", "text": "Home > 부록 > 비품"},
+            {"document_id": "b", "text": "표지"},
+        ]
+        self.assertEqual(page_sections(chunks), [
+            ("부록", "사양"), ("부록", "사양"), ("부록", "비품"), (),
+        ])
+
+    def test_rerank_usage_and_generation_usage_are_added(self):
+        candidates = [dict(PAGES[0], pdf_page=number) for number in range(52, 58)]
+        selection = completion(content='{"page_ids":[6,1,5,4,3]}')
+        with patch("pipelines.sa.search", return_value=candidates) as lookup, \
+             patch.object(api, "local_settings", return_value={"OPENAI_API_KEY": "mock-key"}), \
+             patch.object(api, "request_completion", side_effect=[selection, completion()]) as calls:
+            result = answer(QUESTION, retriever="bm25", spec_boost=False, llm_rerank=True)
+        self.assertEqual(lookup.call_args.kwargs["limit"], 20)
+        self.assertEqual(result["retrieved_chunk_ids"][0], "MAN-LASER-CVL2508#p57")
+        self.assertEqual(result["usage"], api.response_usage(api.DEFAULT_MODEL, 620, 142))
+        self.assertLess(calls.call_args_list[0].args[2], calls.call_args_list[1].args[2])
+
+    def test_bad_selection_falls_back_and_still_records_usage(self):
+        candidates = [dict(PAGES[0], pdf_page=number) for number in range(52, 58)]
+        selection = completion(content='{"page_ids":[6,6,1,2,3]}')
+        with patch.object(api, "local_settings", return_value={"OPENAI_API_KEY": "mock-key"}), \
+             patch.object(api, "request_completion", side_effect=[selection, completion()]):
+            with patch("pipelines.sa.search", return_value=candidates):
+                result = answer(QUESTION, retriever="bm25", spec_boost=False, llm_rerank=True)
+        self.assertEqual(result["retrieved_chunk_ids"][0], "MAN-LASER-CVL2508#p52")
+        self.assertEqual(result["usage"]["total_tokens"], 762)
+
+    def test_too_little_time_for_rerank_keeps_lexical_order(self):
+        candidates = [dict(PAGES[0], pdf_page=number) for number in range(52, 58)]
+        with patch.object(api, "request_completion") as request:
+            pages, status = select_pages(QUESTION, candidates, deadline=monotonic() + 10)
+        request.assert_not_called()
+        self.assertEqual(pages, candidates[:5])
+        self.assertTrue(status.startswith("fallback"))
 
 
 class RetryTest(unittest.IsolatedAsyncioTestCase):

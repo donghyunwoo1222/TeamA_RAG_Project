@@ -15,7 +15,11 @@ from .generation import (
     DEFAULT_MODEL, LENGTH_MESSAGE, REQUEST_BUDGET, generate, local_settings,
     require_official_models, response_usage,
 )
-from .retrieval import bm25_ranking, bm25_weights, model_priority, models_in, search_query, terms, tfidf_ranking
+from .rerank import CANDIDATE_LIMIT, EVIDENCE_LIMIT, select_pages
+from .retrieval import (
+    PROCEDURE_QUERY, SPEC_QUERY, bm25_ranking, bm25_weights, model_priority,
+    models_in, page_sections, search_query, terms, tfidf_ranking,
+)
 
 
 DATA_DIR = Path(__file__).resolve().parents[2] / "data"
@@ -74,6 +78,9 @@ def build_index(data_dir):
                     "button_glyphs_fixed": True,
                 })
 
+    for chunk, section in zip(chunks, page_sections(chunks)):
+        chunk["section_path"] = section
+
     counts = [terms(chunk["text"]) for chunk in chunks]
     frequency = Counter(term for vector in counts for term in vector)
     idf = {term: math.log((len(chunks) + 1) / (df + 1)) + 1 for term, df in frequency.items()}
@@ -97,6 +104,7 @@ def build_index(data_dir):
         pending.unlink(missing_ok=True)
     load_index.cache_clear()
     load_bm25.cache_clear()
+    load_spec_pages.cache_clear()
     print(f"sa: indexed {len(chunks)} PDF pages in {path}")
 
 
@@ -112,6 +120,13 @@ def load_bm25(path, modified_ns):
     return bm25_weights(chunks), [models_in(chunk["text"]) for chunk in chunks]
 
 
+@lru_cache(maxsize=1)
+def load_spec_pages(path, modified_ns):
+    chunks = load_index(path, modified_ns)["chunks"]
+    paths = [chunk["section_path"] for chunk in chunks] if "section_path" in chunks[0] else page_sections(chunks)
+    return tuple(page for page, section in enumerate(paths) if "사양" in section)
+
+
 def index_location():
     path = DATA_DIR / ".indexes" / "sa" / "pages.json.gz"
     if not path.is_file():
@@ -120,16 +135,29 @@ def index_location():
 
 
 def prepare_server():
-    require_official_models(local_settings())
+    settings = local_settings()
+    require_official_models(settings)
     load_bm25(*index_location())
+    if search_flag(settings, "SA_SPEC_BOOST"):
+        load_spec_pages(*index_location())
+    search_flag(settings, "SA_LLM_RERANK")
 
 
-def search(question, *, retriever=None):
+def search_flag(settings, name):
+    value = os.environ.get(name, settings.get(name, "0")).strip()
+    if value not in {"0", "1"}:
+        raise ValueError(f"{name} must be 0 or 1")
+    return value == "1"
+
+
+def search(question, *, retriever=None, spec_boost=False, limit=EVIDENCE_LIMIT):
     if retriever is None:
         retriever = os.environ.get("SA_RETRIEVER") or local_settings().get("SA_RETRIEVER") or "bm25"
     retriever = retriever.strip().lower()
     if retriever not in {"tfidf", "bm25"}:
         raise ValueError("SA_RETRIEVER must be tfidf or bm25")
+    if retriever == "tfidf" and spec_boost:
+        raise ValueError("SA_SPEC_BOOST requires BM25")
 
     path, modified_ns = index_location()
     index = load_index(path, modified_ns)
@@ -138,8 +166,13 @@ def search(question, *, retriever=None):
         ranking = tfidf_ranking(index, query_terms)
     else:
         postings, page_models = load_bm25(path, modified_ns)
-        ranking = model_priority(bm25_ranking(postings, query_terms), models_in(question), page_models)
-    return [index["chunks"][page] for page in ranking[:5]]
+        spec_pages = ()
+        if spec_boost and SPEC_QUERY.search(question) and not PROCEDURE_QUERY.search(question):
+            spec_pages = load_spec_pages(path, modified_ns)
+        ranking = model_priority(
+            bm25_ranking(postings, query_terms, spec_pages=spec_pages), models_in(question), page_models,
+        )
+    return [index["chunks"][page] for page in ranking[:limit]]
 
 
 def generation_context(results):
@@ -162,11 +195,41 @@ def generation_context(results):
     return context
 
 
-def answer(question, *, model_override=None, on_usage=None):
+def answer(question, *, model_override=None, on_usage=None, retriever=None, spec_boost=None, llm_rerank=None):
     deadline = monotonic() + REQUEST_BUDGET
-    return answer_from_results(
-        question, search(question), model_override=model_override, on_usage=on_usage, deadline=deadline,
+    settings = local_settings()
+    require_official_models(settings, model_override)
+    if spec_boost is None:
+        spec_boost = search_flag(settings, "SA_SPEC_BOOST")
+    if llm_rerank is None:
+        llm_rerank = search_flag(settings, "SA_LLM_RERANK")
+    retriever = retriever or os.environ.get("SA_RETRIEVER") or settings.get("SA_RETRIEVER") or "bm25"
+    if llm_rerank and retriever.strip().lower() != "bm25":
+        raise ValueError("SA_LLM_RERANK requires BM25")
+    results = search(
+        question, retriever=retriever, spec_boost=spec_boost,
+        limit=CANDIDATE_LIMIT if llm_rerank else EVIDENCE_LIMIT,
     )
+    rerank_input = 0
+    rerank_output = 0
+
+    def record_rerank_usage(usage, model):
+        nonlocal rerank_input, rerank_output
+        rerank_input += usage["prompt_tokens"]
+        rerank_output += usage["completion_tokens"]
+        if on_usage is not None:
+            on_usage(usage, model)
+
+    if llm_rerank:
+        results, _ = select_pages(question, results, deadline=deadline, on_usage=record_rerank_usage)
+    result = answer_from_results(
+        question, results, model_override=model_override, on_usage=on_usage, deadline=deadline,
+    )
+    usage = result["usage"]
+    result["usage"] = response_usage(
+        usage["model"], usage["input_tokens"] + rerank_input, usage["output_tokens"] + rerank_output,
+    )
+    return result
 
 
 def answer_from_results(question, results, *, model_override=None, on_usage=None, deadline=None):

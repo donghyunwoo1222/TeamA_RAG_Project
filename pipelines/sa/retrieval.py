@@ -7,6 +7,28 @@ from collections import Counter, defaultdict
 
 MODEL = re.compile(r"\b(?:DCP|MFC|HL)-[A-Z0-9]+\b", re.ASCII | re.I)
 QUIET_MODE = re.compile(r"인쇄\s*소음|(?:정숙|저소음)\s*모드|quiet\s*mode", re.I)
+BREADCRUMB = re.compile(r"^Home\s*>\s*(.+)$", re.I)
+SPEC_QUERY = re.compile(
+    r"사양|유형|방식|인쇄\s*방법|전력|소비\s*전기|무게|중량|크기|치수|온도|습도|"
+    r"길이|너비|해상도|메모리|용량|속도|유선|이더넷|인터페이스|(?a:\b(?:LAN|USB)\b)|지원",
+    re.I,
+)
+PROCEDURE_QUERY = re.compile(r"어디에서\s*설정|어떻게\s*(?:설정|켜|꺼|재설정|연결)|단계|순서|오류")
+SPEC_BOOST = 1.75
+
+
+def page_sections(chunks):
+    """Carry the last top-of-page breadcrumb within each PDF."""
+    sections = {}
+    paths = []
+    for chunk in chunks:
+        document = chunk["document_id"]
+        first_line = chunk["text"].split("\n", 1)[0].strip()
+        match = BREADCRUMB.match(first_line)
+        if match:
+            sections[document] = tuple(part.strip() for part in match[1].split(">"))
+        paths.append(sections.get(document, ()))
+    return paths
 
 
 def terms(text):
@@ -57,11 +79,14 @@ def bm25_weights(chunks):
     return postings
 
 
-def bm25_ranking(postings, query_terms):
+def bm25_ranking(postings, query_terms, *, spec_pages=()):
     scores = Counter()
     for term in query_terms:
         for page, weight in postings.get(term, ()):
             scores[page] += weight
+    for page in spec_pages:
+        if page in scores:
+            scores[page] *= SPEC_BOOST
     return [page for page, _ in scores.most_common()]
 
 
