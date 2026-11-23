@@ -21,6 +21,7 @@ Usage (repository root):
 
 OPENAI_API_KEY is taken from the environment, or else from the repository-root .env (values are never
 printed). DH_MODE defaults to "official". Results go to data/.eval/<run>/ (ignored by Git).
+Hand-written notes in report.md below a line starting with "<!-- manual-analysis" survive --score-only.
 """
 
 import argparse
@@ -47,6 +48,7 @@ QUESTION_SECONDS = 60.0
 RETRY_STATUS = {500, 502, 503, 504}
 MAX_BYTES = 64_000
 JUDGMENTS = ("correct", "partial", "wrong")
+MANUAL_MARKER = "<!-- manual-analysis"   # report.md keeps this line and everything after it on re-score
 
 
 # ---------------------------------------------------------------- inputs
@@ -395,7 +397,14 @@ def write_report(out_dir, questions, by_id, names, summary, per_question, partia
             judged = f"{r['judgment']}{' (자동)' if r['auto'] else ''}" if r["judgment"] else "대기"
             lines.append(f"- **{name}** [{judged}] 근거 {pages}{' · 거절' if r['abstained'] else ''}: {answer or '(형식 실패)'}")
         lines.append("")
-    (out_dir / "report.md").write_text("\n".join(lines), encoding="utf-8")
+    report = out_dir / "report.md"
+    # Keep hand-written analysis: everything from the MANUAL_MARKER line on survives a re-score.
+    if report.exists():
+        old = report.read_text(encoding="utf-8")
+        at = old.find(MANUAL_MARKER)
+        if at >= 0:
+            lines += ["", old[at:].rstrip()]
+    report.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 # ---------------------------------------------------------------- main
