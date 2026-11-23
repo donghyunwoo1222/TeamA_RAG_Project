@@ -30,7 +30,7 @@ Usage (repository root):
     .venv/Scripts/python.exe pipelines/jb/artifacts/compare_retrieval.py \\
         --chunks pipelines/jb/artifacts/chunks_D.jsonl pipelines/jb/artifacts/chunks_B.jsonl \\
         --parents pipelines/jb/artifacts/chunks_B.jsonl \\
-        --questions pipelines/jb/artifacts/jb_questions.jsonl pipelines/jb/artifacts/jb_eval.jsonl \\
+        --questions eval/dev-questions.jsonl pipelines/jb/artifacts/jb_questions.jsonl pipelines/jb/artifacts/jb_eval.jsonl \\
         --retriever bm25 vector --embedder openai kure --model-filter on off \\
         --log pipelines/jb/artifacts/compare_retrieval.jsonl
 
@@ -63,7 +63,7 @@ MRR_K = cp.MRR_K
 CANDIDATES = 50  # candidates kept per stage (log, evidence, retrieved_chunk_ids)
 DEFAULT_OUT = HERE / "compare_retrieval.md"
 DEFAULT_PARENTS = HERE / "chunks_B.jsonl"
-DEFAULT_QUESTIONS = [HERE / "jb_questions.jsonl", HERE / "jb_eval.jsonl"]
+DEFAULT_QUESTIONS = [ROOT / "eval" / "dev-questions.jsonl", HERE / "jb_questions.jsonl", HERE / "jb_eval.jsonl"]
 RETRIEVERS = ("bm25", "vector", "hybrid", "rerank")
 STAGES = ("bm25", "embed_query", "vector", "rrf", "rerank")
 FOCUS = ["N04", "N01", "E07", "E04", "Q08"]

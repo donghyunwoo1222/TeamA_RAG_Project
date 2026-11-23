@@ -31,19 +31,19 @@ $ragPython = '.\.venv\Scripts\python.exe'
   - 근사 토큰(`글자 수 × 0.71`)으로 만든 이전 청크·비교·점검 파일은 `artifacts/stage2_approx/`에, 일회성 보조 스크립트는 `artifacts/stage2_scratch/`에 있습니다.
 - 검색 인덱스는 `data/.indexes/jb/`에 저장됩니다. 로컬 실험 결과는 이 폴더의 `artifacts/`에 두세요.
 
-## 3단계: 검색 (기본 구성 고정, 근거 `artifacts/stage3_summary.md`)
+## 3단계: 검색 (기본 구성 고정, 근거 `artifacts/grid54_summary.md` 7·8절, 이전 Gemini 기준 `artifacts/stage3_summary.md`)
 
-기본 구성은 `__init__.py`의 `DEFAULTS` 한곳에 있습니다: 청킹 D′(`chunks.jsonl`, 부모 `chunks_B.jsonl`) · 임베딩 `gemini-embedding-2`(1,536차원, 접두어 입력) · 검색 A Vector(`retriever: "vector"`, 모델 필터 on, 다중 모델은 합집합 필터) · Re-ranking 끔 · 거절은 Vector 1위 코사인 < 0.736. `retriever: "hybrid"`로 바꾸면 검색 B(RRF k=60, 검색기별 후보 50, BM25:Vector = 1:2, 다중 모델 union)를 쓰며, 다시 빌드해야 합니다(검색기는 `index_run_id`에 들어감). BM25 토큰은 A에서도 색인에 남아 질문 임베딩 실패 시 대체 검색에 쓰입니다. `build_index`는 검색기 값, `chunk.DEFAULT_STRATEGY`·`retrieve.STEP4_HYBRID`가 이 값과 다르면 멈춥니다.
+기본 구성은 `__init__.py`의 `DEFAULTS` 한곳에 있습니다. OpenAI 임베딩 기준 검색 구성 비교(grid54, 확장셋 필터 on MRR, 0.02 규칙)로 정한 공식 구성입니다: 청킹 D′(`chunks.jsonl`, 부모 `chunks_B.jsonl`, 최고 D와 0.0191 차이로 더 단순한 D′) · 임베딩 `text-embedding-3-small`(1,536차원, 공식 평가 허용 모델) · 검색 B Hybrid(`retriever: "hybrid"`, RRF k=60, 검색기별 후보 50, BM25:Vector = 1:1, 모델 필터 on, 다중 모델 union. OpenAI에서는 Hybrid 1:1 0.645가 BM25 0.617·Vector 0.598보다 높음) · Re-ranking 끔 · 거절은 Hybrid 1위 RRF 점수 < 0.0261(확장셋 + dev셋 기준, 부당 거절 0) · index_run_id `a2ceaa3932aa` · 답변은 상위 근거 5개(부모 text를 근거당 tiktoken 800토큰까지, 절 경로, document_id, PDF 쪽)와 질문으로 `generate.generate()`를 1회 호출합니다(`gpt-6-luna`, 프롬프트는 `__init__.py`의 `ANSWER_PROMPT`, `GENERATION = False`면 3단계 안내문 답변). LLM은 가격·출시일·보증 기간처럼 설명서가 다루지 않는 정보를 물을 때만 `[NO_ANSWER]`를 내고, 그러면 `abstained: true`, `evidence: []`가 됩니다. 호출이 실패하거나 30초를 넘기면 오류 문구 없이 안내문 답변으로 대체하고 로그에 `generation_error`를 남깁니다. 저소음 모드 질문은 LLM 없이 추출 답변을 씁니다(`QUIET_MODE_VIA_LLM`). 모든 응답에 Team Agent API v2 `usage`(model·SDK 토큰·total = input + output·embedding_model, LLM을 부르지 않으면 토큰 0)가 들어갑니다. 로그(`data/.logs/jb/retrieval.jsonl`)에는 `abstain_reason`(low_score / out_of_scope / llm_no_answer), 생성 시간, 토큰, 프롬프트 길이가 남습니다(점검: `artifacts/preflight_step3_summary.md`, `artifacts/preflight_step2_llm.md`)(근거: `artifacts/preflight_step1_summary.md`). `retriever: "vector"`로 바꾸면 검색 A를 쓰며, 다시 빌드해야 합니다(검색기는 `index_run_id`에 들어감). BM25 토큰은 질문 임베딩 실패 시 대체 검색에도 쓰입니다. `build_index`는 검색기 값, `chunk.DEFAULT_STRATEGY`·`retrieve.STEP4_HYBRID`가 이 값과 다르면 멈춥니다.
 
 ### 필요한 것
 
 - 패키지: `requirements.txt`의 3단계 항목(numpy, tiktoken, kiwipiepy, rank_bm25, google-genai, python-dotenv, openai). torch·sentence-transformers는 KURE-v1 비교와 Re-ranking(검색 C) 실험에만 필요하고, 기본 실행(`--build`·`--question`·`--eval`·`--serve`)에는 필요 없습니다.
-- 환경 변수(루트 `.env`, `embed.load_env()`가 읽음): `GEMINI_API_KEY`는 기본 구성에 필수입니다. 색인을 만들 때 청크 임베딩, 질문마다 질문 임베딩에 씁니다. `OPENAI_API_KEY`는 `--embedder openai` 비교에만 필요합니다. 키가 없거나 질문 임베딩이 실패하면 answer는 BM25만으로 근거를 찾고 답 앞에 "검색 오류: …"를 붙입니다.
+- 환경 변수(루트 `.env`, `embed.load_env()`가 읽음): `OPENAI_API_KEY`는 필수입니다(공식 임베딩 `text-embedding-3-small`). 색인을 만들 때 청크 임베딩, 질문마다 질문 임베딩에 씁니다. `GEMINI_API_KEY`는 비교 실험(`--embedder gemini`)에만 필요합니다. 공식 평가에서는 Gemini 임베딩을 쓸 수 없습니다(docs/official-submission.md 4절). 키가 없거나 질문 임베딩이 실패하면 answer는 BM25만으로 근거를 찾고 답 앞에 "검색 오류: …"를 붙입니다.
 
 ### 명령
 
 ```powershell
-& $ragPython main.py --pipeline jb --build        # PDF SHA-256 확인 → (없으면) parse → chunk D′·B → BM25 토큰 + Gemini 임베딩 → 색인
+& $ragPython main.py --pipeline jb --build        # PDF SHA-256 확인 → (없으면) parse → chunk D′·B → BM25 토큰 + text-embedding-3-small 임베딩 → 색인
 & $ragPython main.py --pipeline jb --eval data/questions.jsonl
 & $ragPython main.py --pipeline jb --eval pipelines/jb/artifacts/jb_eval.jsonl   # 확장셋 51문항
 # 검색 A/B/C × 청킹 × 임베딩 비교 (결과 md + 질문별 jsonl)
@@ -61,3 +61,46 @@ $ragPython = '.\.venv\Scripts\python.exe'
 - 색인: `data/.indexes/jb/chunk_index.npz`(벡터 2,477×1,536 + gzip JSON: 메타·청크·부모 text·BM25 토큰), 사람용 메타 `chunk_index.json`(`index_run_id`는 청크·부모 SHA-256, 임베딩 모델, 구성으로 정해짐). 임베딩 캐시 `emb_{모델}_{청킹}.npy/.json`도 같은 폴더에 있습니다. `data/`는 Git에 올라가지 않습니다.
 - 질문별 검색 로그: `data/.logs/jb/retrieval.jsonl`(단계별 후보·점수·ms, 거절 신호)
 - 비교·요약: `artifacts/compare_retrieval*.md`(+ 같은 이름 `.jsonl`), `artifacts/stage3_step3~5_summary.md`, `artifacts/stage3_summary.md`, 재현 확인 `artifacts/stage3_step7_repro.txt`
+
+## 공식 제출 실행
+
+규칙은 [공식 제출·평가 규칙](../../docs/official-submission.md), 절차는 [사전 테스트·첫 공식 제출 준비](../../docs/jb-preflight-tasks.md) 4절, 기록은 [제출 기록](../../docs/submissions.md)에 둡니다. 서버 PC에서 저장소 루트 기준으로 실행합니다.
+
+### 환경 변수
+
+- 루트 `.env`에 `OPENAI_API_KEY`(필수)를 넣습니다. 임베딩 `text-embedding-3-small`과 생성 `gpt-6-luna`가 모두 이 키를 씁니다. 키 이름만 `pipelines/jb/.env.example`에 있고, `.env`는 Git 무시 대상입니다.
+- `GEMINI_API_KEY`는 필요 없습니다(공식 평가에서 쓰지 않음).
+- 키 값은 answer·evidence·usage·로그·제출 메모·스크린샷 어디에도 넣지 않습니다.
+
+### 순서
+
+1. 제출할 main 커밋을 받아 둡니다. 실행 중인 코드가 제출 SHA와 같아야 합니다. `git rev-parse HEAD`로 40자리 SHA를 확인합니다.
+2. 색인 만들기와 `index_run_id` 확인:
+
+   ```powershell
+   & $ragPython main.py --pipeline jb --build
+   Get-Content data/.indexes/jb/chunk_index.json -Encoding utf8 | Select-String index_run_id
+   ```
+
+   11/23 1차 기준값은 **`a2ceaa3932aa`**입니다(Hybrid 1:1, `text-embedding-3-small`, D′, 근거 `artifacts/preflight_step1_summary.md` 5절). 값이 다르면 청크·임베딩·구성 중 하나가 달라진 것이므로, 원인을 확인하기 전에는 제출하지 않습니다.
+3. 로컬 Contract 검사(Portal Preflight 흉내): 서버를 띄우기 **전에** 실행합니다. `--spawn`이 8001번 포트로 서버를 잠시 띄웠다가 끕니다.
+
+   ```powershell
+   & $ragPython pipelines/jb/artifacts/preflight_check.py --spawn
+   ```
+
+   마지막 줄이 `ALL PASS`이고 종료 코드가 0이어야 합니다. 이미 서버가 떠 있으면 `--spawn` 대신 `--base-url http://127.0.0.1:8001`로 실행합니다.
+4. 서버 실행(`--host 0.0.0.0`이 꼭 필요합니다. 기본값 127.0.0.1이면 외부에서 접속할 수 없습니다):
+
+   ```powershell
+   & $ragPython main.py --pipeline jb --serve --host 0.0.0.0 --port 8001
+   ```
+
+5. 다른 PC나 휴대폰에서 `<외부 주소>/health`가 200인지 확인 → Portal [Agent 설정]의 Endpoint가 지금 주소와 같은지 확인 → Portal **사전 테스트** PASS(보고 모델이 `gpt-6-luna`·`text-embedding-3-small`이어야 함) → **공식 제출**(40자리 SHA, 메모 200자 이내) → `docs/submissions.md`에 기록.
+
+### 서버를 끄면 안 되는 때
+
+- Portal 사전 테스트를 실행하는 동안. PASS 뒤에는 Endpoint와 인증 방식을 바꾸지 않습니다(바꾸면 PASS가 만료됨).
+- **공식 제출 접수부터 결과가 FINALIZED될 때까지**(SUBMITTED → QUEUED → RUNNING → AUTO_EVALUATED → MANUAL_REVIEW → FINALIZED). 서버 프로세스·터널·PC(절전 포함)를 유지하고, 코드·`.env`·`data/.indexes/jb/` 색인을 바꾸지 않습니다. `--build`도 다시 실행하지 않습니다.
+- 그날 2차 제출을 할 예정이면 2차 결과가 FINALIZED될 때까지 계속 유지합니다.
+- 11/24 09:00(KST) 이전 사전 테스트 PASS는 그 시각에 만료됩니다(usage 필수화). 11/24 제출 전에 다시 실행합니다.
