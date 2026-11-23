@@ -9,9 +9,9 @@ answer(question); responses follow the Team Agent API (docs/project-plan.md sect
                 a temp file and swapped in, so a failed build leaves the previous index)
 - search        Vector (or Hybrid) ranking of the small chunks (model filter, union for multi-model questions)
 - answer        evidence = top 5 parents, retrieved_chunk_ids = top 20 small chunks, quiet-mode extractive
-                answer or a sentence pointing at the top evidence (LLM answers come in stage 4),
-                abstains for out-of-scope models or a low top-1 score; one log line per question in
-                data/.logs/jb/retrieval.jsonl
+                answer or one gpt-6-luna answer over the 5 parents (generate.py; guide sentence when the
+                call fails), abstains for out-of-scope models, a low top-1 score or an LLM "no evidence";
+                usage in every response; one log line per question in data/.logs/jb/retrieval.jsonl
 """
 
 import gzip
@@ -92,6 +92,14 @@ LOG_PATH = DATA_DIR / ".logs" / "jb" / "retrieval.jsonl"
 # Near-off safety net until stage-4 LLM abstention; re-tune there. (Gemini 0.736 retired.)
 ABSTAIN_SIGNAL = DEFAULTS["abstain"]["signal"]
 ABSTAIN_THRESHOLD = DEFAULTS["abstain"]["threshold"]
+
+# Stage 4 (minimal): answers that pass the score / scope checks go to one gpt-6-luna call over the EVIDENCE_K
+# parents (pipelines/jb/generate.py). The model abstains only when the core fact is on none of the pages
+# (narrow abstention; re-tune after C with the retrieval-hit x LLM-abstain table). A failed call keeps the
+# stage-3 guide sentence (never abstains because of an API error). The quiet-mode extractor stays LLM-free.
+# False turns generation off (stage-3 behaviour).
+GENERATION = True
+ABSTAIN_TEXT = "설명서에서 이 질문에 답할 근거를 찾지 못했습니다."
 
 
 def check_defaults():
@@ -513,6 +521,29 @@ def abstain_reason(result):
     return None
 
 
+def llm_answer(question, evidence, parents, targets, embedding_model, record):
+    """One generation call over the evidence parents; None (and the error in the log) when it fails."""
+    from pipelines.jb import generate as gen
+
+    pages = []
+    for pos, item in enumerate(evidence, 1):
+        parent = parents[item["parent_chunk_id"]]
+        pages.append({"key": f"E{pos}", "document_id": item["document_id"], "pdf_page": item["pdf_page"],
+                      "title": parent.get("title"), "section_path": parent.get("section_path"),
+                      "models": parent.get("applicable_models"), "text": parent.get("text")})
+    try:
+        generated = gen.generate(question, pages, targets, embedding_model)
+    except Exception as error:  # noqa: BLE001  API / timeout / bad output: keep the guide sentence
+        code = getattr(error, "code", None) or getattr(error, "status_code", None)
+        record["generation"] = {"ok": False, "error": f"{type(error).__name__}{f' {code}' if code else ''}: "
+                                                      f"{str(error)[:200]}"}
+        return None
+    record["generation"] = {"ok": True, "api_model": generated["api_model"], "abstained": generated["abstained"],
+                            "citations": generated["citations"]}
+    record["timings_ms"]["generate"] = round(generated["seconds"] * 1000, 3)
+    return generated
+
+
 def answer(question, request_id=None):
     from pipelines.jb import retrieve as rt
 
@@ -527,6 +558,11 @@ def answer(question, request_id=None):
     reason = abstain_reason(result)
     record["abstain"] = {"signal": ABSTAIN_SIGNAL, "threshold": ABSTAIN_THRESHOLD,
                          "value": (result["signal"] or {}).get(ABSTAIN_SIGNAL), "reason": reason}
+    from pipelines.jb import generate as gen
+
+    embedding_model = getattr(index, "meta", {}).get("config", {}).get("embedding", {}).get(
+        "model", "text-embedding-3-small")
+    usage = gen.zero_usage(embedding_model)
 
     if reason == "out_of_scope":
         kind = "abstain"
@@ -534,7 +570,7 @@ def answer(question, request_id=None):
                 "설명서 근거로 답할 수 없습니다.")
     elif reason:
         kind = "abstain"
-        text = "설명서에서 이 질문에 답할 근거를 찾지 못했습니다."
+        text = ABSTAIN_TEXT
     else:
         kind, text = "guide", None
         if len(result["targets"]) == 1 and QUIET_MODE.search(question):
@@ -545,6 +581,18 @@ def answer(question, request_id=None):
                     kind, text = "quiet_mode", extracted
                     evidence.insert(0, evidence.pop(pos))  # the parent the answer came from goes first
                     break
+        if text is None and GENERATION and evidence:
+            generated = llm_answer(question, evidence, parents, result["targets"], embedding_model, record)
+            if generated is not None:
+                usage = generated["usage"]
+                if generated["abstained"]:
+                    kind, text, reason = "llm_abstain", ABSTAIN_TEXT, "llm_no_evidence"
+                    record["abstain"]["reason"] = reason
+                else:
+                    kind, text = "llm", generated["answer"]
+                    # Cited parents first (in citation order), then the rest in retrieval order.
+                    cited = [evidence[int(key[1:]) - 1] for key in generated["citations"]]
+                    evidence = cited + [e for e in evidence if e not in cited]
         if text is None:
             text = guide_answer(evidence, parents)
             if result["fallback"]:
@@ -557,6 +605,7 @@ def answer(question, request_id=None):
                                           for e in evidence],
         "abstained": abstained,
         "retrieved_chunk_ids": retrieved,
+        "usage": usage,
     }
     record.update({
         "answer_kind": kind,
@@ -564,6 +613,7 @@ def answer(question, request_id=None):
         "answer": text,
         "evidence": [] if abstained else evidence,
         "retrieved_chunk_ids": retrieved,
+        "usage": usage,
     })
     record["timings_ms"]["answer_total"] = round((time.perf_counter() - started) * 1000, 3)
     write_log(record)

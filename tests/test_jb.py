@@ -49,9 +49,40 @@ class JbAnswerTest(unittest.TestCase):
         )
         self.assertIsNone(jb.quiet_mode_answer(QUIET_TEXT, "MFC-T930DW"))
 
-    def run_answer(self, result, question="DCP-T730DW 용지 걸림 해결"):
-        with patch.object(jb, "run_search", return_value=result), patch.object(jb, "write_log"):
+    def run_answer(self, result, question="DCP-T730DW 용지 걸림 해결", generation=False):
+        with patch.object(jb, "run_search", return_value=result), patch.object(jb, "write_log"), \
+                patch.object(jb, "GENERATION", generation):
             return jb.answer(question)
+
+    def generated(self, answer="답변", abstained=False, citations=("E2",)):
+        usage = {"model": "gpt-6-luna", "input_tokens": 100, "output_tokens": 20, "total_tokens": 120,
+                 "embedding_model": "text-embedding-3-small"}
+        return {"answer": answer, "abstained": abstained, "citations": list(citations), "usage": usage,
+                "api_model": "gpt-6-luna", "seconds": 0.1}
+
+    def test_llm_answer_puts_cited_page_first_and_reports_usage(self):
+        parents = [parent("A#p10#01", 10, "용지 걸림"), parent("A#p20#01", 20, "드럼 교체")]
+        with patch("pipelines.jb.generate.generate", return_value=self.generated("드럼을 교체하세요.")):
+            response = self.run_answer(fake_result(FakeIndex(parents), [(0, 0.05), (1, 0.04)]), generation=True)
+        self.assertFalse(response["abstained"])
+        self.assertEqual(response["answer"], "드럼을 교체하세요.")
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [20, 10])
+        self.assertEqual(response["usage"]["total_tokens"], 120)
+
+    def test_llm_abstention_and_failure(self):
+        parents = [parent("A#p10#01", 10, "용지 걸림")]
+        result = fake_result(FakeIndex(parents), [(0, 0.05)])
+        with patch("pipelines.jb.generate.generate", return_value=self.generated("없음", True, ())):
+            response = self.run_answer(result, generation=True)
+        self.assertTrue(response["abstained"])
+        self.assertEqual(response["evidence"], [])
+        self.assertEqual(response["usage"]["input_tokens"], 100)  # tokens of the abstaining call are reported
+        with patch("pipelines.jb.generate.generate", side_effect=TimeoutError("slow")):
+            response = self.run_answer(fake_result(FakeIndex(parents), [(0, 0.05)]), generation=True)
+        self.assertFalse(response["abstained"])                    # an API failure never abstains
+        self.assertIn("확인하세요", response["answer"])
+        self.assertEqual(response["usage"]["total_tokens"], 0)
+        self.assertEqual(response["usage"]["model"], "gpt-6-luna")
 
     def test_guide_sentence_and_unique_pages(self):
         parents = [parent("A#p10#01", 10, "용지 걸림", printed=4), parent("A#p10#02", 10, "다른 절"),
