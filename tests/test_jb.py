@@ -540,17 +540,26 @@ class ModelCatalogTest(unittest.TestCase):
         for code, attrs in catalog.items():
             self.assertEqual(attrs["fax"], code.startswith("MFC-"), code)
             self.assertEqual(attrs["family"], "inkjet" if "-T" in code else "laser", code)
-            for key in ("display", "wired_lan", "wireless"):
-                self.assertIsNone(attrs[key], code)
+            if attrs["manual"] is not None:  # Step Q3: every manual model has all three values
+                for key in ("display", "wired_lan", "wireless"):
+                    self.assertIsNotNone(attrs[key], (code, key))
+                    self.assertEqual(attrs["source"][key]["document_id"], attrs["manual"])
         qsg_only = ("DCP-L2600D", "DCP-L2625DW", "MFC-L2806DW", "MFC-L2861DW", "MFC-L2886DW")
         for code in qsg_only:
             self.assertFalse(catalog[code]["in_scope"])
             self.assertIsNone(catalog[code]["manual"])
-            self.assertEqual(catalog[code]["note"], "QSG에만 표기")
+            self.assertTrue(catalog[code]["note"].startswith("QSG에만 표기"))
+            for key in ("display", "wired_lan", "wireless"):
+                self.assertIsNone(catalog[code][key], code)
+        # spot checks against the spec pages (laser p622/p627, inkjet p456/p462)
+        self.assertEqual(catalog["MFC-L2885DW"]["display"], "touch")
+        self.assertEqual(catalog["HL-L2464DW"]["display"], "lcd")
+        self.assertFalse(catalog["HL-L2464DW"]["wired_lan"])
+        self.assertFalse(catalog["DCP-T730DW"]["wired_lan"])
+        self.assertTrue(catalog["DCP-T830DW"]["wired_lan"])
+        self.assertEqual(catalog["MFC-T930DW"]["display"], "lcd")
         with self.assertRaises(NotImplementedError):
             models.hint_signals("잉크")
-        with self.assertRaises(NotImplementedError):
-            models.models_for_condition("MFC 모델의 경우", ())
 
     def test_check_catalog_rejects_bad_entries(self):
         from pipelines.jb import models
@@ -558,12 +567,66 @@ class ModelCatalogTest(unittest.TestCase):
         good = {"family": "laser", "in_scope": True, "manual": "M", "fax": True, "display": None,
                 "wired_lan": None, "wireless": None}
         models.check_catalog({"MFC-L2885DW": good})
+        ref = {"document_id": "M", "pdf_page": 622}
+        sourced = {**good, "display": "none", "wired_lan": False, "wireless": True,
+                   "source": {"display": ref, "wired_lan": ref, "wireless": ref}}
+        models.check_catalog({"MFC-L2885DW": sourced})
         for bad in ({**good, "family": "toner"}, {**good, "display": "big"}, {**good, "extra": 1},
-                    {k: v for k, v in good.items() if k != "fax"}, {**good, "manual": None}):
+                    {k: v for k, v in good.items() if k != "fax"}, {**good, "manual": None},
+                    {**good, "fax": False}, {**good, "wired_lan": "yes"}, {**good, "note": 1},
+                    {**good, "display": "touch"},  # value without a source page
+                    {**good, "source": {"display": ref}},  # source for a null value
+                    {**sourced, "source": {**sourced["source"], "fax": ref}},
+                    {**sourced, "source": {**sourced["source"], "display": {"document_id": "X", "pdf_page": 1}}},
+                    {**sourced, "source": {**sourced["source"], "display": {"document_id": "M", "pdf_page": 0}}},
+                    {**sourced, "source": {**sourced["source"], "display": {"document_id": "M"}}}):
             with self.assertRaises(models.CatalogError):
                 models.check_catalog({"MFC-L2885DW": bad})
         with self.assertRaises(models.CatalogError):
+            models.check_catalog({"DCP-L2605DW": good})  # fax true on a DCP model
+        with self.assertRaises(models.CatalogError):
             models._no_duplicates([("A", 1), ("A", 2)])
+
+
+LASER_MODELS = OLD_DOCUMENT_MODELS["MAN-LASER-CVL2508"][0] + OLD_DOCUMENT_MODELS["MAN-LASER-CVL2508"][1]
+
+
+class ModelsForConditionTest(unittest.TestCase):
+    def test_laser_class_wordings(self):
+        from pipelines.jb import models
+
+        expected = {
+            "터치스크린 모델의 경우:": ("MFC-L2885DW", "HL-L2480DW", "DCP-L2680DW", "MFC-L2820DW",
+                                 "MFC-L2880DW", "MFC-L2880DWXL", "MFC-L2920DW"),
+            "LCD 모델의 경우:": ("HL-L2464DW", "DCP-L2605DW", "DCP-L2640DW", "MFC-L2805DW", "MFC-L2800DW"),
+            "• LCD DCP 모델의 경우:": ("DCP-L2605DW", "DCP-L2640DW"),
+            "전화선 연결 (MFC 모델의 경우)": ("MFC-L2805DW", "MFC-L2885DW", "MFC-L2800DW", "MFC-L2820DW",
+                                      "MFC-L2880DW", "MFC-L2880DWXL", "MFC-L2920DW"),
+            "수동 무선 설정 (무선 모델)": LASER_MODELS,
+            "네트워크 케이블 (유선 네트워크 모델만 해당)": tuple(m for m in LASER_MODELS if m != "HL-L2464DW"),
+        }
+        for text, models_ in expected.items():
+            self.assertEqual(models.models_for_condition(text, LASER_MODELS), models_, text)
+        # out-of-scope models are kept, order follows doc_models
+        self.assertEqual(models.models_for_condition("터치스크린 모델", ("HL-L2480DW", "MFC-L2885DW")),
+                         ("HL-L2480DW", "MFC-L2885DW"))
+        self.assertEqual(models.models_for_condition("MFC 모델의 경우", ()), ())
+
+    def test_errors(self):
+        from pipelines.jb import models
+
+        for text in ("컬러 모델의 경우", "", None, "터치스크린 모델 및 LCD 모델", "비무선 모델"):
+            with self.assertRaises(models.ConditionError, msg=text):
+                models.models_for_condition(text, LASER_MODELS)
+        with self.assertRaises(models.ConditionError):
+            models.models_for_condition("MFC 모델", ("MFC-X1",))
+        # QSG-only models have null display/network values -> cannot decide
+        for text in ("터치스크린 모델", "LCD DCP 모델", "무선 모델", "유선 네트워크 모델"):
+            with self.assertRaises(models.ConditionError, msg=text):
+                models.models_for_condition(text, ("DCP-L2605DW", "DCP-L2625DW"))
+        # fax is known for every model, so the MFC wording still works for them
+        self.assertEqual(models.models_for_condition("MFC 모델", ("DCP-L2625DW", "MFC-L2806DW")),
+                         ("MFC-L2806DW",))
 
 
 class QuestionModelsTest(unittest.TestCase):
