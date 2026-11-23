@@ -65,7 +65,7 @@ DEFAULTS = {
     "hybrid": {"k_rrf": 60, "candidates": 50, "weights": [1, 1], "multi_model": "union"},
     "rerank": None,               # e.g. {"model": retrieve.RERANK_MODEL, "top_n": 20, "input": "text"} to re-test C
     "abstain": {"signal": "rrf_top1", "threshold": 0.0261},  # extended + dev sets, 0 false rejections
-    # Step 3 (page-continuation safety net, answer side): when one of the top EVIDENCE_K parents is a
+    # Step 3 (page-continuation safety net, answer side): when one of the top LLM_EVIDENCE_K parents is a
     # continuation that starts at the top of a page, the previous parent of the same block goes to the LLM
     # right before it (at most max_added per question). See attach_neighbors().
     # Page-split Step 5 (artifacts/page_split_summary.md): on. Search metrics are unchanged (answer side
@@ -77,6 +77,12 @@ DEFAULTS = {
     # (missing feature -> say so and name the model's alternative; footnote belongs to its own item; check
     # the model list in a row's parentheses). v2 adopted together with neighbor (page-split Step 5, config B).
     "prompt_version": "v2",
+    # Parents sent to the LLM (D1 review: D1-06 / D1-07 / D1-30). The LLM gets the top k DISTINCT PARENTS
+    # in rank order; the response evidence stays the top EVIDENCE_K distinct pages. Before, the LLM got the
+    # page-deduplicated 5, so a second parent on an already listed page was dropped (D1-06: the 470 W row
+    # parent p622#01 behind p622#02) and spec-table parents ranked 6-8 never reached it (D1-07 I458 ADF
+    # 20 sheets, D1-30 L625 address book 200). k=5 restores the old parent count (still parent-deduped).
+    "llm_evidence": {"k": 8},
 }
 CHUNKS_FILE = ARTIFACTS / "chunks.jsonl"        # D′ small chunks (chunk.DEFAULT_STRATEGY must equal CHUNKING)
 PARENTS_FILE = ARTIFACTS / "chunks_B.jsonl"     # B parents (evidence unit)
@@ -87,6 +93,7 @@ HYBRID = DEFAULTS["hybrid"]                     # = retrieve.STEP4_HYBRID
 RERANK = DEFAULTS["rerank"]                     # None: answer() uses Hybrid order (search B)
 NEIGHBOR = DEFAULTS["neighbor"]                 # {"enabled", "max_added"}; read at answer time
 PROMPT_VERSION = DEFAULTS["prompt_version"]     # generate.PROMPT_VERSIONS
+LLM_EVIDENCE_K = DEFAULTS["llm_evidence"]["k"]  # distinct parents sent to the answer LLM
 SEARCH_K = 50                                   # ranked candidates kept (log, evidence, retrieved ids)
 EVIDENCE_K = 5
 MAX_RETRIEVED_IDS = 20
@@ -110,7 +117,7 @@ ABSTAIN_SIGNAL = DEFAULTS["abstain"]["signal"]
 ABSTAIN_THRESHOLD = DEFAULTS["abstain"]["threshold"]
 
 # Stage 4 / Preflight step 3: answers that pass the score / scope checks go to ONE generate() call
-# (pipelines/jb/generate.py, gpt-6-luna) over the top EVIDENCE_K parents (text, section path, document_id,
+# (pipelines/jb/generate.py, gpt-6-luna) over the top LLM_EVIDENCE_K distinct parents (text, section path, document_id,
 # PDF page) and the question. ANSWER_PROMPT asks for NO_ANSWER_MARKER when the evidence cannot answer the
 # core of the question (narrow abstention, docs/2026-11-23-tasks.md C). A failed / timed-out call keeps the
 # stage-3 guide sentence with no error prefix (never abstains because of an API error) and logs
@@ -533,14 +540,8 @@ def guide_answer(evidence, parents):
 def evidence_pages(candidates, chunks, parents):
     """Set each candidate's reported pdf_page / printed_page (EVIDENCE_PAGE), keep the parent start as
     parent_pdf_page, then keep the first EVIDENCE_K candidates on distinct (document_id, pdf_page)."""
-    wanted = {item["chunk_id"] for item in candidates}
-    by_id = {c["chunk_id"]: c for c in chunks if c["chunk_id"] in wanted}
     evidence, pages = [], set()
-    for item in candidates:
-        parent = parents[item["parent_chunk_id"]]
-        source = by_id[item["chunk_id"]] if EVIDENCE_PAGE == "chunk_start" else parent
-        item = {**item, "parent_pdf_page": parent.get("pdf_page_start"),
-                "pdf_page": source.get("pdf_page_start"), "printed_page": source.get("printed_page_start")}
+    for item in with_pages(candidates, chunks, parents):
         key = (item["document_id"], item["pdf_page"])
         if key not in pages:
             pages.add(key)
@@ -548,6 +549,26 @@ def evidence_pages(candidates, chunks, parents):
             if len(evidence) == EVIDENCE_K:
                 break
     return evidence
+
+
+def with_pages(candidates, chunks, parents):
+    """Candidates with the reported pdf_page / printed_page (EVIDENCE_PAGE) and parent_pdf_page set."""
+    wanted = {item["chunk_id"] for item in candidates}
+    by_id = {c["chunk_id"]: c for c in chunks if c["chunk_id"] in wanted}
+    out = []
+    for item in candidates:
+        parent = parents[item["parent_chunk_id"]]
+        source = by_id[item["chunk_id"]] if EVIDENCE_PAGE == "chunk_start" else parent
+        out.append({**item, "parent_pdf_page": parent.get("pdf_page_start"),
+                    "pdf_page": source.get("pdf_page_start"), "printed_page": source.get("printed_page_start")})
+    return out
+
+
+def llm_parents(candidates, chunks, parents, k=None):
+    """The first k candidates (distinct parents, rank order; to_evidence already dedupes parents), pages set
+    as in evidence_pages(). Two parents on one page both stay: they hold different rows of that page."""
+    k = LLM_EVIDENCE_K if k is None else k
+    return with_pages(candidates[:k], chunks, parents)
 
 
 # ---------------------------------------------------------------- neighbor parents (Step 3)
@@ -952,11 +973,11 @@ def _answer(question, request_id, started, state):
                     evidence.insert(0, evidence.pop(pos))  # the parent the answer came from goes first
                     break
         if text is None and GENERATION and evidence:
-            llm_evidence = evidence
+            llm_evidence = llm_parents(candidates, chunks, parents)
             if NEIGHBOR.get("enabled"):
                 try:
                     llm_evidence, added, record["neighbor"] = attach_neighbors(
-                        evidence, index, int(NEIGHBOR.get("max_added", 2)))
+                        llm_evidence, index, int(NEIGHBOR.get("max_added", 2)))
                     evidence = merge_evidence(evidence, added)
                 except Exception as error:  # noqa: BLE001  the safety net must not break the answer
                     record["neighbor"] = {"enabled": True, "added": [], "error": error_text(error)}

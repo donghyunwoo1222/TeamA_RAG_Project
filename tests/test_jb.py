@@ -223,6 +223,22 @@ class JbAnswerTest(unittest.TestCase):
                                                 {"document_id": "MAN-INKJET-CVT830", "pdf_page": 20}])
         self.assertEqual(response["retrieved_chunk_ids"], ["A#p10#01", "A#p10#02", "A#p20#01"])
 
+    def test_llm_gets_distinct_parents_response_keeps_five_pages(self):
+        # D1-06: two parents on page 10 (different rows); D1-07/D1-30: the answer parent ranked past 5 pages
+        parents = [parent("A#p10#02", 10, "복사 행", text="복사 490 W"),
+                   parent("A#p10#01", 10, "인쇄 행", text="인쇄 470 W")]
+        parents += [parent(f"A#p{p}#01", p, f"절 {p}") for p in (20, 30, 40, 50, 60, 70, 80, 90)]
+        ranked = [(i, 0.05 - i * 0.001) for i in range(len(parents))]
+        llm = FakeLLM("인쇄 시 약 470 W입니다.")
+        with patch.object(jb, "NEIGHBOR", {"enabled": False}):
+            response = self.run_answer(fake_result(FakeIndex(parents), ranked), generation=True, llm=llm)
+        prompt = json.dumps(llm.calls[0][0], ensure_ascii=False)
+        self.assertIn("인쇄 470 W", prompt)          # second parent on page 10 is not dropped
+        self.assertIn("절 70", prompt)               # 8 parents: ranks 1-8
+        self.assertNotIn("절 80", prompt)
+        self.assertEqual(self.logged[0]["generation"]["evidence"], jb.LLM_EVIDENCE_K)
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [10, 20, 30, 40, 50])
+
     def test_evidence_page_follows_best_small_chunk(self):
         big = parent("A#p30#01", 30, "사양", printed=24)
         big["pdf_page_end"] = 32
