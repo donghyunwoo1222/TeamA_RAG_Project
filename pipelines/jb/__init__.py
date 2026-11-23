@@ -65,6 +65,14 @@ DEFAULTS = {
     "hybrid": {"k_rrf": 60, "candidates": 50, "weights": [1, 1], "multi_model": "union"},
     "rerank": None,               # e.g. {"model": retrieve.RERANK_MODEL, "top_n": 20, "input": "text"} to re-test C
     "abstain": {"signal": "rrf_top1", "threshold": 0.0261},  # extended + dev sets, 0 false rejections
+    # Step 3 (page-continuation safety net, answer side): when one of the top EVIDENCE_K parents is a
+    # continuation that starts at the top of a page, the previous parent of the same block goes to the LLM
+    # right before it (at most max_added per question). Off by default. See attach_neighbors().
+    "neighbor": {"enabled": False, "max_added": 2},
+    # Answer-prompt version (generate.answer_prompt): "v1" = ANSWER_PROMPT as before, "v2" = + Step 4 rules
+    # (missing feature -> say so and name the model's alternative; footnote belongs to its own item; check
+    # the model list in a row's parentheses). v1 stays the default until the eval decides.
+    "prompt_version": "v1",
 }
 CHUNKS_FILE = ARTIFACTS / "chunks.jsonl"        # D′ small chunks (chunk.DEFAULT_STRATEGY must equal CHUNKING)
 PARENTS_FILE = ARTIFACTS / "chunks_B.jsonl"     # B parents (evidence unit)
@@ -73,6 +81,8 @@ CHUNKING = DEFAULTS["chunking"]               # embedding cache slug: data/.inde
 EMBEDDER = DEFAULTS["embedder"]                 # embed.make_embedder key: text-embedding-3-small, 1,536 dims
 HYBRID = DEFAULTS["hybrid"]                     # = retrieve.STEP4_HYBRID
 RERANK = DEFAULTS["rerank"]                     # None: answer() uses Hybrid order (search B)
+NEIGHBOR = DEFAULTS["neighbor"]                 # {"enabled", "max_added"}; read at answer time
+PROMPT_VERSION = DEFAULTS["prompt_version"]     # generate.PROMPT_VERSIONS
 SEARCH_K = 50                                   # ranked candidates kept (log, evidence, retrieved ids)
 EVIDENCE_K = 5
 MAX_RETRIEVED_IDS = 20
@@ -153,6 +163,10 @@ def check_defaults():
         problems.append(f"retrieve.STEP4_HYBRID {rt.STEP4_HYBRID} != HYBRID {HYBRID}")
     if RERANK is not None:
         problems.append("RERANK is set but answer() has no re-ranking step yet (search C not adopted)")
+    from pipelines.jb import generate as gen
+
+    if PROMPT_VERSION not in gen.PROMPT_VERSIONS:
+        problems.append(f"PROMPT_VERSION {PROMPT_VERSION!r} not in {gen.PROMPT_VERSIONS}")
     if problems:
         raise ValueError("jb defaults disagree: " + "; ".join(problems))
 
@@ -532,6 +546,176 @@ def evidence_pages(candidates, chunks, parents):
     return evidence
 
 
+# ---------------------------------------------------------------- neighbor parents (Step 3)
+# A table or sentence cut at a page boundary leaves its start in the last parent of page p and its rest in
+# the first parent of page p + 1. When the second one is among the top parents, the first one is handed to
+# the LLM too. The index payload has no block_id / part order, so they are read from PARENTS_FILE, and only
+# when its SHA-256 equals the index's parents_sha256 (the index is not rebuilt for this).
+# Continuation tests (same as pipelines/jb/artifacts/page_split_survey.py, Step 1):
+#   table      the parent's body starts with a table whose first row (after an all-blank header row)
+#              - has an empty first cell                                     "table_blank_first_cell"
+#              - repeats a header row of the previous parent's tables        "table_header_repeat"
+#              - repeats a first-column value of the previous parent        "table_first_cell_repeat"
+#              - has a cell that is a model list closed by ")" with no "("   "table_model_list_close"
+#                (any cell, not only the first: the merged label column sits before the model list, as
+#                in the inkjet "용지 입력 | DCP-T730DW/ DCP-T735DW) |" row of PDF p.460)
+#   paragraph  the previous parent's last line has no sentence end and the parent's first line is no
+#              new list item / heading                                       "paragraph_continues"
+# "Starts at the top of a page" = the previous parent of the block ends on an earlier page.
+
+NEIGHBOR_SENTENCE_END = re.compile(r"(?:[.:;!?。…]|다|요)[\"'”’)\]]*$")
+NEIGHBOR_NEW_ITEM = re.compile(r"^\s*(?:•|-|>>|\d+\.|\d+\)|[a-z]\.\s|※|참고|중요|주의|경고|관련\s*(?:모델|정보|내용))")
+NEIGHBOR_MODEL = re.compile(r"\b(?:DCP|MFC|HL)\s*-?\s*[A-Z]+\d+[A-Z0-9]*", re.I)
+MODEL_GROUP_LINE = re.compile(r"^\s*(?:DCP|MFC|HL)-[A-Z0-9]+(?:\s*/\s*(?:DCP|MFC|HL)-[A-Z0-9]+)*\s*$", re.ASCII | re.I)
+SEPARATOR_ROW = re.compile(r"^\|(?:\s*:?-{3,}:?\s*\|)+\s*$")
+
+
+def _key(text):
+    return re.sub(r"[^0-9A-Za-z가-힣]", "", text or "")
+
+
+def _cells(line):
+    body = line.strip()
+    body = body[1:] if body.startswith("|") else body
+    body = body[:-1] if body.endswith("|") else body
+    return [cell.strip() for cell in re.split(r"(?<!\\)\|", body)]
+
+
+def body_lines(parent):
+    """Non-blank text lines without the repeated prefix (title / 'title > heading' / model-group line)."""
+    lines = [line.strip() for line in (parent.get("text") or "").split("\n") if line.strip()]
+    title = (parent.get("title") or "").strip()
+    while lines and (lines[0] == title or (title and lines[0].startswith(title + " > "))
+                     or MODEL_GROUP_LINE.match(lines[0])):
+        lines.pop(0)
+    return lines
+
+
+def table_rows(lines):
+    """[(cells, is_header)] of every table row in lines (separator rows dropped)."""
+    rows = []
+    for i, line in enumerate(lines):
+        if line.startswith("|") and not SEPARATOR_ROW.match(line):
+            header = i + 1 < len(lines) and bool(SEPARATOR_ROW.match(lines[i + 1]))
+            rows.append((_cells(line), header))
+    return rows
+
+
+def first_table_row(lines):
+    """Cells of the first table row at the very start of lines, skipping an all-blank header row; or None."""
+    if not lines or not lines[0].startswith("|"):
+        return None
+    rows = []
+    for line in lines:
+        if not line.startswith("|"):
+            break
+        if not SEPARATOR_ROW.match(line):
+            rows.append(_cells(line))
+    for row in rows:
+        if any(row):
+            return row
+    return None
+
+
+def closing_model_cell(cell):
+    cell = re.sub(r"[\s,\-]+$", "", cell or "")
+    return cell.endswith(")") and cell.count(")") > cell.count("(") and bool(NEIGHBOR_MODEL.search(cell))
+
+
+def continuation_reason(prev, parent):
+    """Why `parent` continues `prev` (the previous parent of its block), or None. Page position is checked
+    by the caller."""
+    body, before = body_lines(parent), body_lines(prev)
+    if not body or not before:
+        return None
+    row = first_table_row(body)
+    if row is not None:
+        if not row[0]:
+            return "table_blank_first_cell"
+        prev_rows = table_rows(before)
+        if _key("".join(row)) in {_key("".join(cells)) for cells, header in prev_rows if header}:
+            return "table_header_repeat"
+        if _key(row[0]) and _key(row[0]) in {_key(cells[0]) for cells, _ in prev_rows if cells and cells[0]}:
+            return "table_first_cell_repeat"
+        if any(closing_model_cell(cell) for cell in row):
+            return "table_model_list_close"
+        return None
+    last = before[-1]
+    if last.startswith("|") or body[0].startswith("|"):
+        return None
+    if not NEIGHBOR_SENTENCE_END.search(last) and not NEIGHBOR_NEW_ITEM.match(body[0]):
+        return "paragraph_continues"
+    return None
+
+
+@lru_cache(maxsize=1)
+def parent_order(path, _modified_ns):
+    """(sha256, {chunk_id: previous chunk_id of the same block or None}, {chunk_id: compact record})."""
+    previous, records, last = {}, {}, {}
+    with Path(path).open(encoding="utf-8") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            block = item.get("block_id") or item["chunk_id"]
+            previous[item["chunk_id"]] = last.get(block)
+            last[block] = item["chunk_id"]
+            records[item["chunk_id"]] = compact_chunk(item, with_text=True)
+    return sha256_file(path), previous, records
+
+
+def attach_neighbors(evidence, index, max_added):
+    """(LLM evidence with attached parents, attached evidence items, log info). Attached parents go right
+    before the parent they precede; a parent already in the evidence is not attached again."""
+    info = {"enabled": True, "max_added": max_added, "added": []}
+    if not PARENTS_FILE.is_file():
+        info["skipped"] = "parents_file_missing"
+        return evidence, [], info
+    sha, previous, records = parent_order(PARENTS_FILE, PARENTS_FILE.stat().st_mtime_ns)
+    if sha != index.meta.get("parents_sha256"):
+        info["skipped"] = "parents_file_differs_from_index"
+        return evidence, [], info
+    parents = index.parents
+    present = {item["parent_chunk_id"] for item in evidence}
+    llm_evidence, added = [], []
+    for item in evidence:
+        pid = item["parent_chunk_id"]
+        prev_id = previous.get(pid)
+        if len(added) < max_added and prev_id and prev_id not in present:
+            parent, prev = parents.get(pid) or records.get(pid), parents.get(prev_id) or records.get(prev_id)
+            if parent and prev and (prev.get("pdf_page_end") or 0) < (parent.get("pdf_page_start") or 0):
+                reason = continuation_reason(prev, parent)
+                if reason:
+                    extra = {"chunk_id": None, "parent_chunk_id": prev_id, "document_id": prev["document_id"],
+                             "pdf_page": prev.get("pdf_page_end"), "printed_page": None,
+                             "parent_pdf_page": prev.get("pdf_page_start"), "neighbor_of": pid,
+                             "neighbor_reason": reason, "_record": prev}
+                    llm_evidence.append(extra)
+                    added.append(extra)
+                    present.add(prev_id)
+                    info["added"].append({"parent_chunk_id": prev_id, "before": pid, "reason": reason,
+                                          "pdf_page": extra["pdf_page"]})
+        llm_evidence.append(item)
+    return llm_evidence, added, info
+
+
+def merge_evidence(evidence, added, limit=EVIDENCE_K):
+    """Response evidence with attached parents. Order: the original top parents first (their rank order),
+    then the attached previous parents, cut at `limit` - so an attached parent only fills a slot the
+    original ranking left empty and never pushes a ranked parent out. A page already listed is skipped,
+    as in evidence_pages()."""
+    out, pages = [], set()
+    for item in list(evidence) + list(added):
+        key = (item["document_id"], item["pdf_page"])
+        if key in pages:
+            continue
+        pages.add(key)
+        out.append({k: v for k, v in item.items() if k != "_record"})
+        if len(out) == limit:
+            break
+    return out
+
+
 # ---------------------------------------------------------------- answer
 
 _LOG_LOCK = threading.Lock()
@@ -603,9 +787,12 @@ def section_label(parent):
 
 def build_messages(question, evidence, parents, targets):
     """(messages, log info). One block per evidence parent: document, PDF page, section path, models, text."""
+    from pipelines.jb import generate as gen
+
+    system = gen.answer_prompt(ANSWER_PROMPT, PROMPT_VERSION)
     blocks, clipped = [], 0
     for pos, item in enumerate(evidence, 1):
-        parent = parents[item["parent_chunk_id"]]
+        parent = item.get("_record") or parents[item["parent_chunk_id"]]   # _record: attached neighbor
         text, count = clip_tokens((parent.get("text") or "").strip())
         clipped += bool(count and count > EVIDENCE_TOKEN_CAP)
         manual = MANUAL_LABELS.get(item["document_id"], "")
@@ -614,12 +801,13 @@ def build_messages(question, evidence, parents, targets):
                       f"절: {section_label(parent)}\n적용 모델: {models}\n{text}")
     user = (f"[질문 모델] {', '.join(sorted(targets)) or '질문에 모델 없음'}\n\n[근거]\n" + "\n\n".join(blocks)
             + f"\n\n[질문] {question}")
-    messages = [{"role": "system", "content": ANSWER_PROMPT}, {"role": "user", "content": user}]
-    chars = len(ANSWER_PROMPT) + len(user)
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    chars = len(system) + len(user)
     encoding = token_encoding()
     # prompt_tokens_tiktoken is a local count for the log only; usage always carries the SDK numbers.
     info = {"evidence": len(blocks), "evidence_clipped": clipped, "prompt_chars": chars,
-            "prompt_tokens_tiktoken": (len(encoding.encode(ANSWER_PROMPT)) + len(encoding.encode(user))
+            "prompt_version": PROMPT_VERSION,
+            "prompt_tokens_tiktoken": (len(encoding.encode(system)) + len(encoding.encode(user))
                                        if encoding else None)}
     return messages, info
 
@@ -760,7 +948,15 @@ def _answer(question, request_id, started, state):
                     evidence.insert(0, evidence.pop(pos))  # the parent the answer came from goes first
                     break
         if text is None and GENERATION and evidence:
-            generated = llm_answer(question, evidence, parents, result["targets"], record, started)
+            llm_evidence = evidence
+            if NEIGHBOR.get("enabled"):
+                try:
+                    llm_evidence, added, record["neighbor"] = attach_neighbors(
+                        evidence, index, int(NEIGHBOR.get("max_added", 2)))
+                    evidence = merge_evidence(evidence, added)
+                except Exception as error:  # noqa: BLE001  the safety net must not break the answer
+                    record["neighbor"] = {"enabled": True, "added": [], "error": error_text(error)}
+            generated = llm_answer(question, llm_evidence, parents, result["targets"], record, started)
             state["tokens"] = (generated["input_tokens"], generated["output_tokens"])
             usage = make_usage(generated["input_tokens"], generated["output_tokens"], embedding_model)
             if generated["abstained"]:

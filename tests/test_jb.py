@@ -371,5 +371,110 @@ class MergePageTablesTest(unittest.TestCase):
         self.assertEqual(len(plain), 4)
 
 
+def bparent(chunk_id, page, text, title="사양", end=None):
+    return {**parent(chunk_id, page, title, text=text), "pdf_page_end": end or page}
+
+
+class NeighborTest(unittest.TestCase):
+    PREV_TABLE = ("사양 > 인쇄 용지 사양\n| 용지 입력 | 용지함 | 용지 유형 | 일반 용지 |\n| --- | --- | --- | --- |\n"
+                  "|  | 다용도 용지함 (DCP-T530DW/ | 용지 크기 | A4 |")
+
+    def test_table_continuations(self):
+        prev = bparent("D#p459#02", 459, self.PREV_TABLE)
+        cases = {
+            "table_blank_first_cell": "사양 > 인쇄 용지 사양\n|  | 계속 | 용지 크기 | A5 |\n| --- | --- | --- | --- |",
+            "table_header_repeat": "사양 > 인쇄 용지 사양\n| 용지 입력 | 용지함 | 용지 유형 | 일반 용지 |\n| --- | --- | --- | --- |",
+            "table_first_cell_repeat": "사양 > 인쇄 용지 사양\n| 용지 입력 | 다른 칸 | 최대 | 1매 |\n| --- | --- | --- | --- |",
+            "table_model_list_close": "사양 > 인쇄 용지 사양\n| 출력 | DCP-T730DW/ DCP-T735DW) | 최대 | 1매 |",
+        }
+        for reason, text in cases.items():
+            with self.subTest(reason=reason):
+                self.assertEqual(jb.continuation_reason(prev, bparent("D#p460#01", 460, text)), reason)
+        # a new table with its own header and a non-blank first cell is not a continuation
+        new = bparent("D#p460#02", 460, "사양 > 팩스 사양\n| 호환성 | ITU-T 그룹 3 |\n| --- | --- |")
+        self.assertIsNone(jb.continuation_reason(prev, new))
+        # an all-blank header row is skipped: the first real row decides
+        blank_head = bparent("D#p460#03", 460, "사양 > 문서\n|  |  |\n| --- | --- |\n| 해상도 | 1200dpi |")
+        self.assertIsNone(jb.continuation_reason(prev, blank_head))
+
+    def test_paragraph_continuation(self):
+        cut = bparent("D#p10#01", 10, "용지 걸림\n걸린 용지를 천천히 당겨서", title="용지 걸림")
+        done = bparent("D#p10#01", 10, "용지 걸림\n걸린 용지를 천천히 당겨 꺼냅니다.", title="용지 걸림")
+        rest = bparent("D#p11#01", 11, "용지 걸림\n제품 밖으로 꺼냅니다.", title="용지 걸림")
+        step = bparent("D#p11#01", 11, "용지 걸림\n2. 덮개를 닫습니다.", title="용지 걸림")
+        self.assertEqual(jb.continuation_reason(cut, rest), "paragraph_continues")
+        self.assertIsNone(jb.continuation_reason(done, rest))   # sentence ended
+        self.assertIsNone(jb.continuation_reason(cut, step))    # next starts a new list item
+
+    def neighbor_index(self, parents, sha="abc"):
+        index = FakeIndex(parents)
+        index.meta = {"parents_sha256": sha}
+        order = {p["chunk_id"]: (parents[i - 1]["chunk_id"] if i else None) for i, p in enumerate(parents)}
+        records = {p["chunk_id"]: p for p in parents}
+        return index, patch.object(jb, "parent_order", return_value=(sha, order, records))
+
+    def test_attach_puts_previous_parent_right_before(self):
+        prev = bparent("D#p459#02", 459, self.PREV_TABLE)
+        cont = bparent("D#p460#01", 460, "사양 > 인쇄 용지 사양\n| 용지 입력 | DCP-T730DW/ DCP-T735DW) | 최대 | 1매 |")
+        index, order = self.neighbor_index([prev, cont])
+        evidence = [{"chunk_id": "c1", "parent_chunk_id": "D#p460#01", "document_id": cont["document_id"],
+                     "pdf_page": 460}]
+        with order:
+            llm_evidence, added, info = jb.attach_neighbors(evidence, index, 2)
+        self.assertEqual([e["parent_chunk_id"] for e in llm_evidence], ["D#p459#02", "D#p460#01"])
+        self.assertEqual(info["added"], [{"parent_chunk_id": "D#p459#02", "before": "D#p460#01",
+                                          "reason": "table_first_cell_repeat", "pdf_page": 459}])
+        # previous parent on the same page: the continuation does not start at a page top -> nothing added
+        same_page = {**prev, "pdf_page_start": 460, "pdf_page_end": 460}
+        index, order = self.neighbor_index([same_page, cont])
+        with order:
+            self.assertEqual(jb.attach_neighbors(evidence, index, 2)[1], [])
+        # index built from another chunks_B.jsonl: skipped, logged
+        index, order = self.neighbor_index([prev, cont])
+        index.meta["parents_sha256"] = "other"
+        with order:
+            _, added, info = jb.attach_neighbors(evidence, index, 2)
+        self.assertEqual((added, info["skipped"]), ([], "parents_file_differs_from_index"))
+
+    def test_evidence_keeps_five_and_ranked_parents_first(self):
+        ranked = [{"document_id": "D", "pdf_page": p, "parent_chunk_id": f"D#{p}"} for p in (10, 20, 30, 40, 50)]
+        added = [{"document_id": "D", "pdf_page": 9, "parent_chunk_id": "D#9", "_record": {}}]
+        merged = jb.merge_evidence(ranked, added)
+        self.assertEqual(len(merged), 5)
+        self.assertEqual([e["pdf_page"] for e in merged], [10, 20, 30, 40, 50])   # no ranked parent pushed out
+        merged = jb.merge_evidence(ranked[:3], added + [{"document_id": "D", "pdf_page": 20, "parent_chunk_id": "x"}])
+        self.assertEqual([e["pdf_page"] for e in merged], [10, 20, 30, 9])         # fills free slots, page dedup
+        self.assertNotIn("_record", merged[-1])
+
+    def test_answer_with_neighbor_logs_and_feeds_llm(self):
+        prev = bparent("D#p459#02", 459, self.PREV_TABLE)
+        cont = bparent("D#p460#01", 460, "사양 > 인쇄 용지 사양\n|  | DCP-T730DW/ DCP-T735DW) | 최대 | 1매 |")
+        index, order = self.neighbor_index([prev, cont])
+        result = fake_result(index, [(1, 0.05)])
+        llm, logged = FakeLLM(), []
+        with order, patch.object(jb, "NEIGHBOR", {"enabled": True, "max_added": 2}), \
+                patch.object(jb, "PROMPT_VERSION", "v2"), patch.object(jb, "run_search", return_value=result), \
+                patch.object(jb, "write_log", side_effect=logged.append), patch.object(jb, "GENERATION", True), \
+                patch("pipelines.jb.generate.generate", llm):
+            response = jb.answer("DCP-T730DW 다용도 용지함 용량")
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [460, 459])
+        self.assertEqual(logged[0]["neighbor"]["added"][0]["reason"], "table_blank_first_cell")
+        system, user = (m["content"] for m in llm.calls[0][0])
+        self.assertLess(user.index("PDF 459쪽"), user.index("PDF 460쪽"))
+        self.assertIn("9. ", system)
+        self.assertEqual(logged[0]["generation"]["prompt_version"], "v2")
+
+    def test_prompt_versions(self):
+        from pipelines.jb import generate as gen
+
+        self.assertEqual(gen.answer_prompt(jb.ANSWER_PROMPT, "v1"), jb.ANSWER_PROMPT)
+        v2 = gen.answer_prompt(jb.ANSWER_PROMPT, "v2")
+        self.assertTrue(v2.startswith(jb.ANSWER_PROMPT))
+        self.assertEqual([n for n in range(1, 10) if f"\n{n}. " in "\n" + v2], list(range(1, 10)))
+        with self.assertRaises(ValueError):
+            gen.answer_prompt(jb.ANSWER_PROMPT, "v3")
+        self.assertEqual(jb.DEFAULTS["neighbor"], {"enabled": False, "max_added": 2})
+
+
 if __name__ == "__main__":
     unittest.main()
