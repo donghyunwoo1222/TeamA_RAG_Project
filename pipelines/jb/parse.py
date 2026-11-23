@@ -32,6 +32,18 @@ Variant options (defaults first):
                           기능 테이블/표, 사양) are retried with pdfplumber's ruling-line strategy
                           (needs pdfplumber installed)
     --table-workers N     processes for find_tables() in e2/e3 (default min(8, CPUs)); same output
+    --merge-page-tables   (off by default; e2 only) the last table on page p and the first table on p+1 of
+                          one block become one table when: p's table ends in the bottom 20 % with nothing
+                          below it (page number already removed), p+1's table starts in the top 20 % with
+                          only Home path lines above it, both have the same column count, and p+1's first
+                          row repeats p's header row (or p's first row when no header was detected;
+                          dropped) or the label carried down p's first column
+                          (shown blank). A cell of p's last row (blank cells take the value above) ending in
+                          "/" or with "(" open is joined with the same column of p+1's first data row.
+                          Anything else stays as it is. The merged table sits where p's table was; the block
+                          gets "merged_tables" [{pdf_page_start, pdf_page_end, tables, header_rows_dropped,
+                          rows_joined}]; its own page range is unchanged.
+                          e.g. --tables e2 --merge-page-tables --out pipelines/jb/artifacts/blocks_e2m.jsonl
 """
 
 import argparse
@@ -87,10 +99,20 @@ class Line:
     size: float = 10.0
     full: bool = False  # reaches the right edge of its column (wrapped line)
     y1: float = 0.0
-    table: tuple = None  # e2/e3: (table key, Markdown) when the line lies inside a detected table
+    table: tuple = None  # e2/e3: (table key, Markdown, TableInfo) when the line lies inside a detected table
     bold: bool = False  # pymupdf_blocks: every non-blank span is bold
     in_image: bool = False  # pymupdf_blocks: the line's centre lies on an image block
     role: str = None  # pymupdf_blocks: "title" / "heading" / "figure" / "body"
+
+
+@dataclass
+class TableInfo:
+    """One detected table on one page, kept as cells for --merge-page-tables."""
+    page: int
+    bbox: tuple
+    height: float
+    header: list  # all "" when the table has no header row
+    rows: list
 
 
 @dataclass
@@ -341,6 +363,18 @@ def table_markdown(rows, header=None):
     `header` is a separate header row (pymupdf "external" header). Without one the first row
     is kept as the header when every cell is short and filled; otherwise the header is blank.
     """
+    grid = table_grid(rows, header)
+    return None if grid is None else render_markdown(*grid)
+
+
+def render_markdown(header, rows):
+    lines = ["| " + " | ".join(header) + " |", "|" + "|".join(" --- " for _ in header) + "|"]
+    lines += ["| " + " | ".join(row) + " |" for row in rows]
+    return "\n".join(lines)
+
+
+def table_grid(rows, header=None):
+    """table_markdown() before rendering: (header cells, row cells), or None. A blank header is all ""."""
     rows = [[cell_text(cell) for cell in row] for row in rows if row]
     header = [cell_text(cell) for cell in header] if header else None
     width = max([len(row) for row in rows] + [len(header) if header else 0], default=0)
@@ -356,9 +390,7 @@ def table_markdown(rows, header=None):
         return None
     if header is None:
         header = rows.pop(0) if len(rows) >= 2 and looks_like_header(rows[0]) else [""] * len(keep)
-    lines = ["| " + " | ".join(header) + " |", "|" + "|".join(" --- " for _ in keep) + "|"]
-    lines += ["| " + " | ".join(row) + " |" for row in rows]
-    return "\n".join(lines)
+    return header, rows
 
 
 def inside(line, bbox, tolerance=1.0):
@@ -473,11 +505,11 @@ class TableDetector:
         tables = []
         for table in found:
             rows = self.rows_from_lines(table, lines) if lines else table["extracted"]
-            markdown = table_markdown(rows, table["header"])
-            if markdown is None:
+            grid = table_grid(rows, table["header"])
+            if grid is None:
                 stats["tables_rejected_shape"] += 1
                 continue
-            tables.append((table["bbox"], markdown))
+            tables.append((table["bbox"], render_markdown(*grid), grid))
         return tables
 
     def plumber_tables(self, number, stats):
@@ -488,12 +520,13 @@ class TableDetector:
         for name, settings in (("lines", None),):
             tables = []
             for table in page.find_tables(settings):
-                markdown = table_markdown(table.extract())
+                grid = table_grid(table.extract())
+                markdown = None if grid is None else render_markdown(*grid)
                 if markdown is None or (name == "text" and markdown.count("\n") < 4):
                     stats["tables_rejected_shape"] += 1
                     continue
                 x0, y0, x1, y1 = table.bbox
-                tables.append(((x0 - dx, y0 - dy, x1 - dx, y1 - dy), markdown))
+                tables.append(((x0 - dx, y0 - dy, x1 - dx, y1 - dy), markdown, grid))
             if tables:
                 stats[f"fallback_found_{name}"] += 1
                 return tables
@@ -521,7 +554,7 @@ class TableDetector:
             stats["fallback_pages_tried"] += 1
             tables = self.plumber_tables(number, stats)
             stats["tables_pdfplumber"] += len(tables)
-        for k, (bbox, markdown) in enumerate(tables):
+        for k, (bbox, markdown, grid) in enumerate(tables):
             members = self.members(lines, bbox, markdown, by_text)
             if any(HOME.match(line.text) for line in members):
                 stats["tables_rejected_home"] += 1  # a frame around the whole page, not a table
@@ -530,8 +563,9 @@ class TableDetector:
             if not members:
                 stats["tables_rejected_empty"] += 1
                 continue
+            info = TableInfo(number, tuple(bbox), page.rect.height, list(grid[0]), [list(r) for r in grid[1]])
             for line in members:
-                line.table = ((number, k), markdown)
+                line.table = ((number, k), markdown, info)
             stats["tables_used"] += 1
             stats["table_lines_replaced"] += len(members)
 
@@ -874,7 +908,7 @@ def tables_markdown(lines):
         if line.table is None:
             out.append(line)
             continue
-        key, markdown = line.table
+        key, markdown = line.table[:2]
         if key not in seen:
             seen.add(key)
             # the first table line may be a callout-sized digit (role "figure"); the table itself is
@@ -882,6 +916,175 @@ def tables_markdown(lines):
             role = None if line.role is None else "body"
             out.append(replace(line, text=markdown, full=False, table=None, role=role))
     return out
+
+
+# --------------------------------------------------------------------------- tables across pages (--merge-page-tables)
+
+PAGE_EDGE = 0.2  # previous table ends in the bottom 20 % of its page, next one starts in the top 20 %
+PATH_LINE = re.compile(r"^\s*(?:Home\s*>|>(?!>))")
+
+
+def cell_key(text):
+    """Letters and digits only, for comparing a repeated header/label (spaces and hyphens differ by page)."""
+    return re.sub(r"[^0-9A-Za-z가-힣]", "", nfc(text or ""))
+
+
+def grid_rows(header, rows):
+    """All rows of a table grid; a non-blank header counts as a row (it is often the first data row)."""
+    return ([list(header)] if any(header) else []) + [list(row) for row in rows]
+
+
+def carried_last_row(header, rows):
+    """Last row, blank (merged) cells filled with the last non-blank value above them in the same column."""
+    every = grid_rows(header, rows)
+    out = []
+    for c in range(len(header)):
+        out.append(next((row[c] for row in reversed(every) if c < len(row) and row[c]), ""))
+    return out
+
+
+def open_cell(cell):
+    """A cell cut by the page break: ends with "/" or leaves "(" open."""
+    cell = re.sub(r"[\s,\-]+$", "", cell or "")
+    return cell.endswith("/") or cell.count("(") > cell.count(")")
+
+
+def join_cell(before, after):
+    """Continue a cut cell; a model list "A/ B/" + "C/ D)" becomes "A/B/C/D)"."""
+    before, after = before.rstrip(), after.strip()
+    text = before + ("" if before.endswith("/") else " ") + after
+    return re.sub(r"/\s+(?=\S)", "/", text)
+
+
+def merge_grids(a_header, a_rows, b_header, b_rows):
+    """Merge table B (top of page p+1) into table A (bottom of page p), or explain why not.
+
+    Returns ((header, rows, detail), None) or (None, reason).
+    1. same column count
+    2. B's first row repeats A's header row - or A's first row when the header was left blank - (dropped),
+       or its first cell repeats the label carried down
+       A's first column (the label of a merged cell cut by the page; shown blank like the other rows)
+    3. a cell of A's carried last row that ends with "/" or leaves "(" open is continued by the same column
+       of B's first data row: one row with the joined cell and B's other cells
+    """
+    if len(a_header) != len(b_header):
+        return None, "columns"
+    b_all = grid_rows(b_header, b_rows)
+    if not b_all:
+        return None, "empty"
+    first, carried = b_all[0], carried_last_row(a_header, a_rows)
+    a_all = grid_rows(a_header, a_rows)
+    # A's header row; when table_markdown left the header blank (a long or empty cell), A's first row
+    header_key = cell_key("".join(a_all[0])) if a_all else ""
+    if header_key and cell_key("".join(first)) == header_key:
+        rule, data = "header", b_all[1:]
+    elif first[0] and cell_key(first[0]) and cell_key(first[0]) == cell_key(carried[0]):
+        rule, data = "first_cell", [[""] + first[1:]] + b_all[1:]
+    else:
+        return None, "no_repeat"
+    joined = 0
+    cut = [c for c, cell in enumerate(carried) if open_cell(cell)]
+    if cut:
+        if not data:
+            return None, "open_cell_no_next_row"
+        row = list(data[0])
+        for c in cut:
+            if not row[c]:
+                return None, "open_cell_next_blank"
+            row[c] = join_cell(carried[c], row[c])
+            if row[c].count("(") > row[c].count(")"):
+                return None, "open_cell_still_open"
+        data, joined = [row] + data[1:], 1
+    detail = {"rule": rule, "header_rows_dropped": int(rule == "header"), "rows_joined": joined}
+    return (list(a_header), [list(r) for r in a_rows] + data, detail), None
+
+
+def at_page_bottom(info, others):
+    """Table ends in the bottom band of its page and no other line of the block lies below it."""
+    bottom = info.bbox[3]
+    return (bottom >= info.height * (1 - PAGE_EDGE)
+            and not any(line.page == info.page and line.y0 >= bottom - 1 for line in others))
+
+
+def at_page_top(info, others):
+    """Table starts in the top band of its page and only Home path lines lie above it."""
+    top = info.bbox[1]
+    return (top <= info.height * PAGE_EDGE
+            and not any(line.page == info.page and line.y1 <= top + 1 and not PATH_LINE.match(line.text)
+                        for line in others))
+
+
+def tables_markdown_merged(lines, stats, log=None):
+    """e2 + --merge-page-tables: like tables_markdown, but the last table on page p and the first table on
+    page p+1 of the same block become one table (merge_grids) when they sit at the page edges.
+
+    The merged table appears where the first part was; the lines of the later parts are dropped.
+    Returns (lines, merges) where merges lists the page range of every merged table. Every page boundary
+    that was looked at is appended to `log` as (page, "merged:<rule>" or "skipped:<reason>").
+    """
+    log = [] if log is None else log
+    tables, order = {}, []
+    for line in lines:
+        if line.table is not None:
+            key = line.table[0]
+            if key not in tables:
+                tables[key] = {"info": line.table[2], "markdown": line.table[1], "lines": set()}
+                order.append(key)
+            tables[key]["lines"].add(id(line))
+    by_page = defaultdict(list)
+    for key in order:
+        by_page[key[0]].append(key)
+
+    head_of, merged = {}, {}  # later part -> first part; first part -> merged state
+    for page in sorted(by_page):
+        if page + 1 not in by_page:
+            continue
+        a_key = max(by_page[page], key=lambda k: (tables[k]["info"].bbox[3], k))
+        b_key = min(by_page[page + 1], key=lambda k: (tables[k]["info"].bbox[1], k))
+        a, b = tables[a_key]["info"], tables[b_key]["info"]
+        stats["page_tables_candidates"] += 1
+        a_others = [line for line in lines if id(line) not in tables[a_key]["lines"]]
+        b_others = [line for line in lines if id(line) not in tables[b_key]["lines"]]
+        if not (at_page_bottom(a, a_others) and at_page_top(b, b_others)):
+            stats["page_tables_skipped_position"] += 1
+            log.append((page, "skipped:position"))
+            continue
+        head = head_of.get(a_key, a_key)
+        state = merged.get(head) or {"header": a.header, "rows": a.rows, "pdf_page_start": a.page,
+                                     "tables": 1, "header_rows_dropped": 0, "rows_joined": 0}
+        result, reason = merge_grids(state["header"], state["rows"], b.header, b.rows)
+        if result is None:
+            stats[f"page_tables_skipped_{reason}"] += 1
+            log.append((page, f"skipped:{reason}"))
+            continue
+        header, rows, detail = result
+        merged[head] = {**state, "header": header, "rows": rows, "pdf_page_end": b.page,
+                        "tables": state["tables"] + 1,
+                        "header_rows_dropped": state["header_rows_dropped"] + detail["header_rows_dropped"],
+                        "rows_joined": state["rows_joined"] + detail["rows_joined"]}
+        head_of[b_key] = head
+        stats["page_tables_merged"] += 1
+        stats[f"page_tables_rule_{detail['rule']}"] += 1
+        stats["page_tables_rows_joined"] += detail["rows_joined"]
+        log.append((page, f"merged:{detail['rule']}" + ("+row_joined" if detail["rows_joined"] else "")))
+
+    out, seen = [], set()
+    for line in lines:
+        if line.table is None:
+            out.append(line)
+            continue
+        key = line.table[0]
+        if key in head_of or key in seen:
+            continue
+        seen.add(key)
+        markdown = render_markdown(merged[key]["header"], merged[key]["rows"]) if key in merged \
+            else tables[key]["markdown"]
+        role = None if line.role is None else "body"
+        out.append(replace(line, text=markdown, full=False, table=None, role=role))
+    merges = [{k: merged[key][k] for k in ("pdf_page_start", "pdf_page_end", "tables",
+                                           "header_rows_dropped", "rows_joined")}
+              for key in order if key in merged]
+    return out, merges
 
 
 NOTICE_LABELS = {"중요", "참고", "경고", "주의"}
@@ -938,6 +1141,7 @@ def parse_document(doc_id, path, cfg, args):
               if args.tables in ("e2", "e3") else None)
     pages, toc = EXTRACTORS[args.extractor](path, cfg["page_offset"], stats, tables=tables)
     stats["pages"] = len(pages)
+    merge_tables = args.merge_page_tables and args.tables == "e2"
     blocks, excluded, warnings, context = [], [], [], {}
     for section in split_sections(pages, toc, stats):
         if section.path[0] == CONTENTS:
@@ -973,11 +1177,23 @@ def parse_document(doc_id, path, cfg, args):
             if not part["applicable"]:
                 excluded.append({**meta, "reason": "no target model"})
                 continue
-            lines = CLEANERS[args.clean](TABLE_RULES[args.tables](part["lines"]))
+            merges = []
+            if merge_tables:
+                log = []
+                table_lines, merges = tables_markdown_merged(part["lines"], stats, log)
+                stats.setdefault("page_tables_log", []).extend(
+                    f"{block_id} p{page}->p{page + 1} {result}" for page, result in log)
+            else:
+                table_lines = TABLE_RULES[args.tables](part["lines"])
+            lines = CLEANERS[args.clean](table_lines)
             if args.extractor == "pymupdf_blocks":
                 lines = join_heading_lines(lines)
             text = "\n".join([section.title] + [line.text for line in lines])
             block = {**meta, "text": nfc(text), "related_sections": [nfc(item) for item in related]}
+            if merges:
+                # pages each merged table spans; the block's own page range is unchanged
+                block["merged_tables"] = merges
+                stats["blocks_with_merged_tables"] += 1
             if args.extractor == "pymupdf_blocks":
                 heads = [line.text for line in lines if line.role in HEADING_ROLES]
                 block["headings"] = [h for h in heads if is_heading(h)]
@@ -996,6 +1212,8 @@ def parse_args(argv=None):
     parser.add_argument("--tables", choices=sorted(TABLE_RULES), default="e1")
     parser.add_argument("--table-workers", type=int, default=min(8, os.cpu_count() or 1),
                         help="processes for pymupdf table detection (e2/e3); results do not depend on it")
+    parser.add_argument("--merge-page-tables", action="store_true",
+                        help="e2 only: join a table continued on the next page into one table")
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     return parser.parse_args(argv)
@@ -1019,6 +1237,8 @@ def main(argv=None):
             print("e3 skipped: pdfplumber is not installed in this environment "
                   "(pip install pdfplumber, then run --tables e3 again). Nothing was written.")
             return 2
+    if args.merge_page_tables and args.tables != "e2":
+        print(f"note: --merge-page-tables works with --tables e2 only; ignored for --tables {args.tables}")
     all_blocks, all_excluded = [], []
     for doc_id, cfg in DOCUMENTS.items():
         blocks, excluded, warnings, stats = parse_document(doc_id, args.data_dir / f"{doc_id}.pdf", cfg, args)
@@ -1058,6 +1278,17 @@ def main(argv=None):
                   f"blocks with a Markdown table {markdown_blocks}")
             print(f"  tables rejected: shape {stats['tables_rejected_shape']}, page frame {stats['tables_rejected_home']}, "
                   f"no lines {stats['tables_rejected_empty']}, find_tables errors {stats['tables_error_pages']}")
+            if args.merge_page_tables and args.tables == "e2":
+                skipped = sorted((k[len("page_tables_skipped_"):], v) for k, v in stats.items()
+                                 if k.startswith("page_tables_skipped_"))
+                print(f"  tables across pages: candidates {stats['page_tables_candidates']}, "
+                      f"merged {stats['page_tables_merged']} (repeated header {stats['page_tables_rule_header']}, "
+                      f"repeated first cell {stats['page_tables_rule_first_cell']}; "
+                      f"rows joined {stats['page_tables_rows_joined']}) in {stats['blocks_with_merged_tables']} blocks; "
+                      "skipped " + (", ".join(f"{k} {v}" for k, v in skipped) or "0"))
+                for entry in stats.get("page_tables_log", []):
+                    if " skipped:" in entry or "row_joined" in entry:
+                        print(f"    {entry}")
             if args.tables == "e3":
                 print(f"  pdfplumber fallback: table-like pages {stats['table_like_pages']}, "
                       f"tried {stats['fallback_pages_tried']} (no pymupdf table), "

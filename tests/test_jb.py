@@ -1,6 +1,7 @@
 import json
 import time
 import unittest
+from collections import Counter
 from unittest.mock import patch
 
 from pipelines import jb
@@ -258,6 +259,116 @@ class JbAnswerTest(unittest.TestCase):
         self.assertFalse(response["abstained"])
         self.assertTrue(response["answer"].startswith("검색 오류:"))
         self.assertEqual(response["evidence"], [{"document_id": "MAN-INKJET-CVT830", "pdf_page": 10}])
+
+
+class MergePageTablesTest(unittest.TestCase):
+    """parse.py --merge-page-tables: rules for a table continued on the next page."""
+
+    # inkjet p459 -> p460 (사양 > 인쇄 용지 사양), cells as e2 builds them
+    A_HEADER = ["용지 입력", "용지함", "용지 유형 1", "일반 용지"]
+    A_ROWS = [
+        ["", "", "용지 크기", "A4, Letter"],
+        ["", "수동 급지 슬롯 (DCP-T530DW/ DCP-T535DW/ DCP-T536DW/", "용지 유형 1", "일반 용지"],
+        ["", "", "용지 크기", "A4, Letter"],
+    ]
+    B_HEADER = ["용지 입력", "DCP-T730DW/ DCP-T735DW)", "최대 용지용량", "최대 1매"]
+    B_ROWS = [["용지 출력 1", "", "", "최대 50매"]]
+
+    @staticmethod
+    def parse():
+        from pipelines.jb import parse
+        return parse
+
+    def table_line(self, text, page, y0, y1, key, info, markdown="md"):
+        parse = self.parse()
+        return parse.Line(text, page, 50, y0, 500, y1=y1, table=(key, markdown, info))
+
+    def test_reference_case_joins_the_cut_row(self):
+        parse = self.parse()
+        result, reason = parse.merge_grids(self.A_HEADER, self.A_ROWS, self.B_HEADER, self.B_ROWS)
+        self.assertIsNone(reason)
+        header, rows, detail = result
+        self.assertEqual(header, self.A_HEADER)
+        self.assertEqual(rows[:3], self.A_ROWS)  # page p rows untouched
+        self.assertEqual(rows[3], ["", "수동 급지 슬롯 (DCP-T530DW/DCP-T535DW/DCP-T536DW/DCP-T730DW/DCP-T735DW)",
+                                   "최대 용지용량", "최대 1매"])
+        self.assertEqual(rows[4], ["용지 출력 1", "", "", "최대 50매"])
+        self.assertEqual(detail, {"rule": "first_cell", "header_rows_dropped": 0, "rows_joined": 1})
+
+    def test_repeated_header_row_is_dropped(self):
+        parse = self.parse()
+        result, reason = parse.merge_grids(["오류 메시지", "원인", "조치"], [["[덮개 열림]", "a", "b"]],
+                                           ["오류 메시지", "원인", "조치"], [["[용지 걸림]", "c", "d"]])
+        self.assertIsNone(reason)
+        self.assertEqual(result[1], [["[덮개 열림]", "a", "b"], ["[용지 걸림]", "c", "d"]])
+        self.assertEqual(result[2]["header_rows_dropped"], 1)
+        # blank header: A's first row stands for the header (inkjet p158 -> p159 "옵션 | 설명 |")
+        result, reason = parse.merge_grids(["", "", ""], [["옵션", "설명", ""], ["[농도]", "x", ""]],
+                                           ["", "", ""], [["옵션", "설명", ""], ["[배경 제거]", "y", ""]])
+        self.assertIsNone(reason)
+        self.assertEqual(result[1], [["옵션", "설명", ""], ["[농도]", "x", ""], ["[배경 제거]", "y", ""]])
+
+    def test_different_column_count_is_not_merged(self):
+        parse = self.parse()
+        result, reason = parse.merge_grids(self.A_HEADER, self.A_ROWS, self.B_HEADER[:3], [["a", "b", "c"]])
+        self.assertIsNone(result)
+        self.assertEqual(reason, "columns")
+
+    def test_no_repeated_header_or_label_is_not_merged(self):
+        parse = self.parse()
+        result, reason = parse.merge_grids(["옵션", "설명"], [["[품질]", "해상도"]], ["", ""], [["[농도]", "밀도"]])
+        self.assertIsNone(result)
+        self.assertEqual(reason, "no_repeat")
+        # the first cell repeats an older label, not the one carried down to the last row: ambiguous
+        rows = [["용지 입력", "a"], ["용지 출력", "b"]]
+        result, reason = parse.merge_grids(["", ""], rows, ["", ""], [["용지 입력", "c"]])
+        self.assertEqual(reason, "no_repeat")
+
+    def test_open_cell_without_continuation_is_not_merged(self):
+        parse = self.parse()
+        b_rows = [["", "", "최대 용지용량", "최대 1매"]]  # same column of the next row is blank
+        result, reason = parse.merge_grids(self.A_HEADER, self.A_ROWS, ["", "", "", ""],
+                                           [["용지 입력"] + b_rows[0][1:]])
+        self.assertIsNone(result)
+        self.assertEqual(reason, "open_cell_next_blank")
+
+    def test_position_needs_page_edges(self):
+        parse = self.parse()
+        info = parse.TableInfo(10, (40, 600, 550, 800), 842, ["a", "b"], [])
+        footnote = parse.Line("1 웹 기반 관리에서 변경한 후에만", 10, 40, 805, 300, y1=815)
+        self.assertTrue(parse.at_page_bottom(info, []))
+        self.assertFalse(parse.at_page_bottom(info, [footnote]))
+        high = parse.TableInfo(10, (40, 300, 550, 600), 842, ["a", "b"], [])
+        self.assertFalse(parse.at_page_bottom(high, []))
+        top = parse.TableInfo(11, (40, 70, 550, 700), 842, ["a", "b"], [])
+        home = parse.Line("Home > 사양", 11, 40, 30, 300, y1=40)
+        label = parse.Line("[네트워크]", 11, 40, 50, 300, y1=62)
+        self.assertTrue(parse.at_page_top(top, [home]))
+        self.assertFalse(parse.at_page_top(top, [home, label]))
+
+    def test_merged_table_takes_the_first_place_and_keeps_text_order(self):
+        parse = self.parse()
+        a = parse.TableInfo(459, (40, 500, 550, 800), 842, self.A_HEADER, self.A_ROWS)
+        b = parse.TableInfo(460, (40, 60, 550, 300), 842, self.B_HEADER, self.B_ROWS)
+        lines = [
+            parse.Line("인쇄 용지 사양", 459, 40, 470, 200, y1=480),
+            self.table_line("cell a1", 459, 510, 520, (459, 0), a),
+            self.table_line("cell a2", 459, 700, 710, (459, 0), a),
+            self.table_line("cell b1", 460, 70, 80, (460, 0), b),
+            parse.Line("광택지의 경우 번짐 방지", 460, 40, 320, 400, y1=330),
+        ]
+        stats, log = Counter(), []
+        out, merges = parse.tables_markdown_merged(lines, stats, log)
+        self.assertEqual([line.text.split("\n")[0] for line in out],
+                         ["인쇄 용지 사양", "| 용지 입력 | 용지함 | 용지 유형 1 | 일반 용지 |", "광택지의 경우 번짐 방지"])
+        self.assertEqual(out[1].page, 459)
+        self.assertIn("| 용지 출력 1 |  |  | 최대 50매 |", out[1].text)
+        self.assertEqual(merges, [{"pdf_page_start": 459, "pdf_page_end": 460, "tables": 2,
+                                   "header_rows_dropped": 0, "rows_joined": 1}])
+        self.assertEqual(log, [(459, "merged:first_cell+row_joined")])
+        # the same lines without the option: two separate tables, as before
+        plain = parse.tables_markdown(lines)
+        self.assertEqual(len(plain), 4)
 
 
 if __name__ == "__main__":
