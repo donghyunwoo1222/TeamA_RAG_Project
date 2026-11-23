@@ -532,7 +532,7 @@ def llm_answer(question, evidence, parents, targets, embedding_model, record):
                       "title": parent.get("title"), "section_path": parent.get("section_path"),
                       "models": parent.get("applicable_models"), "text": parent.get("text")})
     try:
-        generated = gen.generate(question, pages, targets, embedding_model)
+        generated = gen.manual_answer(question, pages, targets, embedding_model)
     except Exception as error:  # noqa: BLE001  API / timeout / bad output: keep the guide sentence
         code = getattr(error, "code", None) or getattr(error, "status_code", None)
         record["generation"] = {"ok": False, "error": f"{type(error).__name__}{f' {code}' if code else ''}: "
