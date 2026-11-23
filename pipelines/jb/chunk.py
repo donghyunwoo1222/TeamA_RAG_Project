@@ -7,7 +7,18 @@ Usage (repository root):
 Options (defaults first):
     --blocks       artifacts/blocks.jsonl       stage-1 blocks
     --tables-from  artifacts/blocks_e2.jsonl    blocks whose e2 text holds a Markdown table take
-                                                their text from here (same block_id); "" disables
+    (alias --tables-blocks)                     their text from here (same block_id); "" disables.
+                                                artifacts/blocks_e2m.jsonl (parse.py --merge-page-tables)
+                                                has the tables split across pages joined into one; the
+                                                blocks also take its "merged_tables". A record of such a
+                                                table stays in one piece across the page break: a row
+                                                whose cut cell was joined with the next page's row is the
+                                                rest of the record above it, not a new record, and the
+                                                piece gets the pages the row spans (mark_joined_rows).
+                                                Page breaks are never a cut point; records over budget are
+                                                cut by the usual rules. e.g.
+          --strategy Dp --tables-blocks pipelines/jb/artifacts/blocks_e2m.jsonl --out pipelines/jb/artifacts/chunks_Dpm.jsonl
+          --strategy B  --tables-blocks pipelines/jb/artifacts/blocks_e2m.jsonl --out pipelines/jb/artifacts/chunks_Bm.jsonl
     --strategy     (omitted) Dp (D′), written to artifacts/chunks.jsonl (stage-3 Step-4 default)
                    A   one block = one chunk (whole); blocks over --max-tokens are cut at
                        paragraph (line) boundaries and every later piece starts with the section
@@ -135,15 +146,18 @@ def has_table(text):
 
 
 def load_blocks(blocks_path, tables_path=None):
-    """Blocks in file order; a block whose --tables-from text has a Markdown table takes that text."""
+    """Blocks in file order; a block whose --tables-from text has a Markdown table takes that text,
+    and its "merged_tables" (tables joined across pages by parse.py --merge-page-tables) with it."""
     blocks = read_jsonl(blocks_path)
     tables = {}
     if tables_path:
-        tables = {block["block_id"]: block["text"] for block in read_jsonl(tables_path) if has_table(block["text"])}
+        tables = {block["block_id"]: block for block in read_jsonl(tables_path) if has_table(block["text"])}
     for block in blocks:
         block["text_source"] = "tables" if block["block_id"] in tables else "blocks"
         if block["block_id"] in tables:
-            block["text"] = tables[block["block_id"]]
+            block["text"] = tables[block["block_id"]]["text"]
+            if tables[block["block_id"]].get("merged_tables"):
+                block["merged_tables"] = tables[block["block_id"]]["merged_tables"]
     return blocks, len(tables)
 
 
@@ -375,7 +389,7 @@ def piece_pages(unit, pieces, mapper):
         for text in piece.split("\n"):
             for index in range(position, len(lines)):
                 if lines[index].text == text:
-                    pages.append(lines[index].page)
+                    pages.extend(line_pages([lines[index]]))
                     position = index + 1
                     break
         start = min(pages) if pages else unit[-1]["pdf_page_start"]
@@ -412,11 +426,15 @@ GLUE_MAX = 6
 
 
 class Line:
-    __slots__ = ("text", "page")
+    """A text line and the PDF page it comes from. A joined row of a table merged across pages
+    (mark_joined_rows) starts on `page` and ends on `page_end`; it continues the record above it."""
+    __slots__ = ("text", "page", "page_end", "joined")
 
-    def __init__(self, text, page=None):
+    def __init__(self, text, page=None, page_end=None, joined=False):
         self.text = text
         self.page = page
+        self.page_end = page_end
+        self.joined = joined
 
 
 class PartLine(Line):
@@ -424,8 +442,20 @@ class PartLine(Line):
     __slots__ = ("source",)
 
     def __init__(self, text, page=None, source=None):
-        super().__init__(text, page)
+        super().__init__(text, page, source.page_end if source is not None else None,
+                         source.joined if source is not None else False)
         self.source = source
+
+
+def line_pages(lines):
+    """Every page the lines lie on (a joined row adds its end page); copies without a page are skipped."""
+    pages = []
+    for line in lines:
+        if line.page is not None:
+            pages.append(line.page)
+        if line.page_end is not None:
+            pages.append(line.page_end)
+    return pages
 
 
 class PageMapper:
@@ -472,7 +502,7 @@ class PageMapper:
         start, end = block["pdf_page_start"], block["pdf_page_end"]
         texts = block["text"].split("\n")
         if start == end or self.page_text(block["document_id"], start) is None:
-            return [Line(text, start) for text in texts]
+            return mark_joined_rows([Line(text, start) for text in texts], block.get("merged_tables"))
         current, lines = start, []
         for text in texts:
             probe = self.probe(text)
@@ -483,7 +513,68 @@ class PageMapper:
                         page = current = number
                         break
             lines.append(Line(text, page if page is not None else current))
+        return mark_joined_rows(lines, block.get("merged_tables"))
+
+
+def open_cell(cell):
+    """A cell cut by a page break: ends with "/" or leaves "(" open (parse.open_cell)."""
+    cell = re.sub(r"[\s,\-]+$", "", cell or "")
+    return cell.endswith("/") or cell.count("(") > cell.count(")")
+
+
+def mark_joined_rows(lines, merged_tables):
+    """Tables merged across pages (parse.py --merge-page-tables): find the rows where a cell cut at
+    the page break was joined with the next page's first row.
+
+    Such a row repeats the cut cell's text in full ("수동 급지 슬롯 (… DCP-T536DW/" above, then
+    "수동 급지 슬롯 (… DCP-T536DW/DCP-T730DW/DCP-T735DW) | 최대 용지용량 | 최대 1매" below), so it
+    looks like the start of a new record although it is the rest of the record above it. A row is
+    marked `joined` when one of its cells starts with the open cell (open_cell) carried down that
+    column from the rows above (blank cells take the value above, the header row counts) and is
+    longer, and the carried row's page p and p + 1 lie in one merged table that joined a row
+    (rows_joined > 0). Its pages become p .. p + 1 (page_end). Only blocks with such a merged table
+    are looked at, so every other block keeps its lines as they are."""
+    spans = [(merge["pdf_page_start"], merge["pdf_page_end"]) for merge in merged_tables or []
+             if merge.get("rows_joined")]
+    if not spans:
         return lines
+    carried, header_text = None, None  # carried: [(cell text, line)] per column
+
+    def carry(row, line):
+        for column, cell in enumerate(row):
+            if column < len(carried) and cell:
+                carried[column] = (cell, line)
+
+    for index, line in enumerate(lines):
+        text = line.text.strip()
+        if not TABLE_LINE.match(text):
+            carried, header_text = None, None  # the table ended
+            continue
+        if SEPARATOR_LINE.match(text):
+            continue
+        row = cells(text)
+        if index + 1 < len(lines) and SEPARATOR_LINE.match(lines[index + 1].text.strip()):
+            if text != header_text:  # a new table (a header repeated by render() is the same table)
+                header_text, carried = text, [("", None)] * len(row)
+                carry(row, line)
+            continue
+        if carried is None:
+            continue
+        for column, cell in enumerate(row[: len(carried)]):
+            before, source = carried[column]
+            if not cell or source is None or not open_cell(before):
+                continue
+            short, long = PageMapper.norm(before), PageMapper.norm(cell)
+            if not (long.startswith(short) and len(long) > len(short)):
+                continue
+            page = source.page
+            if page is not None and any(start <= page < end for start, end in spans):
+                line.joined = True
+                line.page = min(line.page, page) if line.page is not None else page
+                line.page_end = max(line.page, page + 1)
+                break
+        carry(row, line)
+    return lines
 
 
 def is_model_group_line(text):
@@ -634,7 +725,9 @@ def table_atoms(lines, glue_fallout=True):
         if in_table and TABLE_LINE.match(line.text):
             first_cell = cells(line.text)[0] if cells(line.text) else ""
             previous = atoms[-1] if atoms else None
-            if not first_cell and previous is not None and previous.first_table is not None:
+            # a joined row (mark_joined_rows) is the rest of the record above it, even when the cut
+            # cell is the first one
+            if (not first_cell or line.joined) and previous is not None and previous.first_table is not None:
                 if previous.last_table != table:  # continuation in a table with another header
                     previous.lines.extend(headers[table])
                     previous.last_table = table
@@ -742,13 +835,14 @@ def keep_tables(lines):
 
 def split_record(atom, room):
     """A non-error table record over `room` is cut before rows whose second cell is filled (the
-    next menu level), so each part still renders under the table header."""
+    next menu level), so each part still renders under the table header. A joined row
+    (mark_joined_rows) is never a cut point: it is the rest of the part above it."""
     if atom.first_table is None or atom.error or tokens_of(atom.lines) <= room:
         return [atom]
     groups, current = [], []
     for line in atom.lines:
         row = cells(line.text) if TABLE_LINE.match(line.text) and not SEPARATOR_LINE.match(line.text.strip()) else []
-        if current and len(row) > 1 and not row[0] and row[1]:
+        if current and len(row) > 1 and not row[0] and row[1] and not line.joined:
             groups.append(current)
             current = []
         current.append(line)
@@ -803,7 +897,8 @@ def stage_paragraph(lines, budget, fix=False):
             continue
         for line in atom:
             if not fix:
-                atoms.extend([[Line(piece, line.page)] for piece in split_long_line(line.text, room)])
+                atoms.extend([[Line(piece, line.page, line.page_end, line.joined)]
+                              for piece in split_long_line(line.text, room)])
                 continue
             pieces = split_long_line(line.text, room, fix=True)
             if len(pieces) == 1:
@@ -903,7 +998,7 @@ def split_unit_b(unit, mapper, target_tokens, glue_fallout=True):
         method = "heading" if len(sections) > 1 else None
         section = strip_prefix_lines(prefix, section) or section
         for body, inner in cascade(section, budget, 0, glue_fallout):
-            pages = [line.page for line in body if line.page is not None]
+            pages = line_pages(body)
             start = min(pages) if pages else main["pdf_page_start"]
             end = max(pages) if pages else start
             out.append((piece_text(prefix, body), inner or method or "paragraph", start, end))
@@ -950,8 +1045,11 @@ def parent_prefix(parent):
     return prefix
 
 
-def split_parent_d(parent, mapper, small_tokens, glue_fallout=True, fix=False):
+def split_parent_d(parent, mapper, small_tokens, glue_fallout=True, fix=False, merged_tables=None):
     """Return [(text, page_start, page_end)] for a parent B chunk over the small maximum.
+
+    merged_tables: the "merged_tables" of the parent's block (tables merged across pages), so a
+    joined row stays with its record here too (mark_joined_rows).
 
     fix (strategy Dp), on top of D:
       - a table row over the budget is cut at its "•" items, each piece keeping the row head
@@ -962,7 +1060,7 @@ def split_parent_d(parent, mapper, small_tokens, glue_fallout=True, fix=False):
         row-head cell back (fill_row_head);
       - model-group lines left at the end of a piece move to the start of the next piece
         (carry_group_lines)."""
-    lines = mapper.map(parent)  # pages searched inside the parent's own range
+    lines = mapper.map({**parent, "merged_tables": merged_tables})  # pages searched inside the parent's own range
     prefix = parent_prefix(parent)
     body = lines[len(prefix):]
     headers = row_headers(body)
@@ -984,7 +1082,7 @@ def split_parent_d(parent, mapper, small_tokens, glue_fallout=True, fix=False):
         pieces = carry_group_lines(pieces)
     out = []
     for piece in pieces:
-        pages = [line.page for line in piece if line.page is not None]
+        pages = line_pages(piece)
         start = min(pages) if pages else parent["pdf_page_start"]
         out.append((piece_text(prefix, piece), start, max(pages) if pages else start))
     return out
@@ -1055,7 +1153,7 @@ def fill_row_head(piece, body, headers, columns):
     if not head:
         return piece
     text = row.text.strip()
-    filled = Line("| " + head + " " + text[text.index("|", 1):], row.page)
+    filled = Line("| " + head + " " + text[text.index("|", 1):], row.page, row.page_end, row.joined)
     return piece[:position] + [filled] + piece[position + 1:]
 
 
@@ -1126,13 +1224,15 @@ def chunk_d(units, sources, max_tokens, target_tokens, glue_fallout=True, small_
     """fix=True is strategy Dp (D′): D with the table-split fixes of split_parent_d."""
     strategy = "Dp" if fix else "D"
     parents = assign_chunk_ids(chunk_b(units, sources, max_tokens, target_tokens, glue_fallout, "piece"))
+    merged = {unit[-1]["block_id"]: unit[-1]["merged_tables"] for unit in units if unit[-1].get("merged_tables")}
     mapper = PageMapper()
     chunks = []
     for parent in parents:
         if parent["tokens"] <= small_max:
             pieces = [(parent["text"], parent["pdf_page_start"], parent["pdf_page_end"])]
         else:
-            pieces = split_parent_d(parent, mapper, min(small_tokens, max_tokens), glue_fallout, fix)
+            pieces = split_parent_d(parent, mapper, min(small_tokens, max_tokens), glue_fallout, fix,
+                                    merged.get(parent["block_id"]))
         for index, (text, start, end) in enumerate(pieces, 1):
             chunk = dict(parent)
             chunk.update({
@@ -1178,7 +1278,9 @@ def write_jsonl(path, records):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--blocks", default=str(DEFAULT_BLOCKS))
-    parser.add_argument("--tables-from", default=str(DEFAULT_TABLES))
+    parser.add_argument("--tables-from", "--tables-blocks", dest="tables_from", default=str(DEFAULT_TABLES),
+                        help="table text source (default blocks_e2.jsonl); blocks_e2m.jsonl gives the tables "
+                             "merged across pages (parse.py --merge-page-tables)")
     parser.add_argument("--strategy", choices=STRATEGIES,
                         help=f"default {DEFAULT_STRATEGY} (stage-3 Step-4 choice), written to artifacts/chunks.jsonl")
     parser.add_argument("--max-tokens", type=int, default=2048)
@@ -1220,7 +1322,10 @@ def main(argv=None):
     split = {chunk["block_id"] for chunk in chunks if chunk["part_count"] > 1}
     print(f"tokens: {TOKEN_METHOD}")
     tables_name = Path(args.tables_from).name if args.tables_from else "-"
-    print(f"blocks {len(blocks)} (table text from {tables_name}: {table_blocks}) -> "
+    merged_blocks = sum(bool(block.get("merged_tables")) for block in blocks)
+    joined = sum(merge.get("rows_joined", 0) for block in blocks for merge in block.get("merged_tables") or [])
+    merged_note = f", tables merged across pages in {merged_blocks} blocks, joined rows {joined}" if merged_blocks else ""
+    print(f"blocks {len(blocks)} (table text from {tables_name}: {table_blocks}{merged_note}) -> "
           f"chunks {len(chunks)}, excluded {len(excluded)}, merged chunks {len(merged)}, split blocks {len(split)}")
     print(f"max tokens {max(chunk['tokens'] for chunk in chunks)} (limit {args.max_tokens})")
     if args.strategy in ("D", "Dp"):
