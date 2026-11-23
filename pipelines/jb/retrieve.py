@@ -218,7 +218,9 @@ MULTI_MODEL_MODES = ("per_model", "union")
 # Step-4 decision (artifacts/stage3_step4_summary.md): gemini-embedding-2, k and candidates kept,
 # BM25:Vector 1:2 (+0.053 MRR on the extended set), multi-model questions searched with one union filter
 # (per-model RRF −0.209 MRR on the 9 multi-model questions). The class defaults above stay the plain 1:1.
-STEP4_HYBRID = {"k_rrf": 60, "candidates": 50, "weights": (1, 2), "multi_model": "union"}
+# Preflight step 1 (artifacts/preflight_step1_summary.md): text-embedding-3-small (official model), weights
+# re-tested -> 1:1 (MRR 0.644; 1:2 0.638 / 2:1 0.633 within 0.02, 1:1 simpler). Name kept for compatibility.
+STEP4_HYBRID = {"k_rrf": 60, "candidates": 50, "weights": (1, 1), "multi_model": "union"}
 
 
 def rrf(ranked_lists, k_rrf=HYBRID_K_RRF, weights=None):

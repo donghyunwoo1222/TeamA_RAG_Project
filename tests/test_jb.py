@@ -30,10 +30,14 @@ class FakeIndex:
         self.chunks = list(parents)
 
 
-def fake_result(index, ranked, targets=("DCP-T730DW",), others=(), signal=0.8, fallback=None):
+def fake_result(index, ranked, targets=("DCP-T730DW",), others=(), signal=None, fallback=None):
+    """signal: value for jb.ABSTAIN_SIGNAL (default: comfortably above any threshold)."""
+    scores = {"vector_top1": 0.8, "rrf_top1": 0.049}
+    if signal is not None:
+        scores[jb.ABSTAIN_SIGNAL] = signal
     return {"index": index, "record": {"abstain": None, "embedding": {}, "timings_ms": {}},
             "targets": set(targets), "others": set(others), "ranked": ranked, "fallback": fallback,
-            "signal": {"bm25_top1": 9.0} if fallback else {"vector_top1": signal, "rrf_top1": 0.049}}
+            "signal": {"bm25_top1": 9.0} if fallback else scores}
 
 
 class JbAnswerTest(unittest.TestCase):

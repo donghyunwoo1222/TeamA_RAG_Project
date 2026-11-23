@@ -43,30 +43,32 @@ QUIET_MODE = re.compile(r"인쇄\s*소음|(?:정숙|저소음)\s*모드|quiet\s*
 # ---------------------------------------------------------------- configuration (stage-3 defaults, fixed in Step 7)
 # The one place that fixes the stage-3 search configuration. Evidence: artifacts/stage3_summary.md.
 #   chunking   D′ small chunks + B parents        Step 4 (Hybrid: D′−D −0.011 tie -> D′; B−D′ −0.017, no B return)
-#   embedder   gemini-embedding-2, prefixed input  Step 3 (extended-set Vector MRR best of openai / gemini / kure)
-#   retriever  "vector" = search A (Vector, model filter, union mask for multi-model questions)   Step 7 (human)
-#              extended-set MRR A 0.788 vs B 0.755 (+0.033 > 0.02, A simpler); "hybrid" = search B
-#   hybrid     RRF k 60, 50 candidates per side, BM25:Vector 1:2, multi-model union (used when retriever
-#              is "hybrid")                                                                     Step 4
-#   rerank     off (search C not adopted: best MRR 0.746 < B 0.755, needs +0.02)              Step 6
-#   abstain    top-1 Vector cosine < 0.736 (0 false / 5 of 5 no-answer on the extended set) Step 5
+#   embedder   text-embedding-3-small (official evaluation forbids Gemini embeddings, docs/official-submission.md
+#              section 4)                                                                    Preflight step 1
+#   retriever  "hybrid" = search B: OpenAI extended-set MRR B 1:1 0.644 vs A vector 0.598 (−0.046, beyond 0.02)
+#              -> B (Gemini Step 7 chose A 0.788 vs B 0.755)                                 Preflight step 1
+#   hybrid     RRF k 60, 50 candidates per side, BM25:Vector 1:1 (1:2 0.638 / 2:1 0.633 within 0.02 -> plain
+#              1:1), multi-model union                                                       Preflight step 1
+#   rerank     off (search C not adopted with Gemini: best MRR 0.746 < B 0.755, needs +0.02)  Step 6
+#   abstain    re-set for text-embedding-3-small (Gemini 0.736 no longer applies), see ABSTAIN_* below
+#   Evidence: artifacts/compare_retrieval_openai.md, artifacts/preflight_step1_summary.md
 # build_index records retriever / chunking / embedding / hybrid in the index meta, so the index_run_id changes
 # with them; answer() reads them back from the index, not from here. BM25 stays in the index for the
 # embedding-failure fallback.
 RETRIEVERS = ("vector", "hybrid")
 DEFAULTS = {
-    "retriever": "vector",
+    "retriever": "hybrid",        # OpenAI: B 1:1 MRR 0.644 vs A 0.598 on the extended set (gap > 0.02 -> B)
     "chunking": "Dp",
-    "embedder": "gemini",
-    "hybrid": {"k_rrf": 60, "candidates": 50, "weights": [1, 2], "multi_model": "union"},
+    "embedder": "openai",
+    "hybrid": {"k_rrf": 60, "candidates": 50, "weights": [1, 1], "multi_model": "union"},
     "rerank": None,               # e.g. {"model": retrieve.RERANK_MODEL, "top_n": 20, "input": "text"} to re-test C
-    "abstain": {"signal": "vector_top1", "threshold": 0.736},
+    "abstain": {"signal": "rrf_top1", "threshold": 0.0261},  # extended + dev sets, 0 false rejections
 }
 CHUNKS_FILE = ARTIFACTS / "chunks.jsonl"        # D′ small chunks (chunk.DEFAULT_STRATEGY must equal CHUNKING)
 PARENTS_FILE = ARTIFACTS / "chunks_B.jsonl"     # B parents (evidence unit)
 RETRIEVER = DEFAULTS["retriever"]               # "vector" (search A) or "hybrid" (search B)
 CHUNKING = DEFAULTS["chunking"]               # embedding cache slug: data/.indexes/jb/emb_{model}_Dp.npy
-EMBEDDER = DEFAULTS["embedder"]                 # embed.make_embedder key: gemini-embedding-2, 1,536 dims
+EMBEDDER = DEFAULTS["embedder"]                 # embed.make_embedder key: text-embedding-3-small, 1,536 dims
 HYBRID = DEFAULTS["hybrid"]                     # = retrieve.STEP4_HYBRID
 RERANK = DEFAULTS["rerank"]                     # None: answer() uses Hybrid order (search B)
 SEARCH_K = 50                                   # ranked candidates kept (log, evidence, retrieved ids)
@@ -83,9 +85,11 @@ INDEX_NAME = "chunk_index.npz"
 INDEX_META_NAME = "chunk_index.json"            # human-readable copy of the meta; not read back
 LOG_PATH = DATA_DIR / ".logs" / "jb" / "retrieval.jsonl"
 
-# Abstention: top-1 Vector cosine (gemini, model-filtered) below the threshold -> abstain ("rrf_top1" also works).
-# Extended set (artifacts/stage3_step5_threshold.md): no-answer max 0.7356 < answerable min 0.7365, midpoint 0.736 rejects 4/4 (+T18 out of scope) with 0 false rejections; RRF overlaps (best 1 false / 3 of 4).
-# Margin is only 0.0005 each side (5 no-answer questions); kept for stage 3, re-check with more no-answer cases in stage 4.
+# Abstention: top-1 Hybrid RRF score (text-embedding-3-small, 1:1, model-filtered) below the threshold -> abstain.
+# Extended set alone gave 0.0281, but it rejected DEV-02 (0.0263) / DEV-06 (0.0271) on eval/dev-questions.jsonl.
+# Extended + dev sets (54 answerable, 6 no-answer + T18 out of scope): 0.0261 = midpoint of N07 0.0259 / DEV-02
+# 0.0263 -> 0 false rejections, only N07 rejected by score (artifacts/preflight_step1_summary.md section 3).
+# Near-off safety net until stage-4 LLM abstention; re-tune there. (Gemini 0.736 retired.)
 ABSTAIN_SIGNAL = DEFAULTS["abstain"]["signal"]
 ABSTAIN_THRESHOLD = DEFAULTS["abstain"]["threshold"]
 

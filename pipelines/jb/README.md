@@ -33,12 +33,12 @@ $ragPython = '.\.venv\Scripts\python.exe'
 
 ## 3단계: 검색 (기본 구성 고정, 근거 `artifacts/stage3_summary.md`)
 
-기본 구성은 `__init__.py`의 `DEFAULTS` 한곳에 있습니다: 청킹 D′(`chunks.jsonl`, 부모 `chunks_B.jsonl`) · 임베딩 `gemini-embedding-2`(1,536차원, 접두어 입력) · 검색 A Vector(`retriever: "vector"`, 모델 필터 on, 다중 모델은 합집합 필터) · Re-ranking 끔 · 거절은 Vector 1위 코사인 < 0.736. `retriever: "hybrid"`로 바꾸면 검색 B(RRF k=60, 검색기별 후보 50, BM25:Vector = 1:2, 다중 모델 union)를 쓰며, 다시 빌드해야 합니다(검색기는 `index_run_id`에 들어감). BM25 토큰은 A에서도 색인에 남아 질문 임베딩 실패 시 대체 검색에 쓰입니다. `build_index`는 검색기 값, `chunk.DEFAULT_STRATEGY`·`retrieve.STEP4_HYBRID`가 이 값과 다르면 멈춥니다.
+기본 구성은 `__init__.py`의 `DEFAULTS` 한곳에 있습니다: 청킹 D′(`chunks.jsonl`, 부모 `chunks_B.jsonl`) · 임베딩 `text-embedding-3-small`(1,536차원) · 검색 B Hybrid(`retriever: "hybrid"`, RRF k=60, 검색기별 후보 50, BM25:Vector = 1:1, 모델 필터 on, 다중 모델 union) · Re-ranking 끔 · 거절은 Hybrid 1위 RRF 점수 < 0.0261(확장셋 + dev셋 기준)(근거: `artifacts/preflight_step1_summary.md`). `retriever: "vector"`로 바꾸면 검색 A를 쓰며, 다시 빌드해야 합니다(검색기는 `index_run_id`에 들어감). BM25 토큰은 질문 임베딩 실패 시 대체 검색에도 쓰입니다. `build_index`는 검색기 값, `chunk.DEFAULT_STRATEGY`·`retrieve.STEP4_HYBRID`가 이 값과 다르면 멈춥니다.
 
 ### 필요한 것
 
 - 패키지: `requirements.txt`의 3단계 항목(numpy, tiktoken, kiwipiepy, rank_bm25, google-genai, python-dotenv, openai). torch·sentence-transformers는 KURE-v1 비교와 Re-ranking(검색 C) 실험에만 필요하고, 기본 실행(`--build`·`--question`·`--eval`·`--serve`)에는 필요 없습니다.
-- 환경 변수(루트 `.env`, `embed.load_env()`가 읽음): `GEMINI_API_KEY`는 기본 구성에 필수입니다. 색인을 만들 때 청크 임베딩, 질문마다 질문 임베딩에 씁니다. `OPENAI_API_KEY`는 `--embedder openai` 비교에만 필요합니다. 키가 없거나 질문 임베딩이 실패하면 answer는 BM25만으로 근거를 찾고 답 앞에 "검색 오류: …"를 붙입니다.
+- 환경 변수(루트 `.env`, `embed.load_env()`가 읽음): `OPENAI_API_KEY`는 필수입니다(공식 임베딩 `text-embedding-3-small`). 색인을 만들 때 청크 임베딩, 질문마다 질문 임베딩에 씁니다. `GEMINI_API_KEY`는 비교 실험(`--embedder gemini`)에만 필요합니다. 공식 평가에서는 Gemini 임베딩을 쓸 수 없습니다(docs/official-submission.md 4절). 키가 없거나 질문 임베딩이 실패하면 answer는 BM25만으로 근거를 찾고 답 앞에 "검색 오류: …"를 붙입니다.
 
 ### 명령
 

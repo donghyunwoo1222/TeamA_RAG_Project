@@ -34,6 +34,7 @@ from pipelines.jb import retrieve as rt  # noqa: E402
 
 EXTENDED = HERE / "jb_eval.jsonl"
 COMMON = HERE / "jb_questions.jsonl"
+DEV = ROOT / "eval" / "dev-questions.jsonl"
 SIGNALS = ("vector_top1", "rrf_top1")
 
 
@@ -127,7 +128,7 @@ def check(out_path):
     lines = ["# Stage 3 - Step 5 answer() 점검", "",
              f"- index_run_id `{jb.current_index().meta['index_run_id']}`, 거절 신호 `{jb.ABSTAIN_SIGNAL}` "
              f"< {jb.ABSTAIN_THRESHOLD}", ""]
-    for path in (COMMON, EXTENDED):
+    for path in (DEV, COMMON, EXTENDED):
         questions = rt.read_jsonl(path)
         rows, latencies, sizes, problems = [], [], [], []
         for q in questions:
