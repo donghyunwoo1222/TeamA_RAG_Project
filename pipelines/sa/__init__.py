@@ -4,12 +4,17 @@ import json
 import math
 import os
 import re
+import sys
 import tempfile
 from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
+from time import monotonic
 
-from .generation import generate, local_settings
+from .generation import (
+    DEFAULT_MODEL, LENGTH_MESSAGE, REQUEST_BUDGET, generate, local_settings,
+    require_official_models, response_usage,
+)
 from .retrieval import bm25_ranking, bm25_weights, model_priority, models_in, search_query, terms, tfidf_ranking
 
 
@@ -107,6 +112,18 @@ def load_bm25(path, modified_ns):
     return bm25_weights(chunks), [models_in(chunk["text"]) for chunk in chunks]
 
 
+def index_location():
+    path = DATA_DIR / ".indexes" / "sa" / "pages.json.gz"
+    if not path.is_file():
+        raise FileNotFoundError(f"{path} missing. Run python main.py --pipeline sa --build first.")
+    return path, path.stat().st_mtime_ns
+
+
+def prepare_server():
+    require_official_models(local_settings())
+    load_bm25(*index_location())
+
+
 def search(question, *, retriever=None):
     if retriever is None:
         retriever = os.environ.get("SA_RETRIEVER") or local_settings().get("SA_RETRIEVER") or "bm25"
@@ -114,10 +131,7 @@ def search(question, *, retriever=None):
     if retriever not in {"tfidf", "bm25"}:
         raise ValueError("SA_RETRIEVER must be tfidf or bm25")
 
-    path = DATA_DIR / ".indexes" / "sa" / "pages.json.gz"
-    if not path.is_file():
-        raise FileNotFoundError(f"{path} missing. Run python main.py --pipeline sa --build first.")
-    modified_ns = path.stat().st_mtime_ns
+    path, modified_ns = index_location()
     index = load_index(path, modified_ns)
     query_terms = terms(search_query(question))
     if retriever == "tfidf":
@@ -129,8 +143,6 @@ def search(question, *, retriever=None):
 
 
 def generation_context(results):
-    from pypdf import PdfReader
-
     readers = {}
     context = {}
     for item in results:
@@ -142,6 +154,8 @@ def generation_context(results):
             # Older page indexes still work. Re-read only selected pages with
             # possible button corruption, without changing their search ranks.
             if document_id not in readers:
+                from pypdf import PdfReader
+
                 readers[document_id] = PdfReader(DATA_DIR / f"{document_id}.pdf")
             body = extract_page_text(readers[document_id].pages[pdf_page - 1]) or body
         context[chunk_id] = {"document_id": document_id, "pdf_page": pdf_page, "text": body}
@@ -149,21 +163,31 @@ def generation_context(results):
 
 
 def answer(question, *, model_override=None, on_usage=None):
-    return answer_from_results(question, search(question), model_override=model_override, on_usage=on_usage)
+    deadline = monotonic() + REQUEST_BUDGET
+    return answer_from_results(
+        question, search(question), model_override=model_override, on_usage=on_usage, deadline=deadline,
+    )
 
 
-def answer_from_results(question, results, *, model_override=None, on_usage=None):
+def answer_from_results(question, results, *, model_override=None, on_usage=None, deadline=None):
+    if deadline is None:
+        deadline = monotonic() + REQUEST_BUDGET
     context = generation_context(results)
     abstention = {
         "answer": "검색된 설명서에서 이 질문에 답할 근거를 확인하지 못했습니다.",
         "evidence": [],
         "abstained": True,
         "retrieved_chunk_ids": list(context),
+        "usage": response_usage(DEFAULT_MODEL, 0, 0),
     }
     if not context:
+        require_official_models(local_settings(), model_override)
         return abstention
 
-    response = generate(question, context, model_override=model_override, on_usage=on_usage)
+    response = generate(question, context, model_override=model_override, on_usage=on_usage, deadline=deadline)
+    abstention["usage"] = response["usage"]
+    if response["answer"] == LENGTH_MESSAGE:
+        abstention["answer"] = LENGTH_MESSAGE
     citations = list(dict.fromkeys(response["citation_ids"]))
     if response["abstained"] or not citations or any(citation not in context for citation in citations):
         return abstention
@@ -176,4 +200,14 @@ def answer_from_results(question, results, *, model_override=None, on_usage=None
         ],
         "abstained": False,
         "retrieved_chunk_ids": list(context),
+        "usage": response["usage"],
     }
+
+
+# The shared launcher imports the selected pipeline immediately before starting
+# Uvicorn. Warm retrieval on that path, while keeping the build command usable.
+if "--serve" in sys.argv[1:] and Path(sys.argv[0]).resolve() == DATA_DIR.parent / "main.py":
+    try:
+        prepare_server()
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc)) from None
