@@ -31,9 +31,9 @@ $ragPython = '.\.venv\Scripts\python.exe'
   - 근사 토큰(`글자 수 × 0.71`)으로 만든 이전 청크·비교·점검 파일은 `artifacts/stage2_approx/`에, 일회성 보조 스크립트는 `artifacts/stage2_scratch/`에 있습니다.
 - 검색 인덱스는 `data/.indexes/jb/`에 저장됩니다. 로컬 실험 결과는 이 폴더의 `artifacts/`에 두세요.
 
-## 3단계: 검색 (기본 구성 고정, 근거 `artifacts/stage3_summary.md`)
+## 3단계: 검색 (기본 구성 고정, 근거 `artifacts/grid54_summary.md` 7·8절, 이전 Gemini 기준 `artifacts/stage3_summary.md`)
 
-기본 구성은 `__init__.py`의 `DEFAULTS` 한곳에 있습니다: 청킹 D′(`chunks.jsonl`, 부모 `chunks_B.jsonl`) · 임베딩 `text-embedding-3-small`(1,536차원) · 검색 B Hybrid(`retriever: "hybrid"`, RRF k=60, 검색기별 후보 50, BM25:Vector = 1:1, 모델 필터 on, 다중 모델 union) · Re-ranking 끔 · 거절은 Hybrid 1위 RRF 점수 < 0.0261(확장셋 + dev셋 기준) · 답변은 상위 근거 5개(부모 text를 근거당 tiktoken 800토큰까지, 절 경로, document_id, PDF 쪽)와 질문으로 `generate.generate()`를 1회 호출합니다(`gpt-6-luna`, 프롬프트는 `__init__.py`의 `ANSWER_PROMPT`, `GENERATION = False`면 3단계 안내문 답변). LLM은 가격·출시일·보증 기간처럼 설명서가 다루지 않는 정보를 물을 때만 `[NO_ANSWER]`를 내고, 그러면 `abstained: true`, `evidence: []`가 됩니다. 호출이 실패하거나 30초를 넘기면 오류 문구 없이 안내문 답변으로 대체하고 로그에 `generation_error`를 남깁니다. 저소음 모드 질문은 LLM 없이 추출 답변을 씁니다(`QUIET_MODE_VIA_LLM`). 모든 응답에 Team Agent API v2 `usage`(model·SDK 토큰·total = input + output·embedding_model, LLM을 부르지 않으면 토큰 0)가 들어갑니다. 로그(`data/.logs/jb/retrieval.jsonl`)에는 `abstain_reason`(low_score / out_of_scope / llm_no_answer), 생성 시간, 토큰, 프롬프트 길이가 남습니다(점검: `artifacts/preflight_step3_summary.md`, `artifacts/preflight_step2_llm.md`)(근거: `artifacts/preflight_step1_summary.md`). `retriever: "vector"`로 바꾸면 검색 A를 쓰며, 다시 빌드해야 합니다(검색기는 `index_run_id`에 들어감). BM25 토큰은 질문 임베딩 실패 시 대체 검색에도 쓰입니다. `build_index`는 검색기 값, `chunk.DEFAULT_STRATEGY`·`retrieve.STEP4_HYBRID`가 이 값과 다르면 멈춥니다.
+기본 구성은 `__init__.py`의 `DEFAULTS` 한곳에 있습니다. OpenAI 임베딩 기준 검색 구성 비교(grid54, 확장셋 필터 on MRR, 0.02 규칙)로 정한 공식 구성입니다: 청킹 D′(`chunks.jsonl`, 부모 `chunks_B.jsonl`, 최고 D와 0.0191 차이로 더 단순한 D′) · 임베딩 `text-embedding-3-small`(1,536차원, 공식 평가 허용 모델) · 검색 B Hybrid(`retriever: "hybrid"`, RRF k=60, 검색기별 후보 50, BM25:Vector = 1:1, 모델 필터 on, 다중 모델 union. OpenAI에서는 Hybrid 1:1 0.645가 BM25 0.617·Vector 0.598보다 높음) · Re-ranking 끔 · 거절은 Hybrid 1위 RRF 점수 < 0.0261(확장셋 + dev셋 기준, 부당 거절 0) · index_run_id `a2ceaa3932aa` · 답변은 상위 근거 5개(부모 text를 근거당 tiktoken 800토큰까지, 절 경로, document_id, PDF 쪽)와 질문으로 `generate.generate()`를 1회 호출합니다(`gpt-6-luna`, 프롬프트는 `__init__.py`의 `ANSWER_PROMPT`, `GENERATION = False`면 3단계 안내문 답변). LLM은 가격·출시일·보증 기간처럼 설명서가 다루지 않는 정보를 물을 때만 `[NO_ANSWER]`를 내고, 그러면 `abstained: true`, `evidence: []`가 됩니다. 호출이 실패하거나 30초를 넘기면 오류 문구 없이 안내문 답변으로 대체하고 로그에 `generation_error`를 남깁니다. 저소음 모드 질문은 LLM 없이 추출 답변을 씁니다(`QUIET_MODE_VIA_LLM`). 모든 응답에 Team Agent API v2 `usage`(model·SDK 토큰·total = input + output·embedding_model, LLM을 부르지 않으면 토큰 0)가 들어갑니다. 로그(`data/.logs/jb/retrieval.jsonl`)에는 `abstain_reason`(low_score / out_of_scope / llm_no_answer), 생성 시간, 토큰, 프롬프트 길이가 남습니다(점검: `artifacts/preflight_step3_summary.md`, `artifacts/preflight_step2_llm.md`)(근거: `artifacts/preflight_step1_summary.md`). `retriever: "vector"`로 바꾸면 검색 A를 쓰며, 다시 빌드해야 합니다(검색기는 `index_run_id`에 들어감). BM25 토큰은 질문 임베딩 실패 시 대체 검색에도 쓰입니다. `build_index`는 검색기 값, `chunk.DEFAULT_STRATEGY`·`retrieve.STEP4_HYBRID`가 이 값과 다르면 멈춥니다.
 
 ### 필요한 것
 
@@ -43,7 +43,7 @@ $ragPython = '.\.venv\Scripts\python.exe'
 ### 명령
 
 ```powershell
-& $ragPython main.py --pipeline jb --build        # PDF SHA-256 확인 → (없으면) parse → chunk D′·B → BM25 토큰 + Gemini 임베딩 → 색인
+& $ragPython main.py --pipeline jb --build        # PDF SHA-256 확인 → (없으면) parse → chunk D′·B → BM25 토큰 + text-embedding-3-small 임베딩 → 색인
 & $ragPython main.py --pipeline jb --eval data/questions.jsonl
 & $ragPython main.py --pipeline jb --eval pipelines/jb/artifacts/jb_eval.jsonl   # 확장셋 51문항
 # 검색 A/B/C × 청킹 × 임베딩 비교 (결과 md + 질문별 jsonl)
