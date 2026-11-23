@@ -119,7 +119,9 @@ class JbAnswerTest(unittest.TestCase):
         self.assert_well_formed(response)
         self.assertEqual(len(llm.calls), 1)                                   # one call per question
         system, user = llm.calls[0][0]
-        self.assertEqual(system["content"], jb.ANSWER_PROMPT)
+        from pipelines.jb import generate as gen
+
+        self.assertEqual(system["content"], gen.answer_prompt(jb.ANSWER_PROMPT, jb.PROMPT_VERSION))   # default v2
         self.assertIn("[NO_ANSWER]", system["content"])
         for part in ("[근거 1] 문서 MAN-INKJET-CVT830", "PDF 10쪽", "[근거 2]", "PDF 20쪽", "DCP-T730DW 용지 걸림 해결"):
             self.assertIn(part, user["content"])
@@ -473,7 +475,8 @@ class NeighborTest(unittest.TestCase):
         self.assertEqual([n for n in range(1, 10) if f"\n{n}. " in "\n" + v2], list(range(1, 10)))
         with self.assertRaises(ValueError):
             gen.answer_prompt(jb.ANSWER_PROMPT, "v3")
-        self.assertEqual(jb.DEFAULTS["neighbor"], {"enabled": False, "max_added": 2})
+        self.assertEqual(jb.DEFAULTS["neighbor"], {"enabled": True, "max_added": 2})
+        self.assertEqual(jb.DEFAULTS["prompt_version"], "v2")
 
 
 if __name__ == "__main__":

@@ -67,12 +67,16 @@ DEFAULTS = {
     "abstain": {"signal": "rrf_top1", "threshold": 0.0261},  # extended + dev sets, 0 false rejections
     # Step 3 (page-continuation safety net, answer side): when one of the top EVIDENCE_K parents is a
     # continuation that starts at the top of a page, the previous parent of the same block goes to the LLM
-    # right before it (at most max_added per question). Off by default. See attach_neighbors().
-    "neighbor": {"enabled": False, "max_added": 2},
+    # right before it (at most max_added per question). See attach_neighbors().
+    # Page-split Step 5 (artifacts/page_split_summary.md): on. Search metrics are unchanged (answer side
+    # only); the reference case N05 (inkjet p459->p460 row) is answered from the whole row, other affected
+    # questions keep their exact-page ranks, no new false rejections. Merged chunks Dpm+Bm were not adopted
+    # (extended-set MRR 0.623 vs 0.645, -0.022), so chunks / index stay as they were.
+    "neighbor": {"enabled": True, "max_added": 2},
     # Answer-prompt version (generate.answer_prompt): "v1" = ANSWER_PROMPT as before, "v2" = + Step 4 rules
     # (missing feature -> say so and name the model's alternative; footnote belongs to its own item; check
-    # the model list in a row's parentheses). v1 stays the default until the eval decides.
-    "prompt_version": "v1",
+    # the model list in a row's parentheses). v2 adopted together with neighbor (page-split Step 5, config B).
+    "prompt_version": "v2",
 }
 CHUNKS_FILE = ARTIFACTS / "chunks.jsonl"        # D′ small chunks (chunk.DEFAULT_STRATEGY must equal CHUNKING)
 PARENTS_FILE = ARTIFACTS / "chunks_B.jsonl"     # B parents (evidence unit)
