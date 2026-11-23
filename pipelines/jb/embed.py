@@ -191,13 +191,17 @@ class GeminiEmbedder(Embedder):
     dim = GEMINI_DIM
     usd_per_1m = GEMINI_USD_PER_1M
 
-    def __init__(self, api_key, prefix=True):
+    def __init__(self, api_key, prefix=True, retries=GEMINI_RETRIES, timeout_ms=None):
         from google import genai
         from google.genai import errors, types
 
         self._types = types
         self._errors = errors
-        self.client = genai.Client(api_key=api_key)
+        # timeout_ms / retries: the jb answer path uses a short timeout and few retries so a question
+        # stays inside the 60 s limit; index builds keep the defaults (no timeout, GEMINI_RETRIES).
+        options = {"http_options": types.HttpOptions(timeout=timeout_ms)} if timeout_ms else {}
+        self.client = genai.Client(api_key=api_key, **options)
+        self.retries = retries
         self.prefix = prefix
         self.name = GEMINI_MODEL if prefix else f"{GEMINI_MODEL}-raw"
         self.config = types.EmbedContentConfig(output_dimensionality=GEMINI_DIM)
@@ -222,17 +226,17 @@ class GeminiEmbedder(Embedder):
     def _call(self, texts):
         types = self._types
         contents = [types.Content(parts=[types.Part(text=t or " ")]) for t in texts]
-        for attempt in range(GEMINI_RETRIES + 1):
+        for attempt in range(self.retries + 1):
             try:
                 response = self.client.models.embed_content(model=GEMINI_MODEL, contents=contents, config=self.config)
                 break
             except Exception as error:  # noqa: BLE001
-                if attempt == GEMINI_RETRIES or not self._retryable(error):
+                if attempt == self.retries or not self._retryable(error):
                     raise
                 wait = min(60, 2 ** (attempt + 1))
                 code = getattr(error, "code", None)
                 print(f"  gemini: {type(error).__name__}{f' {code}' if code else ''}, "
-                      f"retry {attempt + 1}/{GEMINI_RETRIES} in {wait}s")
+                      f"retry {attempt + 1}/{self.retries} in {wait}s")
                 time.sleep(wait)
         embeddings = response.embeddings or []
         if len(embeddings) != len(texts):
@@ -291,8 +295,11 @@ class LocalEmbedder(Embedder):
 
 # ---------------------------------------------------------------- factory
 
-def make_embedder(key):
-    """Return (embedder, None) or (None, reason). The reason never contains a key value."""
+def make_embedder(key, **options):
+    """Return (embedder, None) or (None, reason). The reason never contains a key value.
+
+    options go to the Gemini backend only (retries, timeout_ms; see GeminiEmbedder).
+    """
     if key == "openai":
         try:
             import openai  # noqa: F401
@@ -313,7 +320,7 @@ def make_embedder(key):
         api_key = os.environ.get("GEMINI_API_KEY", "").strip()
         if not api_key:
             return None, "GEMINI_API_KEY not set (project-root .env or environment)"
-        return GeminiEmbedder(api_key, prefix=(key == "gemini")), None
+        return GeminiEmbedder(api_key, prefix=(key == "gemini"), **options), None
     if key == "kure":
         try:
             import sentence_transformers  # noqa: F401

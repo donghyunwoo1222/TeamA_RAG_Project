@@ -140,6 +140,18 @@ class BM25Retriever:
     def from_chunks(cls, chunks, tokenizer=None):
         return cls([index_text(c) for c in chunks], tokenizer)
 
+    @classmethod
+    def from_tokens(cls, token_lists, tokenizer):
+        """Rebuild from stored token lists (tokenizer(index_text) per chunk, as saved by build_index).
+        Same scores as from_chunks with the same tokenizer; `tokenizer` is still needed for queries."""
+        from rank_bm25 import BM25Okapi
+
+        self = cls.__new__(cls)
+        self.tokenize = tokenizer
+        self.size = len(token_lists)
+        self.bm25 = BM25Okapi([list(tokens) or ["\u0000"] for tokens in token_lists])
+        return self
+
     def search(self, query, mask=None, k=10):
         tokens = self.tokenize(query)
         if not tokens:
