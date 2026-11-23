@@ -61,3 +61,46 @@ $ragPython = '.\.venv\Scripts\python.exe'
 - 색인: `data/.indexes/jb/chunk_index.npz`(벡터 2,477×1,536 + gzip JSON: 메타·청크·부모 text·BM25 토큰), 사람용 메타 `chunk_index.json`(`index_run_id`는 청크·부모 SHA-256, 임베딩 모델, 구성으로 정해짐). 임베딩 캐시 `emb_{모델}_{청킹}.npy/.json`도 같은 폴더에 있습니다. `data/`는 Git에 올라가지 않습니다.
 - 질문별 검색 로그: `data/.logs/jb/retrieval.jsonl`(단계별 후보·점수·ms, 거절 신호)
 - 비교·요약: `artifacts/compare_retrieval*.md`(+ 같은 이름 `.jsonl`), `artifacts/stage3_step3~5_summary.md`, `artifacts/stage3_summary.md`, 재현 확인 `artifacts/stage3_step7_repro.txt`
+
+## 공식 제출 실행
+
+규칙은 [공식 제출·평가 규칙](../../docs/official-submission.md), 절차는 [사전 테스트·첫 공식 제출 준비](../../docs/jb-preflight-tasks.md) 4절, 기록은 [제출 기록](../../docs/submissions.md)에 둡니다. 서버 PC에서 저장소 루트 기준으로 실행합니다.
+
+### 환경 변수
+
+- 루트 `.env`에 `OPENAI_API_KEY`(필수)를 넣습니다. 임베딩 `text-embedding-3-small`과 생성 `gpt-6-luna`가 모두 이 키를 씁니다. 키 이름만 `pipelines/jb/.env.example`에 있고, `.env`는 Git 무시 대상입니다.
+- `GEMINI_API_KEY`는 필요 없습니다(공식 평가에서 쓰지 않음).
+- 키 값은 answer·evidence·usage·로그·제출 메모·스크린샷 어디에도 넣지 않습니다.
+
+### 순서
+
+1. 제출할 main 커밋을 받아 둡니다. 실행 중인 코드가 제출 SHA와 같아야 합니다. `git rev-parse HEAD`로 40자리 SHA를 확인합니다.
+2. 색인 만들기와 `index_run_id` 확인:
+
+   ```powershell
+   & $ragPython main.py --pipeline jb --build
+   Get-Content data/.indexes/jb/chunk_index.json -Encoding utf8 | Select-String index_run_id
+   ```
+
+   11/23 1차 기준값은 **`a2ceaa3932aa`**입니다(Hybrid 1:1, `text-embedding-3-small`, D′, 근거 `artifacts/preflight_step1_summary.md` 5절). 값이 다르면 청크·임베딩·구성 중 하나가 달라진 것이므로, 원인을 확인하기 전에는 제출하지 않습니다.
+3. 로컬 Contract 검사(Portal Preflight 흉내): 서버를 띄우기 **전에** 실행합니다. `--spawn`이 8001번 포트로 서버를 잠시 띄웠다가 끕니다.
+
+   ```powershell
+   & $ragPython pipelines/jb/artifacts/preflight_check.py --spawn
+   ```
+
+   마지막 줄이 `ALL PASS`이고 종료 코드가 0이어야 합니다. 이미 서버가 떠 있으면 `--spawn` 대신 `--base-url http://127.0.0.1:8001`로 실행합니다.
+4. 서버 실행(`--host 0.0.0.0`이 꼭 필요합니다. 기본값 127.0.0.1이면 외부에서 접속할 수 없습니다):
+
+   ```powershell
+   & $ragPython main.py --pipeline jb --serve --host 0.0.0.0 --port 8001
+   ```
+
+5. 다른 PC나 휴대폰에서 `<외부 주소>/health`가 200인지 확인 → Portal [Agent 설정]의 Endpoint가 지금 주소와 같은지 확인 → Portal **사전 테스트** PASS(보고 모델이 `gpt-6-luna`·`text-embedding-3-small`이어야 함) → **공식 제출**(40자리 SHA, 메모 200자 이내) → `docs/submissions.md`에 기록.
+
+### 서버를 끄면 안 되는 때
+
+- Portal 사전 테스트를 실행하는 동안. PASS 뒤에는 Endpoint와 인증 방식을 바꾸지 않습니다(바꾸면 PASS가 만료됨).
+- **공식 제출 접수부터 결과가 FINALIZED될 때까지**(SUBMITTED → QUEUED → RUNNING → AUTO_EVALUATED → MANUAL_REVIEW → FINALIZED). 서버 프로세스·터널·PC(절전 포함)를 유지하고, 코드·`.env`·`data/.indexes/jb/` 색인을 바꾸지 않습니다. `--build`도 다시 실행하지 않습니다.
+- 그날 2차 제출을 할 예정이면 2차 결과가 FINALIZED될 때까지 계속 유지합니다.
+- 11/24 09:00(KST) 이전 사전 테스트 PASS는 그 시각에 만료됩니다(usage 필수화). 11/24 제출 전에 다시 실행합니다.
