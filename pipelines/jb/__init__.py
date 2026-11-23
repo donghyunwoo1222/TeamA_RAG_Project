@@ -1,12 +1,13 @@
-"""jb pipeline: chunk Hybrid retrieval (BM25 + Vector, RRF) over the D′ small chunks, B parents as evidence.
+"""jb pipeline: chunk Vector retrieval (search A; Hybrid BM25 + Vector RRF selectable) over the D′ small
+chunks, B parents as evidence.
 
-Design: docs/jb-stage3-retrieval-tasks.md (Stage 3 - Step 5). main.py calls build_index(data_dir) and
+Design: docs/jb-stage3-retrieval-tasks.md (Stage 3 - Step 5; defaults fixed in Step 7, see DEFAULTS). main.py calls build_index(data_dir) and
 answer(question); responses follow the Team Agent API (docs/project-plan.md section 1).
 
 - build_index   PDF SHA-256 check -> chunks.jsonl + chunks_B.jsonl (parse -> chunk only when missing)
                 -> BM25 tokens + chunk embeddings -> data/.indexes/jb/chunk_index.npz (one file, written to
                 a temp file and swapped in, so a failed build leaves the previous index)
-- search        Hybrid ranking of the small chunks (model filter, union for multi-model questions)
+- search        Vector (or Hybrid) ranking of the small chunks (model filter, union for multi-model questions)
 - answer        evidence = top 5 parents, retrieved_chunk_ids = top 20 small chunks, quiet-mode extractive
                 answer or a sentence pointing at the top evidence (LLM answers come in stage 4),
                 abstains for out-of-scope models or a low top-1 score; one log line per question in
@@ -39,13 +40,36 @@ MODEL = re.compile(r"\b(?:DCP|MFC|HL)-[A-Z0-9]+\b", re.ASCII | re.I)
 MODEL_GROUP = re.compile(r"((?:DCP|MFC|HL)-[A-Z0-9]+(?:/\s*(?:DCP|MFC|HL)-[A-Z0-9]+)*)")
 QUIET_MODE = re.compile(r"인쇄\s*소음|(?:정숙|저소음)\s*모드|quiet\s*mode", re.I)
 
-# ---------------------------------------------------------------- configuration (stage-3 Step-4 decisions)
-CHUNKS_FILE = ARTIFACTS / "chunks.jsonl"        # D′ small chunks (chunk.py default strategy Dp)
+# ---------------------------------------------------------------- configuration (stage-3 defaults, fixed in Step 7)
+# The one place that fixes the stage-3 search configuration. Evidence: artifacts/stage3_summary.md.
+#   chunking   D′ small chunks + B parents        Step 4 (Hybrid: D′−D −0.011 tie -> D′; B−D′ −0.017, no B return)
+#   embedder   gemini-embedding-2, prefixed input  Step 3 (extended-set Vector MRR best of openai / gemini / kure)
+#   retriever  "vector" = search A (Vector, model filter, union mask for multi-model questions)   Step 7 (human)
+#              extended-set MRR A 0.788 vs B 0.755 (+0.033 > 0.02, A simpler); "hybrid" = search B
+#   hybrid     RRF k 60, 50 candidates per side, BM25:Vector 1:2, multi-model union (used when retriever
+#              is "hybrid")                                                                     Step 4
+#   rerank     off (search C not adopted: best MRR 0.746 < B 0.755, needs +0.02)              Step 6
+#   abstain    top-1 Vector cosine < 0.736 (0 false / 5 of 5 no-answer on the extended set) Step 5
+# build_index records retriever / chunking / embedding / hybrid in the index meta, so the index_run_id changes
+# with them; answer() reads them back from the index, not from here. BM25 stays in the index for the
+# embedding-failure fallback.
+RETRIEVERS = ("vector", "hybrid")
+DEFAULTS = {
+    "retriever": "vector",
+    "chunking": "Dp",
+    "embedder": "gemini",
+    "hybrid": {"k_rrf": 60, "candidates": 50, "weights": [1, 2], "multi_model": "union"},
+    "rerank": None,               # e.g. {"model": retrieve.RERANK_MODEL, "top_n": 20, "input": "text"} to re-test C
+    "abstain": {"signal": "vector_top1", "threshold": 0.736},
+}
+CHUNKS_FILE = ARTIFACTS / "chunks.jsonl"        # D′ small chunks (chunk.DEFAULT_STRATEGY must equal CHUNKING)
 PARENTS_FILE = ARTIFACTS / "chunks_B.jsonl"     # B parents (evidence unit)
-CHUNKING = "Dp"                                 # embedding cache slug: data/.indexes/jb/emb_{model}_Dp.npy
-EMBEDDER = "gemini"                             # embed.make_embedder key: gemini-embedding-2, 1,536 dims
-HYBRID = {"k_rrf": 60, "candidates": 50, "weights": [1, 2], "multi_model": "union"}  # retrieve.STEP4_HYBRID
-SEARCH_K = 50                                   # hybrid candidates kept (log, evidence, retrieved ids)
+RETRIEVER = DEFAULTS["retriever"]               # "vector" (search A) or "hybrid" (search B)
+CHUNKING = DEFAULTS["chunking"]               # embedding cache slug: data/.indexes/jb/emb_{model}_Dp.npy
+EMBEDDER = DEFAULTS["embedder"]                 # embed.make_embedder key: gemini-embedding-2, 1,536 dims
+HYBRID = DEFAULTS["hybrid"]                     # = retrieve.STEP4_HYBRID
+RERANK = DEFAULTS["rerank"]                     # None: answer() uses Hybrid order (search B)
+SEARCH_K = 50                                   # ranked candidates kept (log, evidence, retrieved ids)
 EVIDENCE_K = 5
 MAX_RETRIEVED_IDS = 20
 # Page reported for an evidence parent: "chunk_start" = pdf_page_start of its best-ranked small chunk (always
@@ -62,8 +86,26 @@ LOG_PATH = DATA_DIR / ".logs" / "jb" / "retrieval.jsonl"
 # Abstention: top-1 Vector cosine (gemini, model-filtered) below the threshold -> abstain ("rrf_top1" also works).
 # Extended set (artifacts/stage3_step5_threshold.md): no-answer max 0.7356 < answerable min 0.7365, midpoint 0.736 rejects 4/4 (+T18 out of scope) with 0 false rejections; RRF overlaps (best 1 false / 3 of 4).
 # Margin is only 0.0005 each side (5 no-answer questions); kept for stage 3, re-check with more no-answer cases in stage 4.
-ABSTAIN_SIGNAL = "vector_top1"
-ABSTAIN_THRESHOLD = 0.736
+ABSTAIN_SIGNAL = DEFAULTS["abstain"]["signal"]
+ABSTAIN_THRESHOLD = DEFAULTS["abstain"]["threshold"]
+
+
+def check_defaults():
+    """Fail early when the module defaults drift from chunk.py / retrieve.py (they must describe one config)."""
+    from pipelines.jb import chunk
+    from pipelines.jb import retrieve as rt
+
+    problems = []
+    if RETRIEVER not in RETRIEVERS:
+        problems.append(f"RETRIEVER {RETRIEVER!r} not in {RETRIEVERS}")
+    if chunk.DEFAULT_STRATEGY != CHUNKING:
+        problems.append(f"chunk.DEFAULT_STRATEGY {chunk.DEFAULT_STRATEGY!r} != CHUNKING {CHUNKING!r}")
+    if {**rt.STEP4_HYBRID, "weights": list(rt.STEP4_HYBRID["weights"])} != HYBRID:
+        problems.append(f"retrieve.STEP4_HYBRID {rt.STEP4_HYBRID} != HYBRID {HYBRID}")
+    if RERANK is not None:
+        problems.append("RERANK is set but answer() has no re-ranking step yet (search C not adopted)")
+    if problems:
+        raise ValueError("jb defaults disagree: " + "; ".join(problems))
 
 
 def terms(text):
@@ -154,6 +196,7 @@ def build_index(data_dir):
     from pipelines.jb import retrieve as rt
 
     data_dir = Path(data_dir)
+    check_defaults()
     check_pdfs(data_dir)
     ensure_chunks(data_dir)
     chunks_sha, parents_sha = sha256_file(CHUNKS_FILE), sha256_file(PARENTS_FILE)
@@ -178,6 +221,7 @@ def build_index(data_dir):
 
     config = {
         "format": INDEX_FORMAT,
+        "retriever": RETRIEVER,
         "chunking": CHUNKING,
         "hybrid": HYBRID,
         "bm25": {"text": "embed_text", "tokenizer": "model codes + kiwipiepy NN*/VV*/VA*/SL/SN",
@@ -250,6 +294,7 @@ class Index:
         self.hybrid = rt.HybridRetriever(self.bm25, self.vector, k_rrf=hybrid["k_rrf"],
                                          candidates=hybrid["candidates"], weights=hybrid["weights"])
         self.multi_model = hybrid["multi_model"]
+        self.retriever = self.meta["config"].get("retriever", "hybrid")  # indexes built before Step 7: hybrid
 
 
 def index_path():
@@ -316,6 +361,7 @@ def run_search(question, request_id=None):
         "models": sorted(targets),
         "out_of_scope_models": sorted(others),
         "filter_applied": bool(targets),
+        "retriever": index.retriever,
         "config": index.meta["config"]["hybrid"],
         "embedding": {"model": index.meta["config"]["embedding"]["model"], "ok": None, "error": None,
                       "fallback": None},
@@ -331,7 +377,15 @@ def run_search(question, request_id=None):
     vector, seconds, error = embed_question(index, question)
     record["timings_ms"]["embed_query"] = round(seconds * 1000, 3)
     detail = {}
-    if vector is not None:
+    if vector is not None and index.retriever == "vector":
+        # Search A: one Vector search with the model filter (union mask for multi-model questions).
+        record["embedding"]["ok"] = True
+        ranked, seconds = rt.timed(index.vector.search, question, rt.model_mask(chunks, targets), SEARCH_K,
+                                   query_vector=vector)
+        rt.add_stage(record, "vector", ranked, chunks, seconds)
+        top1 = ranked[0][1] if ranked else 0.0
+        result["signal"] = {"vector_top1": top1}
+    elif vector is not None:
         record["embedding"]["ok"] = True
         ranked = rt.search_question(index.hybrid, question, chunks, parents, targets, SEARCH_K, vector,
                                     index.multi_model, detail)
@@ -352,7 +406,7 @@ def run_search(question, request_id=None):
 
 
 def search(question):
-    """Hybrid ranking of the small chunks (top SEARCH_K) as dicts, best first."""
+    """Ranking of the small chunks (index retriever, top SEARCH_K) as dicts, best first."""
     result = run_search(question)
     chunks = result["index"].chunks
     hits = []

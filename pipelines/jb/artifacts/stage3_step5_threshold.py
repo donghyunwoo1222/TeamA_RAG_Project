@@ -82,14 +82,16 @@ def distributions(out_path):
     lines = ["# Stage 3 - Step 5 거절 임계값: 1위 점수 분포", "",
              f"- 질문셋 `{EXTENDED.name}` {len(rows)}문항(답 있음 {sum(r['answerable'] for r in rows)}), "
              f"index_run_id `{jb.current_index().meta['index_run_id']}`",
-             "- 점수는 answer()와 같은 검색(모델 필터 on, 다중 모델 union, BM25:Vector 1:2 RRF): "
-             "rrf_top1 = Hybrid 1위 RRF 점수, vector_top1 = 필터 안 Vector 1위 코사인",
+             f"- 점수는 answer()와 같은 검색(검색기 `{jb.current_index().retriever}`, 모델 필터 on, 다중 모델 union): "
+             "rrf_top1 = Hybrid 1위 RRF 점수(검색기가 hybrid일 때만), vector_top1 = 필터 안 Vector 1위 코사인",
              "- 범위 밖 모델 질문은 점수 없이 규칙으로 거절합니다.", ""]
     decisions = {}
     for s in SIGNALS:
         scored = [r for r in rows if not r["out_of_scope"] and r[s] is not None]
         ans = sorted(r[s] for r in scored if r["answerable"])
         no = sorted(r[s] for r in scored if not r["answerable"])
+        if not ans or not no:  # e.g. rrf_top1 with the vector retriever
+            continue
         auto_no = sum(1 for r in rows if r["out_of_scope"] and not r["answerable"])
         t, fr, nr = choose(ans, no, auto_no)
         decisions[s] = (t, fr, nr)
@@ -180,11 +182,13 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--prefix", default="stage3_step5",
+                        help="output name prefix: {prefix}_check.md / {prefix}_threshold.md next to this file")
     args = parser.parse_args()
     if args.check:
-        check(HERE / "stage3_step5_check.md")
+        check(HERE / f"{args.prefix}_check.md")
     else:
-        distributions(HERE / "stage3_step5_threshold.md")
+        distributions(HERE / f"{args.prefix}_threshold.md")
 
 
 if __name__ == "__main__":

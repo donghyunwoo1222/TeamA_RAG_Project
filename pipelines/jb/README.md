@@ -29,3 +29,34 @@ $ragPython = '.\.venv\Scripts\python.exe'
   - 분할 예시: `& $ragPython pipelines/jb/artifacts/chunk_samples.py` → `artifacts/chunk_samples.md`(긴 블록 3개의 A·B 분할을 나란히)
   - 근사 토큰(`글자 수 × 0.71`)으로 만든 이전 청크·비교·점검 파일은 `artifacts/stage2_approx/`에, 일회성 보조 스크립트는 `artifacts/stage2_scratch/`에 있습니다.
 - 검색 인덱스는 `data/.indexes/jb/`에 저장됩니다. 로컬 실험 결과는 이 폴더의 `artifacts/`에 두세요.
+
+## 3단계: 검색 (기본 구성 고정, 근거 `artifacts/stage3_summary.md`)
+
+기본 구성은 `__init__.py`의 `DEFAULTS` 한곳에 있습니다: 청킹 D′(`chunks.jsonl`, 부모 `chunks_B.jsonl`) · 임베딩 `gemini-embedding-2`(1,536차원, 접두어 입력) · 검색 A Vector(`retriever: "vector"`, 모델 필터 on, 다중 모델은 합집합 필터) · Re-ranking 끔 · 거절은 Vector 1위 코사인 < 0.736. `retriever: "hybrid"`로 바꾸면 검색 B(RRF k=60, 검색기별 후보 50, BM25:Vector = 1:2, 다중 모델 union)를 쓰며, 다시 빌드해야 합니다(검색기는 `index_run_id`에 들어감). BM25 토큰은 A에서도 색인에 남아 질문 임베딩 실패 시 대체 검색에 쓰입니다. `build_index`는 검색기 값, `chunk.DEFAULT_STRATEGY`·`retrieve.STEP4_HYBRID`가 이 값과 다르면 멈춥니다.
+
+### 필요한 것
+
+- 패키지: `requirements.txt`의 3단계 항목(numpy, tiktoken, kiwipiepy, rank_bm25, google-genai, python-dotenv, openai). torch·sentence-transformers는 KURE-v1 비교와 Re-ranking(검색 C) 실험에만 필요하고, 기본 실행(`--build`·`--question`·`--eval`·`--serve`)에는 필요 없습니다.
+- 환경 변수(루트 `.env`, `embed.load_env()`가 읽음): `GEMINI_API_KEY`는 기본 구성에 필수입니다. 색인을 만들 때 청크 임베딩, 질문마다 질문 임베딩에 씁니다. `OPENAI_API_KEY`는 `--embedder openai` 비교에만 필요합니다. 키가 없거나 질문 임베딩이 실패하면 answer는 BM25만으로 근거를 찾고 답 앞에 "검색 오류: …"를 붙입니다.
+
+### 명령
+
+```powershell
+& $ragPython main.py --pipeline jb --build        # PDF SHA-256 확인 → (없으면) parse → chunk D′·B → BM25 토큰 + Gemini 임베딩 → 색인
+& $ragPython main.py --pipeline jb --eval data/questions.jsonl
+& $ragPython main.py --pipeline jb --eval pipelines/jb/artifacts/jb_eval.jsonl   # 확장셋 51문항
+# 검색 A/B/C × 청킹 × 임베딩 비교 (결과 md + 질문별 jsonl)
+& $ragPython pipelines/jb/artifacts/compare_retrieval.py --chunks pipelines/jb/artifacts/chunks_D.jsonl pipelines/jb/artifacts/chunks_Dp.jsonl pipelines/jb/artifacts/chunks_B.jsonl --retriever bm25 vector hybrid --embedder gemini --weights 1:2 --multi-model union --out pipelines/jb/artifacts/compare_retrieval_stage3_final.md --log pipelines/jb/artifacts/compare_retrieval_stage3_final.jsonl
+& $ragPython pipelines/jb/artifacts/compare_retrieval.py --chunks pipelines/jb/artifacts/chunks_Dp.jsonl --retriever vector hybrid rerank --embedder gemini --weights 1:2 --multi-model union --model-filter on --rerank-top-n 30 20 50 --rerank-input text parent --log pipelines/jb/artifacts/compare_retrieval.jsonl   # 검색 C (GPU 권장)
+& $ragPython pipelines/jb/artifacts/stage3_step7_repro.py   # 빈 색인 폴더에서 다시 빌드해 index_run_id·--eval 응답이 같은지 확인 (data/.indexes/jb_step7_clean이 있으면 먼저 지움)
+& $ragPython pipelines/jb/artifacts/stage3_step5_threshold.py --prefix stage3_step7           # 거절 신호 분포·임계값 규칙
+& $ragPython pipelines/jb/artifacts/stage3_step5_threshold.py --check --prefix stage3_step7   # answer() 혼동표·evidence 적중·P95
+```
+
+`compare_retrieval.py`는 `--out`을 주지 않으면 `artifacts/compare_retrieval.md`를 덮어씁니다(그 파일의 손으로 쓴 Step 6 결론 절도 사라짐). `--embedder openai gemini kure`, `--model-filter on off`, `--k-rrf`, `--hybrid-candidates`, `--weights`, `--quiet` 등은 `--help`를 보세요.
+
+### 산출물과 색인 위치
+
+- 색인: `data/.indexes/jb/chunk_index.npz`(벡터 2,477×1,536 + gzip JSON: 메타·청크·부모 text·BM25 토큰), 사람용 메타 `chunk_index.json`(`index_run_id`는 청크·부모 SHA-256, 임베딩 모델, 구성으로 정해짐). 임베딩 캐시 `emb_{모델}_{청킹}.npy/.json`도 같은 폴더에 있습니다. `data/`는 Git에 올라가지 않습니다.
+- 질문별 검색 로그: `data/.logs/jb/retrieval.jsonl`(단계별 후보·점수·ms, 거절 신호)
+- 비교·요약: `artifacts/compare_retrieval*.md`(+ 같은 이름 `.jsonl`), `artifacts/stage3_step3~5_summary.md`, `artifacts/stage3_summary.md`, 재현 확인 `artifacts/stage3_step7_repro.txt`
