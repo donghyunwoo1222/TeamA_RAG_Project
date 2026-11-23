@@ -8,11 +8,12 @@ Design: docs/jb-stage3-retrieval-tasks.md section 4.
 - BM25Retriever                           BM25Okapi over `embed_text`, stage-2 tokenizer
 - VectorRetriever                         exact cosine search over normalised vectors (embed.py)
 - HybridRetriever / rrf                   BM25 + Vector fused with (weighted) RRF, per-stage trace
-- search_question                         model filter + multi-model search (per model, then RRF)
+- Reranker / RerankRetriever              search C: Hybrid top_n re-ranked by bge-reranker-v2-m3 (CrossEncoder)
+- search_question                       model filter + multi-model search (per model, then RRF)
 - to_evidence(ranked, chunks, parents)    parent-level evidence + retrieved_chunk_ids
 - new_record / add_stage                  per-question retrieval log record (JSONL line)
 
-kiwipiepy and rank_bm25 are imported lazily, so this module loads without them.
+kiwipiepy, rank_bm25 and sentence_transformers are imported lazily, so this module loads without them.
 """
 
 import json
@@ -278,6 +279,106 @@ class HybridRetriever:
                     timings[stage] = timings.get(stage, 0.0) + seconds
             detail.setdefault("components", {}).update(components)
         return fused[:k]
+
+
+# ---------------------------------------------------------------- re-ranking (search C)
+
+RERANK_MODEL = "BAAI/bge-reranker-v2-m3"
+RERANK_TOP_N = 30
+RERANK_BATCH = 16
+RERANK_MAX_LENGTH = 512
+RERANK_INPUTS = ("text", "parent")  # small-chunk `text` / parent `text`
+_CROSS_ENCODERS = {}  # (model, device, max_length) -> CrossEncoder, loaded once per process
+
+
+def load_cross_encoder(model=RERANK_MODEL, device=None, max_length=RERANK_MAX_LENGTH, batch_size=RERANK_BATCH):
+    """Return the process-wide CrossEncoder for `model`; raises ImportError without sentence-transformers.
+    Prints the device and batch size on the first load."""
+    key = (model, device, max_length)
+    if key not in _CROSS_ENCODERS:
+        from sentence_transformers import CrossEncoder
+
+        start = time.perf_counter()
+        encoder = CrossEncoder(model, device=device, max_length=max_length)
+        actual = getattr(encoder, "device", None) or device
+        print(f"rerank: {model} loaded on {actual} in {time.perf_counter() - start:.1f}s "
+              f"(batch {batch_size}, max_length {max_length})")
+        _CROSS_ENCODERS[key] = encoder
+    return _CROSS_ENCODERS[key]
+
+
+def rerank_texts(chunks, parents, field="text"):
+    """Re-ranker input per chunk: the small chunk's `text`, or its parent's `text` (field="parent")."""
+    if field not in RERANK_INPUTS:
+        raise ValueError(f"rerank input must be one of {RERANK_INPUTS}")
+    if field == "parent":
+        return [parent_of(c, parents).get("text") or "" for c in chunks]
+    return [c.get("text") or index_text(c) for c in chunks]
+
+
+class Reranker:
+    """CrossEncoder re-ranking of the first `top_n` candidates of a ranked list.
+
+    rerank(query, ranked, texts) scores (query, texts[i]) for the top_n items and sorts them by the
+    cross-encoder score (ties keep the input order); items below top_n follow unchanged with their
+    original (e.g. RRF) scores.
+    """
+
+    name = "rerank"
+
+    def __init__(self, model=RERANK_MODEL, top_n=RERANK_TOP_N, batch_size=RERANK_BATCH, device=None,
+                 max_length=RERANK_MAX_LENGTH):
+        self.model_name = model
+        self.top_n = top_n
+        self.batch_size = batch_size
+        self.max_length = max_length
+        self.encoder = load_cross_encoder(model, device, max_length, batch_size)
+        self.device = str(getattr(self.encoder, "device", device))
+
+    def config(self):
+        return {"model": self.model_name, "top_n": self.top_n, "batch_size": self.batch_size,
+                "max_length": self.max_length, "device": self.device}
+
+    def scores(self, query, texts):
+        if not texts:
+            return []
+        values = self.encoder.predict([(query, t) for t in texts], batch_size=self.batch_size,
+                                      show_progress_bar=False)
+        return [float(v) for v in values]
+
+    def rerank(self, query, ranked, texts):
+        head, tail = list(ranked[:self.top_n]), list(ranked[self.top_n:])
+        scores = self.scores(query, [texts[i] for i, _ in head])
+        order = sorted(range(len(head)), key=lambda p: (-scores[p], p))
+        return [(head[p][0], scores[p]) for p in order] + tail
+
+
+class RerankRetriever:
+    """Search C: HybridRetriever candidates re-ranked by a Reranker. Same search() interface as
+    HybridRetriever (so search_question works); detail gets the hybrid stages plus
+    stages["rerank"] and timings["rerank"]."""
+
+    name = "rerank"
+
+    def __init__(self, hybrid, reranker, texts):
+        self.hybrid = hybrid
+        self.reranker = reranker
+        self.texts = texts
+        self.k_rrf = hybrid.k_rrf
+        self.candidates = hybrid.candidates
+
+    def config(self):
+        return {**self.hybrid.config(), "rerank": self.reranker.config()}
+
+    def search(self, query, mask=None, k=10, query_vector=None, detail=None):
+        fused = self.hybrid.search(query, mask, max(k, self.reranker.top_n), query_vector=query_vector,
+                                   detail=detail)
+        ranked, seconds = timed(self.reranker.rerank, query, fused, self.texts)
+        if detail is not None:
+            detail.setdefault("stages", {})["rerank"] = ranked[:self.reranker.top_n]
+            timings = detail.setdefault("timings", {})
+            timings["rerank"] = timings.get("rerank", 0.0) + seconds
+        return ranked[:k]
 
 
 def covered_models(parent, chunk, models):

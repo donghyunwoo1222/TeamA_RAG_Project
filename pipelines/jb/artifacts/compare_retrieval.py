@@ -21,6 +21,11 @@ union = one union-filter search; retrieve.search_question).
 added to the label, e.g. "hybrid-gemini k20 c50 w1:2 [union]". --only-multi keeps only questions
 with two or more target models.
 
+--retriever rerank: search C, the hybrid grid above re-ranked by retrieve.Reranker
+(bge-reranker-v2-m3) over --rerank-top-n x --rerank-input (text = small chunk, parent = parent text).
+Adds a per-stage latency table (bm25 / embed_query / vector / rrf / rerank), the largest first-hit
+rank changes against the hybrid base (--rerank-base) and a top-1 score abstention table.
+
 Usage (repository root):
     .venv/Scripts/python.exe pipelines/jb/artifacts/compare_retrieval.py \\
         --chunks pipelines/jb/artifacts/chunks_D.jsonl pipelines/jb/artifacts/chunks_B.jsonl \\
@@ -59,7 +64,8 @@ CANDIDATES = 50  # candidates kept per stage (log, evidence, retrieved_chunk_ids
 DEFAULT_OUT = HERE / "compare_retrieval.md"
 DEFAULT_PARENTS = HERE / "chunks_B.jsonl"
 DEFAULT_QUESTIONS = [HERE / "jb_questions.jsonl", HERE / "jb_eval.jsonl"]
-RETRIEVERS = ("bm25", "vector", "hybrid")
+RETRIEVERS = ("bm25", "vector", "hybrid", "rerank")
+STAGES = ("bm25", "embed_query", "vector", "rrf", "rerank")
 FOCUS = ["N04", "N01", "E07", "E04", "Q08"]
 
 fmt = cp.fmt
@@ -126,7 +132,7 @@ def hybrid_suffix(k_rrf, candidates, weights, multi_model):
 
 def evaluate(retriever, chunks, parents, questions, use_filter, meta, log, qcache=None, multi_model="per_model"):
     rows = []
-    hybrid = isinstance(retriever, rt.HybridRetriever)
+    hybrid = isinstance(retriever, (rt.HybridRetriever, rt.RerankRetriever))
     for q in questions:
         targets, others = rt.question_models(q["question"])
         mask = rt.model_mask(chunks, targets) if use_filter else None
@@ -166,6 +172,15 @@ def evaluate(retriever, chunks, parents, questions, use_filter, meta, log, qcach
             "seconds": seconds,
             "embed_seconds": embed_seconds,
         }
+        if detail is not None:
+            stage_ms = {s: v * 1000 for s, v in detail.get("timings", {}).items()}
+        elif qcache is not None:
+            stage_ms = {"vector": seconds * 1000}
+        else:
+            stage_ms = {"bm25": seconds * 1000}
+        if embed_seconds is not None:
+            stage_ms["embed_query"] = embed_seconds * 1000
+        row["stage_ms"] = stage_ms
         rows.append(row)
         if log is not None:
             record = rt.new_record(
@@ -226,6 +241,21 @@ def report_set(name, questions, variants):
                      fmt(s["ans_top1"]), fmt(s["noans_top1"]), fmt(s["ms_median"], 1), fmt(s["ms_p95"], 1),
                      fmt(s["embed_ms_median"], 1), fmt(s["embed_ms_p95"], 1)])
     out += table(header, rows)
+
+    staged = [v for v in variants if any(r.get("stage_ms") for r in v["rows"])]
+    if staged:
+        out += ["", "### 단계별 검색 시간 ms (질문당 중앙값 / P95, 합계는 질문마다 단계 합의 중앙값 / P95)", ""]
+        header = ["청크", "검색기", "필터"] + list(STAGES) + ["합계"]
+        rows = []
+        for v in staged:
+            cells = []
+            for stage in STAGES:
+                values = [r["stage_ms"][stage] for r in v["rows"] if stage in r["stage_ms"]]
+                cells.append(f"{fmt(statistics.median(values), 1)} / {fmt(percentile(values, 95), 1)}" if values else "-")
+            totals = [sum(r["stage_ms"].values()) for r in v["rows"]]
+            cells.append(f"{fmt(statistics.median(totals), 1)} / {fmt(percentile(totals, 95), 1)}")
+            rows.append([v["name"], v["retriever"], v["filter"]] + cells)
+        out += table(header, rows)
 
     types = list(dict.fromkeys(q.get("type", "") for q in questions if answerable(q)))
     out += ["", f"### 유형별 Hit@1 / Hit@{TOP_K} / MRR / Evidence@{TOP_K} (답 있는 질문)", ""]
@@ -307,6 +337,87 @@ def report_cost(index_info, qcaches):
     return out
 
 
+def best_threshold(ans, noans, max_false=1):
+    """Threshold (reject when top-1 < t) that rejects the most no-answer questions with at most
+    `max_false` answerable rejections; ties -> fewer false rejections, then the widest gap midpoint."""
+    values = sorted(set(ans) | set(noans))
+    cuts = [(a + b) / 2 for a, b in zip(values, values[1:])] + ([values[0] - 1e-9] if values else [])
+    best = None
+    for t in cuts:
+        false = sum(a < t for a in ans)
+        hit = sum(n < t for n in noans)
+        if false > max_false:
+            continue
+        key = (hit, -false)
+        if best is None or key > best[0]:
+            best = (key, t, hit, false)
+    return best
+
+
+def report_abstain(sets):
+    out = ["## 거절 신호: 1위 점수 분포 (필터 on)", "",
+           "검색 A는 Vector 코사인, B는 RRF 점수, C는 re-ranker 점수입니다. 임계값은 3절 규칙(부당 거절 1건 이하에서 "
+           "답 없는 질문을 가장 많이 거절)으로 고른 값이며 범위 밖 모델 질문(규칙으로 먼저 거절)도 포함한 단순 계산입니다.", ""]
+    header = ["질문셋", "검색기", "답 있음 최소", "답 있음 5번째 낮은 값", "답 없음 최대", "임계값", "답 없음 거절", "부당 거절"]
+    rows = []
+    for name, _, variants in sets:
+        for v in variants:
+            if v["filter"] != "on":
+                continue
+            ans = [r["top1_score"] for r in v["rows"] if r["answerable"]]
+            noans = [r["top1_score"] for r in v["rows"] if not r["answerable"]]
+            if not noans:
+                continue
+            best = best_threshold(ans, noans)
+            low = sorted(ans)
+            rows.append([name, v["retriever"], f"{low[0]:.4f}", f"{low[min(4, len(low) - 1)]:.4f}", f"{max(noans):.4f}",
+                         f"{best[1]:.4f}" if best else "-", f"{best[2]}/{len(noans)}" if best else "-",
+                         str(best[3]) if best else "-"])
+    return out + table(header, rows) + [""]
+
+
+def report_rank_changes(sets, base_label=None, n=3):
+    """Largest first-hit rank changes of one rerank variant against its hybrid base (filter on)."""
+    import re
+
+    changes, chosen = [], None
+    for name, questions, variants in sets:
+        reranks = [v for v in variants if v["retriever"].startswith("rerank-") and v["filter"] == "on"]
+        if base_label:
+            reranks = [v for v in reranks if v["retriever"] == base_label]
+        if not reranks:
+            continue
+        new = reranks[0]
+        chosen = new["retriever"]
+        base_name = re.sub(r" n\d+ \[\w+\]", "", new["retriever"]).replace("rerank-", "hybrid-", 1)
+        base = next((v for v in variants if v["retriever"] == base_name and v["filter"] == "on"
+                     and v["name"] == new["name"]), None)
+        if base is None:
+            continue
+        for q, b, r in zip(questions, base["rows"], new["rows"]):
+            if not q.get("answerable", bool(q.get("gold"))):
+                continue
+            before, after = b["rank"] or MRR_K + 1, r["rank"] or MRR_K + 1
+            changes.append((before - after, name, q, b, r))
+    if not changes:
+        return []
+    out = [f"## Re-ranking으로 순위가 크게 바뀐 질문 (`{chosen}` 대 같은 설정의 Hybrid, 필터 on)", "",
+           f"첫 적중 순위 · 근거 적중 순위, - = 상위 {MRR_K}개 밖(차이 계산은 {MRR_K + 1}위로 봄)", ""]
+    header = ["구분", "질문", "질문셋", "유형", "질문 내용", "Hybrid", "Re-rank", "변화"]
+    rows = []
+    better = sorted([c for c in changes if c[0] > 0], key=lambda c: -c[0])[:n]
+    worse = sorted([c for c in changes if c[0] < 0], key=lambda c: c[0])[:n]
+    for label, group in (("좋아짐", better), ("나빠짐", worse)):
+        for delta, name, q, b, r in group:
+            text = q["question"] if len(q["question"]) <= 40 else q["question"][:40] + "…"
+            rows.append([label, q["id"], name, q.get("type", ""), text, cell(b), cell(r), f"{delta:+d}"])
+    moved = sum(1 for c in changes if c[0])
+    out += table(header, rows)
+    out += ["", f"답 있는 질문 {len(changes)}개 중 첫 적중 순위가 바뀐 질문 {moved}개(좋아짐 "
+            f"{sum(c[0] > 0 for c in changes)}, 나빠짐 {sum(c[0] < 0 for c in changes)}).", ""]
+    return out
+
+
 def report(sets, args, notes, index_info=(), qcaches=None):
     out = [
         "# 검색 구성 비교",
@@ -340,6 +451,9 @@ def report(sets, args, notes, index_info=(), qcaches=None):
         out += report_cost(index_info, qcaches)
     if args.focus:
         out += report_focus(sets, args.focus)
+    if any(v["retriever"].startswith("rerank-") for _, _, vs in sets for v in vs):
+        out += report_rank_changes(sets, args.rerank_base)
+        out += report_abstain(sets)
     for name, questions, variants in sets:
         out += report_set(name, questions, variants)
     return "\n".join(out) + "\n"
@@ -365,6 +479,13 @@ def parse_args(argv=None):
     parser.add_argument("--weights", nargs="+", default=[f"{rt.HYBRID_WEIGHTS[0]}:{rt.HYBRID_WEIGHTS[1]}"],
                         help="BM25:Vector RRF weights, e.g. 1:1 1:2 2:1")
     parser.add_argument("--multi-model", nargs="+", choices=rt.MULTI_MODEL_MODES, default=["per_model"])
+    parser.add_argument("--rerank-top-n", type=int, nargs="+", default=[rt.RERANK_TOP_N])
+    parser.add_argument("--rerank-input", nargs="+", choices=rt.RERANK_INPUTS, default=["text"],
+                        help="re-ranker input: small-chunk text or parent text")
+    parser.add_argument("--rerank-batch", type=int, default=rt.RERANK_BATCH)
+    parser.add_argument("--rerank-max-length", type=int, default=rt.RERANK_MAX_LENGTH)
+    parser.add_argument("--rerank-base", help="rerank label compared with its hybrid base in the rank-change "
+                        "table (default: the first rerank variant)")
     parser.add_argument("--only-multi", action="store_true", help="only questions with 2+ target models")
     parser.add_argument("--model-filter", nargs="+", choices=("on", "off"), default=["on", "off"])
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
@@ -385,14 +506,29 @@ def main(argv=None):
     filters = list(dict.fromkeys(args.model_filter))
     notes = []
 
+    rerankers = {}  # top_n -> Reranker (one CrossEncoder shared by all)
+    if "rerank" in retrievers:
+        try:
+            for top_n in dict.fromkeys(args.rerank_top_n):
+                rerankers[top_n] = rt.Reranker(top_n=top_n, batch_size=args.rerank_batch,
+                                               max_length=args.rerank_max_length)
+        except ImportError as error:
+            print(f"skip rerank: {error}")
+            notes.append(f"rerank 건너뜀: sentence-transformers를 불러올 수 없음({error}). 구현만 있고 실행하지 못함")
+            retrievers.remove("rerank")
+        else:
+            r = next(iter(rerankers.values()))
+            notes.append(f"rerank: `{r.model_name}` CrossEncoder, 장치 {r.device}, 배치 {r.batch_size}, "
+                         f"max_length {r.max_length} 토큰(넘는 입력은 잘림). Hybrid 상위 top_n개만 재정렬하고 그 아래는 Hybrid 순서 그대로")
+
     tokenizer = None
-    if "bm25" in retrievers or "hybrid" in retrievers:
+    if {"bm25", "hybrid", "rerank"} & set(retrievers):
         tokenizer, reason = rt.make_bm25_tokenizer()
         if tokenizer is None:
             raise SystemExit(f"bm25 unavailable: {reason}")
 
     embedders = {}  # key -> embedder
-    if "vector" in retrievers or "hybrid" in retrievers:
+    if {"vector", "hybrid", "rerank"} & set(retrievers):
         for key in dict.fromkeys(args.embedder):
             embedder, reason = emb.make_embedder(key)
             if embedder is None:
@@ -428,12 +564,23 @@ def main(argv=None):
             elif name == "vector":
                 for key, vector in vectors.items():
                     indexes.append((chunks_path.stem, f"vector-{key}{suffix}", chunks, parents, vector, qcaches[key], None))
-            else:
+            elif name == "hybrid":
                 for key, vector in vectors.items():
                     for k_rrf, cand, weights, mm in grid:
                         label = f"hybrid-{key}{suffix}" + hybrid_suffix(k_rrf, cand, weights, mm)
                         retriever = rt.HybridRetriever(bm25, vector, k_rrf=k_rrf, candidates=cand, weights=weights)
                         indexes.append((chunks_path.stem, label, chunks, parents, retriever, qcaches[key], mm))
+            else:
+                texts = {field: rt.rerank_texts(chunks, parents, field) for field in dict.fromkeys(args.rerank_input)}
+                for key, vector in vectors.items():
+                    for k_rrf, cand, weights, mm in grid:
+                        base = rt.HybridRetriever(bm25, vector, k_rrf=k_rrf, candidates=cand, weights=weights)
+                        for top_n, reranker in rerankers.items():
+                            for field, field_texts in texts.items():
+                                label = (f"rerank-{key}{suffix} n{top_n} [{field}]"
+                                         + hybrid_suffix(k_rrf, cand, weights, mm))
+                                retriever = rt.RerankRetriever(base, reranker, field_texts)
+                                indexes.append((chunks_path.stem, label, chunks, parents, retriever, qcaches[key], mm))
 
     log = None
     if args.log:
