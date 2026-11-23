@@ -33,13 +33,14 @@ class FakeIndex:
         self.chunks = list(parents)
 
 
-def fake_result(index, ranked, targets=("DCP-T730DW",), others=(), signal=None, fallback=None):
+def fake_result(index, ranked, targets=("DCP-T730DW",), others=(), signal=None, fallback=None, unknown=()):
     """signal: value for jb.ABSTAIN_SIGNAL (default: comfortably above any threshold)."""
     scores = {"vector_top1": 0.8, "rrf_top1": 0.049}
     if signal is not None:
         scores[jb.ABSTAIN_SIGNAL] = signal
     return {"index": index, "record": {"abstain": None, "embedding": {}, "timings_ms": {}},
-            "targets": set(targets), "others": set(others), "ranked": ranked, "fallback": fallback,
+            "targets": set(targets), "others": set(others), "unknown": set(unknown), "ranked": ranked,
+            "fallback": fallback,
             "signal": {"bm25_top1": 9.0} if fallback else scores}
 
 
@@ -174,6 +175,16 @@ class JbAnswerTest(unittest.TestCase):
         self.assertIn("확인하세요", response["answer"])
         self.assert_usage(response, 0, 0)
         self.assertIn("TimeoutError", self.logged[0]["generation_error"])
+
+    def test_unknown_model_abstains_without_llm(self):
+        index = FakeIndex([parent("A#p10#01", 10, "드럼")])
+        response = self.run_answer(fake_result(index, [], targets=(), unknown=("MFC-L2750DW",)),
+                                   "MFC-L2750DW 드럼 리셋", generation=True)
+        self.assertTrue(response["abstained"])
+        self.assertIn("MFC-L2750DW", response["answer"])
+        self.assertEqual(response["evidence"], [])
+        self.assert_usage(response, 0, 0)
+        self.assertEqual(self.logged[0]["abstain_reason"], "unknown_model")
 
     def test_no_llm_responses_have_zero_tokens(self):
         index = FakeIndex([parent("A#p10#01", 10, "용지 걸림")])
@@ -493,6 +504,122 @@ class NeighborTest(unittest.TestCase):
             gen.answer_prompt(jb.ANSWER_PROMPT, "v3")
         self.assertEqual(jb.DEFAULTS["neighbor"], {"enabled": True, "max_added": 2})
         self.assertEqual(jb.DEFAULTS["prompt_version"], "v2")
+
+
+# parse.DOCUMENTS targets / out_of_scope before the model catalog (Step Q1); order matters.
+OLD_DOCUMENT_MODELS = {
+    "MAN-INKJET-CVT830": (
+        ("DCP-T530DW", "DCP-T730DW", "DCP-T830DW", "DCP-T835DW", "MFC-T930DW"),
+        ("DCP-T535DW", "DCP-T536DW", "DCP-T735DW", "MFC-T935DW"),
+    ),
+    "MAN-LASER-CVL2508": (
+        ("HL-L2464DW", "DCP-L2605DW", "DCP-L2640DW", "MFC-L2805DW", "MFC-L2885DW"),
+        ("HL-L2480DW", "DCP-L2680DW", "MFC-L2800DW", "MFC-L2820DW", "MFC-L2880DW", "MFC-L2880DWXL",
+         "MFC-L2920DW"),
+    ),
+}
+
+
+class ModelCatalogTest(unittest.TestCase):
+    def test_targets_and_out_of_scope_match_old_documents(self):
+        from pipelines.jb import models, parse, retrieve
+
+        for doc_id, (old_targets, old_out) in OLD_DOCUMENT_MODELS.items():
+            self.assertEqual(models.targets(doc_id), old_targets)
+            self.assertEqual(models.out_of_scope(doc_id), old_out)
+            self.assertEqual(parse.DOCUMENTS[doc_id]["targets"], old_targets)
+            self.assertEqual(parse.DOCUMENTS[doc_id]["out_of_scope"], old_out)
+        self.assertEqual(list(parse.DOCUMENTS), list(OLD_DOCUMENT_MODELS))
+        self.assertEqual(retrieve.TARGET_MODELS, frozenset(m for t, _ in OLD_DOCUMENT_MODELS.values() for m in t))
+
+    def test_catalog_contents(self):
+        from pipelines.jb import models
+
+        catalog = models.load_catalog()
+        self.assertEqual(len(catalog), 26)
+        for code, attrs in catalog.items():
+            self.assertEqual(attrs["fax"], code.startswith("MFC-"), code)
+            self.assertEqual(attrs["family"], "inkjet" if "-T" in code else "laser", code)
+            for key in ("display", "wired_lan", "wireless"):
+                self.assertIsNone(attrs[key], code)
+        qsg_only = ("DCP-L2600D", "DCP-L2625DW", "MFC-L2806DW", "MFC-L2861DW", "MFC-L2886DW")
+        for code in qsg_only:
+            self.assertFalse(catalog[code]["in_scope"])
+            self.assertIsNone(catalog[code]["manual"])
+            self.assertEqual(catalog[code]["note"], "QSG에만 표기")
+        with self.assertRaises(NotImplementedError):
+            models.hint_signals("잉크")
+        with self.assertRaises(NotImplementedError):
+            models.models_for_condition("MFC 모델의 경우", ())
+
+    def test_check_catalog_rejects_bad_entries(self):
+        from pipelines.jb import models
+
+        good = {"family": "laser", "in_scope": True, "manual": "M", "fax": True, "display": None,
+                "wired_lan": None, "wireless": None}
+        models.check_catalog({"MFC-L2885DW": good})
+        for bad in ({**good, "family": "toner"}, {**good, "display": "big"}, {**good, "extra": 1},
+                    {k: v for k, v in good.items() if k != "fax"}, {**good, "manual": None}):
+            with self.assertRaises(models.CatalogError):
+                models.check_catalog({"MFC-L2885DW": bad})
+        with self.assertRaises(models.CatalogError):
+            models._no_duplicates([("A", 1), ("A", 2)])
+
+
+class QuestionModelsTest(unittest.TestCase):
+    def resolve(self, question):
+        from pipelines.jb import retrieve
+
+        targets, others = retrieve.question_models(question)
+        result = {"targets": targets, "others": others, "unknown": retrieve.question_unknown_models(question),
+                  "ranked": [(0, 1.0)],
+                  "signal": {jb.ABSTAIN_SIGNAL: 1.0}}
+        return targets, others, jb.abstain_reason(result)
+
+    def test_questions(self):
+        cases = [
+            ("DCP-T830DW 잉크 채우기", {"DCP-T830DW"}, set(), None),
+            ("DCP T830DW 잉크", {"DCP-T830DW"}, set(), None),
+            ("DCPT830DW 잉크", {"DCP-T830DW"}, set(), None),
+            ("dcp-t830dw 잉크", {"DCP-T830DW"}, set(), None),
+            ("T830DW 잉크", {"DCP-T830DW"}, set(), None),
+            ("T830 잉크", {"DCP-T830DW"}, set(), None),
+            ("L2885DW 무선", {"MFC-L2885DW"}, set(), None),
+            ("MFC-L2885 무선 설정", {"MFC-L2885DW"}, set(), None),
+            ("HL-L2480DW 토너 설치", set(), {"HL-L2480DW"}, "out_of_scope"),
+            ("DCP-L2600D 토너", set(), {"DCP-L2600D"}, "out_of_scope"),
+            ("MFC-L2880DWXL 토너", set(), {"MFC-L2880DWXL"}, "out_of_scope"),
+            ("MFC-L2880 토너", set(), {"MFC-L2880DW"}, "out_of_scope"),
+            ("MFC-J1010DW 잉크", set(), set(), "unknown_model"),
+            ("MFC-L2750DW 드럼 카운터 리셋", set(), set(), "unknown_model"),
+            ("DCP-L2885DW 무선", set(), set(), "unknown_model"),  # wrong prefix: unknown, not MFC-L2885DW
+            ("MFC-J1010DW와 DCP-T830DW 비교", {"DCP-T830DW"}, set(), None),  # in-scope model wins
+            ("MFC-J1010DW와 HL-L2480DW", set(), {"HL-L2480DW"}, "out_of_scope"),
+            ("A4 용지 2000장 인쇄", set(), set(), None),  # prefix-less tokens are not model codes
+            ("DCP-T830DW와 MFC-T930DW 차이", {"DCP-T830DW", "MFC-T930DW"}, set(), None),
+            ("DCP-T830DW/T835DW 잉크", {"DCP-T830DW", "DCP-T835DW"}, set(), None),
+            ("DCP-T830DW와 DCP-T835DW와 DCP-T735DW", {"DCP-T830DW", "DCP-T835DW"}, {"DCP-T735DW"}, None),
+            ("용지 걸림 해결 방법", set(), set(), None),
+        ]
+        for question, targets, others, reason in cases:
+            with self.subTest(question=question):
+                self.assertEqual(self.resolve(question), (targets, others, reason))
+
+    def test_unknown_codes_turn_the_filter_off(self):
+        from pipelines.jb import models, retrieve
+
+        self.assertEqual(models.resolve_codes("MFC-J1010DW 잉크"), (set(), set(), {"MFC-J1010DW"}))
+        targets, _ = retrieve.question_models("MFC-J1010DW 잉크")
+        self.assertIsNone(retrieve.model_mask([{"applicable_models": ["DCP-T830DW"]}], targets))
+        self.assertEqual(retrieve.question_unknown_models("MFC-J1010DW 잉크"), {"MFC-J1010DW"})
+
+    def test_ambiguous_variant_is_unknown(self):
+        from pipelines.jb import models
+
+        with patch.object(models, "_variant_maps",
+                          return_value=({"DCPT830": {"DCP-T830DW", "DCP-T830D"}}, {})):
+            self.assertIsNone(models.resolve_code("DCP", "T830"))
+        self.assertEqual(models.resolve_codes("DCP T830 잉크")[0], {"DCP-T830DW"})
 
 
 if __name__ == "__main__":

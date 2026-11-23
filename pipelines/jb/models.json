@@ -1,0 +1,31 @@
+{
+  "_doc": "jb model catalog (docs/jb-qsg-chunking-strategy.md 7.1). Read only through pipelines/jb/models.py. Order within each manual = parse.DOCUMENTS order (targets, then out_of_scope). display / wired_lan / wireless are filled in Step Q3.",
+  "models": {
+    "DCP-T530DW":    {"family": "inkjet", "in_scope": true,  "manual": "MAN-INKJET-CVT830", "fax": false, "display": null, "wired_lan": null, "wireless": null},
+    "DCP-T730DW":    {"family": "inkjet", "in_scope": true,  "manual": "MAN-INKJET-CVT830", "fax": false, "display": null, "wired_lan": null, "wireless": null},
+    "DCP-T830DW":    {"family": "inkjet", "in_scope": true,  "manual": "MAN-INKJET-CVT830", "fax": false, "display": null, "wired_lan": null, "wireless": null},
+    "DCP-T835DW":    {"family": "inkjet", "in_scope": true,  "manual": "MAN-INKJET-CVT830", "fax": false, "display": null, "wired_lan": null, "wireless": null},
+    "MFC-T930DW":    {"family": "inkjet", "in_scope": true,  "manual": "MAN-INKJET-CVT830", "fax": true,  "display": null, "wired_lan": null, "wireless": null},
+    "DCP-T535DW":    {"family": "inkjet", "in_scope": false, "manual": "MAN-INKJET-CVT830", "fax": false, "display": null, "wired_lan": null, "wireless": null},
+    "DCP-T536DW":    {"family": "inkjet", "in_scope": false, "manual": "MAN-INKJET-CVT830", "fax": false, "display": null, "wired_lan": null, "wireless": null},
+    "DCP-T735DW":    {"family": "inkjet", "in_scope": false, "manual": "MAN-INKJET-CVT830", "fax": false, "display": null, "wired_lan": null, "wireless": null},
+    "MFC-T935DW":    {"family": "inkjet", "in_scope": false, "manual": "MAN-INKJET-CVT830", "fax": true,  "display": null, "wired_lan": null, "wireless": null},
+    "HL-L2464DW":    {"family": "laser",  "in_scope": true,  "manual": "MAN-LASER-CVL2508", "fax": false, "display": null, "wired_lan": null, "wireless": null},
+    "DCP-L2605DW":   {"family": "laser",  "in_scope": true,  "manual": "MAN-LASER-CVL2508", "fax": false, "display": null, "wired_lan": null, "wireless": null},
+    "DCP-L2640DW":   {"family": "laser",  "in_scope": true,  "manual": "MAN-LASER-CVL2508", "fax": false, "display": null, "wired_lan": null, "wireless": null},
+    "MFC-L2805DW":   {"family": "laser",  "in_scope": true,  "manual": "MAN-LASER-CVL2508", "fax": true,  "display": null, "wired_lan": null, "wireless": null},
+    "MFC-L2885DW":   {"family": "laser",  "in_scope": true,  "manual": "MAN-LASER-CVL2508", "fax": true,  "display": null, "wired_lan": null, "wireless": null},
+    "HL-L2480DW":    {"family": "laser",  "in_scope": false, "manual": "MAN-LASER-CVL2508", "fax": false, "display": null, "wired_lan": null, "wireless": null},
+    "DCP-L2680DW":   {"family": "laser",  "in_scope": false, "manual": "MAN-LASER-CVL2508", "fax": false, "display": null, "wired_lan": null, "wireless": null},
+    "MFC-L2800DW":   {"family": "laser",  "in_scope": false, "manual": "MAN-LASER-CVL2508", "fax": true,  "display": null, "wired_lan": null, "wireless": null},
+    "MFC-L2820DW":   {"family": "laser",  "in_scope": false, "manual": "MAN-LASER-CVL2508", "fax": true,  "display": null, "wired_lan": null, "wireless": null},
+    "MFC-L2880DW":   {"family": "laser",  "in_scope": false, "manual": "MAN-LASER-CVL2508", "fax": true,  "display": null, "wired_lan": null, "wireless": null},
+    "MFC-L2880DWXL": {"family": "laser",  "in_scope": false, "manual": "MAN-LASER-CVL2508", "fax": true,  "display": null, "wired_lan": null, "wireless": null},
+    "MFC-L2920DW":   {"family": "laser",  "in_scope": false, "manual": "MAN-LASER-CVL2508", "fax": true,  "display": null, "wired_lan": null, "wireless": null},
+    "DCP-L2600D":    {"family": "laser",  "in_scope": false, "manual": null, "fax": false, "display": null, "wired_lan": null, "wireless": null, "note": "QSG에만 표기"},
+    "DCP-L2625DW":   {"family": "laser",  "in_scope": false, "manual": null, "fax": false, "display": null, "wired_lan": null, "wireless": null, "note": "QSG에만 표기"},
+    "MFC-L2806DW":   {"family": "laser",  "in_scope": false, "manual": null, "fax": true,  "display": null, "wired_lan": null, "wireless": null, "note": "QSG에만 표기"},
+    "MFC-L2861DW":   {"family": "laser",  "in_scope": false, "manual": null, "fax": true,  "display": null, "wired_lan": null, "wireless": null, "note": "QSG에만 표기"},
+    "MFC-L2886DW":   {"family": "laser",  "in_scope": false, "manual": null, "fax": true,  "display": null, "wired_lan": null, "wireless": null, "note": "QSG에만 표기"}
+  }
+}

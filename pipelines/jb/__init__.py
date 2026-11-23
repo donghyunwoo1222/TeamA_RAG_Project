@@ -10,7 +10,7 @@ answer(question); responses follow the Team Agent API (docs/project-plan.md sect
 - search        Vector (or Hybrid) ranking of the small chunks (model filter, union for multi-model questions)
 - answer        evidence = top 5 parents, retrieved_chunk_ids = top 20 small chunks, quiet-mode extractive
                 answer or one gpt-6-luna generate() call over the 5 parents (guide sentence when the call
-                fails), abstains for out-of-scope models, a low top-1 score or the LLM's [NO_ANSWER] marker;
+                fails), abstains for out-of-scope or unknown model codes, a low top-1 score or the LLM's [NO_ANSWER] marker;
                 Team Agent API v2 usage in every response (docs/official-submission.md section 5); one log
                 line per question in data/.logs/jb/retrieval.jsonl (abstain_reason, generation seconds,
                 tokens, prompt length, generation_error)
@@ -426,6 +426,7 @@ def run_search(question, request_id=None):
     index = current_index()
     chunks, parents = index.chunks, index.parents
     targets, others = rt.question_models(question)
+    unknown = rt.question_unknown_models(question)
     record = {
         "ts": datetime.now().isoformat(timespec="milliseconds"),
         "log_id": uuid.uuid4().hex,
@@ -434,6 +435,7 @@ def run_search(question, request_id=None):
         "question": question,
         "models": sorted(targets),
         "out_of_scope_models": sorted(others),
+        "unknown_model_codes": sorted(unknown),
         "filter_applied": bool(targets),
         "retriever": index.retriever,
         "config": index.meta["config"]["hybrid"],
@@ -442,9 +444,9 @@ def run_search(question, request_id=None):
         "stages": {},
         "timings_ms": {},
     }
-    result = {"index": index, "record": record, "targets": targets, "others": others, "ranked": [],
-              "fallback": None, "signal": None}
-    if others and not targets:
+    result = {"index": index, "record": record, "targets": targets, "others": others, "unknown": unknown,
+              "ranked": [], "fallback": None, "signal": None}
+    if (others or unknown) and not targets:  # abstains by rule (abstain_reason), no search
         record["timings_ms"]["total"] = round((time.perf_counter() - started) * 1000, 3)
         return result
 
@@ -757,8 +759,14 @@ def write_log(record):
 
 
 def abstain_reason(result):
+    # "others" holds only models the catalog marks out of scope (retrieve.question_models).
+    # "unknown" holds prefixed codes (DCP/MFC/HL-...) the catalog does not know, e.g. MFC-L2750DW;
+    # a question whose only codes are unknown ones abstains as "unknown_model". Unknown codes next
+    # to an in-scope model are ignored (the in-scope model filters the search).
     if result["others"] and not result["targets"]:
         return "out_of_scope"
+    if result.get("unknown") and not result["targets"]:
+        return "unknown_model"
     if not result["ranked"]:
         return "no_candidates"
     signal = result["signal"] or {}
@@ -955,9 +963,10 @@ def _answer(question, request_id, started, state):
     state["embedding_model"] = embedding_model
     usage = make_usage(embedding_model=embedding_model)   # responses without an LLM call: tokens 0
 
-    if reason == "out_of_scope":
+    if reason in ("out_of_scope", "unknown_model"):
         kind = "abstain"
-        text = (f"질문의 모델({', '.join(sorted(result['others']))})은 이 설명서가 다루는 모델 10종에 없어 "
+        named = set(result["others"]) | set(result.get("unknown") or ())
+        text = (f"질문의 모델({', '.join(sorted(named))})은 이 설명서가 다루는 모델 10종에 없어 "
                 "설명서 근거로 답할 수 없습니다.")
     elif reason:
         kind = "abstain"
@@ -1013,7 +1022,7 @@ def _answer(question, request_id, started, state):
     record.update({
         "answer_kind": kind,
         "abstained": abstained,
-        "abstain_reason": reason,       # low_score / out_of_scope / no_candidates / llm_no_answer / None
+        "abstain_reason": reason,       # low_score / out_of_scope / unknown_model / no_candidates / llm_no_answer / None
         "answer": text,
         "evidence": [] if abstained else evidence,
         "retrieved_chunk_ids": retrieved,

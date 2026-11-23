@@ -58,23 +58,23 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 
+from pipelines.jb import models as catalog
+
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_OUT = ROOT / "pipelines" / "jb" / "artifacts" / "blocks.jsonl"
 
+# targets / out_of_scope come from the model catalog (pipelines/jb/models.json via models.py).
 DOCUMENTS = {
     "MAN-INKJET-CVT830": {
         "page_offset": 6,
-        "targets": ("DCP-T530DW", "DCP-T730DW", "DCP-T830DW", "DCP-T835DW", "MFC-T930DW"),
-        "out_of_scope": ("DCP-T535DW", "DCP-T536DW", "DCP-T735DW", "MFC-T935DW"),
+        "targets": catalog.targets("MAN-INKJET-CVT830"),
+        "out_of_scope": catalog.out_of_scope("MAN-INKJET-CVT830"),
         "reference": {"home_pages": 311, "related_model_pages": 126, "sections": 316},
     },
     "MAN-LASER-CVL2508": {
         "page_offset": 7,
-        "targets": ("HL-L2464DW", "DCP-L2605DW", "DCP-L2640DW", "MFC-L2805DW", "MFC-L2885DW"),
-        "out_of_scope": (
-            "HL-L2480DW", "DCP-L2680DW", "MFC-L2800DW", "MFC-L2820DW",
-            "MFC-L2880DW", "MFC-L2880DWXL", "MFC-L2920DW",
-        ),
+        "targets": catalog.targets("MAN-LASER-CVL2508"),
+        "out_of_scope": catalog.out_of_scope("MAN-LASER-CVL2508"),
         "reference": {"home_pages": 437, "related_model_pages": 226, "sections": 443},
     },
 }
