@@ -60,7 +60,7 @@ def local_settings():
             name = name.strip()
             if separator and name in {
                 "OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_EMBEDDING_MODEL", "SA_OPENAI_MODEL",
-                "SA_RETRIEVER", "SA_SPEC_BOOST", "SA_LLM_RERANK",
+                "SA_RETRIEVER", "SA_SPEC_BOOST", "SA_LLM_RERANK", "SA_DATASET_VERSION",
             }:
                 settings[name] = value.strip().strip("\"'")
     return settings
