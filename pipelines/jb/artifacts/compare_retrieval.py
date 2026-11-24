@@ -241,9 +241,11 @@ def answerable(q):
 
 
 def short_doc(document_id):
-    """MAN-LASER-CVL2508 -> LASER; ids without a hyphen (QSG, e.g. cv_dcpt830dw_kor_qsg_a) as is."""
+    """MAN-LASER-CVL2508 -> LASER, QSG-LASER-CVL2480 -> QSG-LASER; other ids as is."""
     parts = document_id.split("-")
-    return parts[1] if len(parts) > 1 else document_id
+    if len(parts) < 2:
+        return document_id
+    return f"QSG-{parts[1]}" if parts[0] == "QSG" else parts[1]
 
 
 def report_set(name, questions, variants):

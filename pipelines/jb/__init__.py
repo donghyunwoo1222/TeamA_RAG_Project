@@ -38,14 +38,14 @@ MANUALS = {
     "MAN-LASER-CVL2508": "b53fe97856ebb4cf5c7c1a1f0c21893452bd70337363a4e16e4f5b64e0992280",
 }
 QSGS = {
-    "cv_dcpt830dw_kor_qsg_a": "9c48b9b77861f38384c260dc3156bbc616ab35d113d21de8aad74b7b90891c10",
-    "cv_hll2480dw_kor_qsg": "46ae3f930e39901434c11ebaf7dd18d31102f2bff567b783cf2aa074eb1ee43b",
+    "QSG-INKJET-CVT830": "9c48b9b77861f38384c260dc3156bbc616ab35d113d21de8aad74b7b90891c10",
+    "QSG-LASER-CVL2480": "46ae3f930e39901434c11ebaf7dd18d31102f2bff567b783cf2aa074eb1ee43b",
 }
 MANUAL_LABELS = {
     "MAN-INKJET-CVT830": "잉크젯 설명서",
     "MAN-LASER-CVL2508": "레이저 설명서",
-    "cv_dcpt830dw_kor_qsg_a": "잉크젯 빠른 설정 가이드",
-    "cv_hll2480dw_kor_qsg": "레이저 빠른 설정 가이드",
+    "QSG-INKJET-CVT830": "잉크젯 빠른 설정 가이드",
+    "QSG-LASER-CVL2480": "레이저 빠른 설정 가이드",
 }
 MODEL = re.compile(r"\b(?:DCP|MFC|HL)-[A-Z0-9]+\b", re.ASCII | re.I)
 MODEL_GROUP = re.compile(r"((?:DCP|MFC|HL)-[A-Z0-9]+(?:/\s*(?:DCP|MFC|HL)-[A-Z0-9]+)*)")
@@ -73,7 +73,11 @@ DEFAULTS = {
     "embedder": "openai",
     "hybrid": {"k_rrf": 60, "candidates": 50, "weights": [1, 1], "multi_model": "union"},
     "rerank": None,               # e.g. {"model": retrieve.RERANK_MODEL, "top_n": 20, "input": "text"} to re-test C
-    "abstain": {"signal": "rrf_top1", "threshold": 0.0261},  # extended + dev sets, 0 false rejections
+    # threshold: extended + dev sets, 0 false rejections. text_rule (stage-4 Step 2): an LLM answer made only
+    # of refusal sentences ("확인되지 않습니다" ..., is_refusal) -> abstained=true. True keeps the behaviour of
+    # 59bb9e2 (always on); False = marker-only abstention. Read at answer time; is_refusal() is logged either
+    # way (generation.natural_abstention). Comparison: artifacts/stage4_abstain.md; default decided in Step 7.
+    "abstain": {"signal": "rrf_top1", "threshold": 0.0261, "text_rule": True},
     # Step 3 (page-continuation safety net, answer side): when one of the top LLM_EVIDENCE_K parents is a
     # continuation that starts at the top of a page, the previous parent of the same block goes to the LLM
     # right before it (at most max_added per question). See attach_neighbors().
@@ -941,13 +945,15 @@ def llm_answer(question, evidence, parents, targets, record, started):
     text = (text or "").strip()
     marker_abstained = bool(NO_ANSWER.search(text))
     natural_abstained = is_refusal(text)
-    abstained = marker_abstained or natural_abstained
+    text_rule = bool(DEFAULTS["abstain"].get("text_rule", True))   # read now: stage4_eval overrides DEFAULTS
+    abstained = marker_abstained or (text_rule and natural_abstained)
     info.update({"ok": True, "seconds": round(seconds, 3), "input_tokens": input_tokens,
                  "output_tokens": output_tokens, "total_tokens": input_tokens + output_tokens,
                  "no_answer_marker": marker_abstained,
-                 "natural_abstention": natural_abstained,
+                 "natural_abstention": natural_abstained,      # logged even with text_rule off
+                 "text_rule": text_rule,
                  # the marker came with other text (the prompt asks for the marker alone): logged for review
-                 "marker_with_text": abstained and bool(NO_ANSWER.sub("", text).strip()),
+                 "marker_with_text": marker_abstained and bool(NO_ANSWER.sub("", text).strip()),
                  "answer_chars": len(text)})
     record["timings_ms"]["generate"] = round(seconds * 1000, 3)
     return {"answer": None if abstained else text[:MAX_ANSWER_CHARS], "abstained": abstained,

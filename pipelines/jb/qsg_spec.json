@@ -13,8 +13,8 @@
   },
   "documents": [
     {
-      "document_id": "cv_dcpt830dw_kor_qsg_a",
-      "source_pdf": "data/cv_dcpt830dw_kor_qsg_a.pdf",
+      "document_id": "QSG-INKJET-CVT830",
+      "source_pdf": "data/QSG-INKJET-CVT830.pdf",
       "page_size": [516, 729],
       "page_count": 7,
       "step_letter_map": {
@@ -271,8 +271,8 @@
       "unresolved": []
     },
     {
-      "document_id": "cv_hll2480dw_kor_qsg",
-      "source_pdf": "data/cv_hll2480dw_kor_qsg.pdf",
+      "document_id": "QSG-LASER-CVL2480",
+      "source_pdf": "data/QSG-LASER-CVL2480.pdf",
       "page_size": [729, 1032],
       "page_count": 2,
       "step_letter_map": {},
