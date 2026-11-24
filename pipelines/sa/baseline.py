@@ -8,7 +8,7 @@ import unicodedata
 from pathlib import Path
 from time import perf_counter
 
-from . import DATA_DIR, answer_from_results, search
+from . import DATA_DIR, answer_from_results, search, page_index_path
 from .generation import GenerationError
 
 
@@ -19,13 +19,14 @@ RUN = ARTIFACTS / "run_baseline.jsonl"
 REPORT = ARTIFACTS / "score_baseline.md"
 BM25_RUN = ARTIFACTS / "run_bm25.jsonl"
 BM25_REPORT = ARTIFACTS / "score_bm25.md"
-INDEX = DATA_DIR / ".indexes" / "sa" / "pages.json.gz"
+INDEX = page_index_path(DATA_DIR)
 MODEL = "gpt-6-luna"
 PRICING_URL = "https://developers.openai.com/api/docs/models/gpt-6-luna#pricing"
 # USD per 1M tokens as published on 2026-11-22.
 INPUT_RATE = 0.10
 CACHED_INPUT_RATE = 0.01
 OUTPUT_RATE = 0.50
+EMBEDDING_INPUT_RATE = 0.02
 
 
 def read_jsonl(path):
@@ -73,6 +74,8 @@ def run_question(item, index_sha256, *, retriever="tfidf"):
         "cached_input_tokens": None,
         "output_tokens": None,
         "estimated_cost_usd": None,
+        "embedding_input_tokens": 0,
+        "embedding_estimated_cost_usd": 0.0,
         "status": "ok",
         "answer": "",
         "evidence": [],
@@ -85,19 +88,36 @@ def run_question(item, index_sha256, *, retriever="tfidf"):
         if isinstance(response_model, str):
             row["response_model"] = response_model
 
+    def record_embedding_usage(usage, embedding_model):
+        tokens = usage.get("input_tokens")
+        if type(tokens) is not int or tokens < 0:
+            raise ValueError("invalid embedding usage")
+        row["embedding_model"] = embedding_model
+        row["embedding_input_tokens"] += tokens
+        row["embedding_estimated_cost_usd"] = round(
+            row["embedding_input_tokens"] * EMBEDDING_INPUT_RATE / 1_000_000, 9,
+        )
+
     start = perf_counter()
     try:
-        results = search(item["question"], retriever=retriever)
-        row["retrieved_chunk_ids"] = [
-            f"{hit['document_id']}#p{hit['pdf_page']}" for hit in results
-        ]
+        results = search(
+            item["question"], retriever=retriever,
+            on_embedding_usage=record_embedding_usage,
+        )
+        row["retrieved_chunk_ids"] = list(dict.fromkeys(
+            f"{hit['document_id']}#p{page}"
+            for hit in results
+            for page in hit.get("source_pages", [hit["pdf_page"]])
+        ))
     except (OSError, ValueError):
         row.update(status="search_error", error="sa: could not read the existing index")
     else:
         try:
-            row.update(answer_from_results(
+            answer_result = answer_from_results(
                 item["question"], results, model_override=MODEL, on_usage=record_usage,
-            ))
+            )
+            row["generation_chunk_ids"] = answer_result.pop("retrieved_chunk_ids", [])
+            row.update(answer_result)
         except GenerationError as exc:
             row.update(status="generation_error", error=str(exc))
         except (OSError, ValueError):
@@ -131,10 +151,34 @@ def normalized(text):
     return "".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
+def retrieved_page_ids(row):
+    ids = set(
+        row["retrieved_chunk_ids"]
+        if row.get("retriever") == "structured" else row["retrieved_chunk_ids"][:5]
+    )
+    child_ids = {chunk_id for chunk_id in row["retrieved_chunk_ids"] if "/child-" in chunk_id}
+    if not child_ids:
+        return ids
+    from .structured import load_structured_index, structured_location
+
+    data = load_structured_index(*structured_location())
+    pages = {
+        child["chunk_id"]: {
+            f"{child['document_id']}#p{page}" for page in child["source_pages"]
+        }
+        for child in data["children"] if child["chunk_id"] in child_ids
+    }
+    return set().union(*(pages.get(chunk_id, set()) for chunk_id in child_ids))
+
+
 def grade(row, key):
     pages = page_ids(key["evidence"])
-    hit = bool(pages.intersection(row["retrieved_chunk_ids"][:5])) if pages else None
-    evidence = bool(pages.intersection(page_ids(row["evidence"]))) if pages else None
+    retrieved_pages = retrieved_page_ids(row)
+    cited_pages = page_ids(row["evidence"])
+    hit = bool(pages.intersection(retrieved_pages)) if pages else None
+    retrieved_all = pages.issubset(retrieved_pages) if pages else None
+    evidence = bool(pages.intersection(cited_pages)) if pages else None
+    evidence_all = pages.issubset(cited_pages) if pages else None
     expected_abstention = key["type"] == "abstain"
     completed = row["status"] == "ok"
     abstention = completed and row["abstained"] is expected_abstention
@@ -144,13 +188,16 @@ def grade(row, key):
     correct = abstention and (expected_abstention or (evidence and not missed))
     return {
         "hit": hit,
+        "retrieved_all": retrieved_all,
         "evidence": evidence,
+        "evidence_all": evidence_all,
         "abstention": abstention,
         "keyword_hits": len(keywords) - len(missed),
         "keyword_count": len(keywords),
         "missed": missed,
         "correct": correct,
         "gold_pages": pages,
+        "retrieved_pages": retrieved_pages,
     }
 
 
@@ -163,19 +210,22 @@ def failure_reason(row, result):
         return f"실행 오류 ({reason}). 답변 평가 불가."
     if result["correct"]:
         return "—"
+    if result["hit"] is None:
+        return "잘못된 거부 판단: 근거가 없는 문항인데 답변함."
     if result["hit"] is False:
         targets = ", ".join(sorted(result["gold_pages"]))
-        return f"검색이 못 찾음. 정답 페이지 {targets}가 상위 5개에 없음."
-    if result["hit"] is None:
-        return "근거 없음인데 거부하지 않음."
-    problems = []
+        return f"검색 실패: 정답 페이지 {targets}가 상위 5개에 없음."
+    if result["retrieved_all"] is False:
+        missing = ", ".join(sorted(result["gold_pages"] - result["retrieved_pages"]))
+        return f"일부 쪽만 검색: 상위 5개에서 {missing} 누락."
     if row["abstained"]:
-        problems.append("답변을 거부함")
-    if not result["evidence"]:
-        problems.append("정답 페이지를 인용하지 않음")
-    if result["missed"] and not row["abstained"]:
+        return "잘못된 거부: 정답 근거를 찾았지만 답변을 거부함."
+    problems = []
+    if not result["evidence_all"]:
+        problems.append("정답 페이지 전부를 인용하지 않음")
+    if result["missed"]:
         problems.append("누락 키워드 " + ", ".join(result["missed"]))
-    return "찾았는데 답을 잘못 씀. " + ", ".join(problems) + "."
+    return "생성 실수: " + ", ".join(problems) + "."
 
 
 def mark(value):
@@ -199,13 +249,19 @@ def score_summary(rows, graded):
         field: sum(row[field] for row in measured)
         for field in ("input_tokens", "cached_input_tokens", "output_tokens", "estimated_cost_usd")
     }
+    embedding_tokens = sum(row.get("embedding_input_tokens", 0) for row in rows)
+    embedding_cost = sum(row.get("embedding_estimated_cost_usd", 0.0) for row in rows)
     return {
         **usage,
+        "embedding_input_tokens": embedding_tokens,
+        "embedding_estimated_cost_usd": embedding_cost,
+        "total_estimated_cost_usd": usage["estimated_cost_usd"] + embedding_cost,
         "completed": sum(row["status"] == "ok" for row in rows),
         "measured": len(measured),
         "retrieved": f"{sum(result['hit'] for result in answerable)}/{len(answerable)}",
         "passed": f"{sum(result['correct'] for result in graded)}/{len(rows)}",
         "evidence": f"{sum(result['evidence'] for result in answerable)}/{len(answerable)}",
+        "evidence_all": f"{sum(result['evidence_all'] for result in answerable)}/{len(answerable)}",
         "abstention": f"{sum(result['abstention'] for result in graded)}/{len(rows)}",
         "keywords": f"{sum(result['keyword_hits'] for result in graded)}/{sum(result['keyword_count'] for result in graded)}",
         "elapsed": sum(elapsed),
@@ -213,22 +269,43 @@ def score_summary(rows, graded):
     }
 
 
+def subset_summary(rows, graded, indexes):
+    selected_rows = [rows[index] for index in indexes]
+    selected_graded = [graded[index] for index in indexes]
+    answerable = [result for result in selected_graded if result["hit"] is not None]
+    return {
+        "count": len(selected_rows),
+        "retrieved": f"{sum(result['hit'] for result in answerable)}/{len(answerable)}",
+        "evidence_all": f"{sum(result['evidence_all'] for result in answerable)}/{len(answerable)}",
+        "passed": f"{sum(result['correct'] for result in selected_graded)}/{len(selected_rows)}",
+    }
+
+
 def score_report(rows, key, *, title="SA 3단계 기준 평가"):
     graded = grade_rows(rows, key)
+    key_by_id = {item["id"]: item for item in key}
     totals = score_summary(rows, graded)
     completed = totals["completed"]
     models = ", ".join(sorted({row["response_model"] for row in rows if row["response_model"]})) or "미확인"
+    retrievers = ", ".join(sorted({row.get("retriever", "tfidf") for row in rows}))
     lines = [
         f"# {title}",
         "",
         f"- 요청 모델 `{MODEL}`, 응답 모델 `{models}`",
+        f"- 검색기 `{retrievers}`, "
+        + ("상위 5개 부모와 관련 자식, " if retrievers == "structured" else "상위 5개, ")
+        + (
+            "모델 필터 켬, 사양 가산점·LLM 재순위 끔"
+            if retrievers in {"bm25", "hybrid", "structured"} else "추가 재순위 없음"
+        ),
         f"- 질문 실행 {len(rows)}/{len(key)}개, 정상 응답 {completed}개",
         f"- 검색 Hit@5 {totals['retrieved']}",
     ]
     if completed:
         lines.extend([
             f"- 자동 통과 {totals['passed']}문항",
-            f"- 근거 적중 {totals['evidence']}, 거부 판단 {totals['abstention']}",
+            f"- 근거 적중 {totals['evidence']}, 근거 전부 적중 {totals['evidence_all']}, "
+            f"거부 판단 {totals['abstention']}",
             f"- 내용 키워드 합계 {totals['keywords']}",
         ])
     else:
@@ -243,33 +320,76 @@ def score_report(rows, key, *, title="SA 3단계 기준 평가"):
             f"- 입력 {totals['input_tokens']:,} 토큰(캐시 {totals['cached_input_tokens']:,}), "
             f"출력 {totals['output_tokens']:,} 토큰, "
             f"전체 {totals['input_tokens'] + totals['output_tokens']:,} 토큰, "
-            f"예상 비용 ${totals['estimated_cost_usd']:.6f} (사용량 기록 {totals['measured']}/{len(rows)}건)"
+            f"생성 예상 비용 ${totals['estimated_cost_usd']:.6f} (사용량 기록 {totals['measured']}/{len(rows)}건)"
         )
+        if totals["embedding_input_tokens"]:
+            lines.append(
+                f"- 질문 임베딩 {totals['embedding_input_tokens']:,} 토큰, "
+                f"임베딩 예상 비용 ${totals['embedding_estimated_cost_usd']:.6f}, "
+                f"생성+임베딩 합계 ${totals['total_estimated_cost_usd']:.6f}"
+            )
     else:
         lines.append("- API 사용량이 반환되지 않아 토큰과 비용은 미확인입니다.")
+
+    cross_indexes = [
+        index for index, row in enumerate(rows)
+        if key_by_id[row["id"]].get("cross_page") is True
+    ]
+    if cross_indexes:
+        cross = subset_summary(rows, graded, cross_indexes)
+        lines.extend([
+            "",
+            "## 쪽 경계 문항",
+            "",
+            f"- 대상 {cross['count']}문항",
+            f"- 검색 Hit@5(정답 쪽 한 쪽 이상) {cross['retrieved']}",
+            f"- 최종 근거 전부 적중 {cross['evidence_all']}",
+            f"- 자동 통과 {cross['passed']}",
+        ])
+
+    categories = {}
+    for index, row in enumerate(rows):
+        category = key_by_id[row["id"]].get("category", "미분류")
+        categories.setdefault(category, []).append(index)
+    if categories:
+        lines.extend([
+            "",
+            "## Category별 자동 통과",
+            "",
+            "| Category | 자동 통과 |",
+            "|---|---:|",
+        ])
+        for category, indexes in categories.items():
+            summary = subset_summary(rows, graded, indexes)
+            lines.append(f"| {category} | {summary['passed']} |")
+
     lines.extend([
         "",
-        "| 문항 | 근거 | 내용 | 거부 판단 | 검색 Hit@5 | 시간(초) | 입력 | 출력 | 예상 비용(USD) | 원인 |",
-        "|---|---|---|---|---|---:|---:|---:|---:|---|",
+        "## 문항별 결과",
+        "",
+        "| 문항 | 근거 | 근거 전부 | 내용 | 거부 판단 | 검색 Hit@5 | 시간(초) | 입력 | 출력 | 예상 비용(USD) | 원인 |",
+        "|---|---|---|---|---|---|---:|---:|---:|---:|---|",
     ])
     for row, result in zip(rows, graded):
         has_answer = row["status"] == "ok"
         keywords = f"{result['keyword_hits']}/{result['keyword_count']}" if has_answer and result["keyword_count"] else "—"
         evidence = mark(result["evidence"]) if has_answer else "—"
+        evidence_all = mark(result["evidence_all"]) if has_answer else "—"
         abstention = mark(result["abstention"]) if has_answer else "—"
         input_tokens = row["input_tokens"] if row["input_tokens"] is not None else "—"
         output_tokens = row["output_tokens"] if row["output_tokens"] is not None else "—"
         usd = row["estimated_cost_usd"]
         cost = f"${usd:.6f}" if usd is not None else "—"
         lines.append(
-            f"| {row['id']} | {evidence} | {keywords} | {abstention} | "
+            f"| {row['id']} | {evidence} | {evidence_all} | {keywords} | {abstention} | "
             f"{mark(result['hit'])} | {row['latency_seconds']:.3f} | {input_tokens} | {output_tokens} | "
             f"{cost} | {failure_reason(row, result)} |"
         )
     lines.extend([
         "",
-        "정답형은 근거 페이지 적중, 모든 키워드 충족, 답변 제공이 모두 맞으면 통과합니다. "
-        "Q10은 거부 여부로 채점합니다. 내용은 대소문자와 공백을 정규화한 부분 문자열 일치입니다. "
+        "정답형은 정답 근거 페이지가 하나 이상 적중하고, 모든 키워드를 충족하며, 답변을 제공하면 통과합니다. "
+        "거부형은 답변을 거부해야 통과합니다. 근거 전부 적중은 정답 쪽이 여러 개인 경우 모든 쪽이 "
+        "최종 evidence에 포함됐는지를 별도로 측정합니다. 내용은 대소문자와 공백을 정규화한 부분 문자열 일치입니다. "
         "의미가 같은 표현도 지정 키워드가 없으면 점수를 받지 못할 수 있습니다.",
         "",
         "응답 시간은 검색부터 모델 응답 검증까지 측정했습니다. "
@@ -329,14 +449,34 @@ def comparison_report(baseline, current, key):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--score-only", action="store_true", help="score an existing run without API calls")
-    parser.add_argument("--retriever", choices=("tfidf", "bm25"), default="tfidf")
+    parser.add_argument(
+        "--retriever", choices=("tfidf", "bm25", "hybrid", "structured"), default="tfidf",
+    )
+    parser.add_argument("--questions", type=Path, help="JSONL question file")
+    parser.add_argument("--answer-key", type=Path, help="JSONL answer-key file")
+    parser.add_argument("--run-output", type=Path, help="write or read run JSONL here")
+    parser.add_argument("--report-output", type=Path, help="write score Markdown here")
     args = parser.parse_args()
     try:
-        key = read_jsonl(ANSWER_KEY)
-        questions = read_jsonl(QUESTIONS)
+        custom_paths = any((args.questions, args.answer_key, args.run_output, args.report_output))
+        questions_path = args.questions or QUESTIONS
+        answer_key_path = args.answer_key or ANSWER_KEY
+        run_path = args.run_output or RUN
+        report_path = args.report_output or REPORT
+        key = read_jsonl(answer_key_path)
+        questions = read_jsonl(questions_path)
         if {item["id"] for item in questions} != {item["id"] for item in key}:
             raise ValueError("practice questions and answer key have different IDs")
-        if args.retriever == "bm25":
+        if custom_paths:
+            digest = index_digest()
+            if not args.score_only:
+                run_baseline(questions, retriever=args.retriever, run_path=run_path)
+            current = read_jsonl(run_path)
+            validate_comparison_run(current, questions, args.retriever, digest)
+            report_path.write_text(
+                score_report(current, key, title=f"SA {questions_path.stem} 평가"), encoding="utf-8",
+            )
+        elif args.retriever == "bm25":
             digest = index_digest()
             baseline = read_jsonl(RUN)
             validate_comparison_run(baseline, questions, "tfidf", digest)

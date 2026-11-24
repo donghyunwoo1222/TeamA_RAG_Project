@@ -60,7 +60,8 @@ def local_settings():
             name = name.strip()
             if separator and name in {
                 "OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_EMBEDDING_MODEL", "SA_OPENAI_MODEL",
-                "SA_RETRIEVER", "SA_SPEC_BOOST", "SA_LLM_RERANK",
+                "SA_RETRIEVER", "SA_SPEC_BOOST", "SA_LLM_RERANK", "SA_DATASET_VERSION",
+                "SA_VALIDATED_CONTEXT",
             }:
                 settings[name] = value.strip().strip("\"'")
     return settings
@@ -155,7 +156,10 @@ def complete(payload, *, model_override=None, on_usage=None, deadline=None):
     return completion, actual_usage
 
 
-def generate(question, context, *, model_override=None, on_usage=None, deadline=None):
+def generate(
+    question, context, *, model_override=None, on_usage=None, deadline=None,
+    prompt_suffix=None, system_prompt=None,
+):
     user_data = {
         "question": question,
         "chunks": [{"chunk_id": chunk_id, **item} for chunk_id, item in context.items()],
@@ -163,7 +167,7 @@ def generate(question, context, *, model_override=None, on_usage=None, deadline=
     payload = {
         "model": DEFAULT_MODEL,
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": (system_prompt or SYSTEM_PROMPT) + ("\n" + prompt_suffix if prompt_suffix else "")},
             {"role": "user", "content": json.dumps(user_data, ensure_ascii=False)},
         ],
         "response_format": RESPONSE_FORMAT,

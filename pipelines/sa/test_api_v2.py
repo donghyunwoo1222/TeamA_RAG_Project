@@ -48,6 +48,45 @@ class ResponseTest(unittest.TestCase):
             "embedding_model": "text-embedding-3-small", "cache_hit": False,
         })
 
+    def test_multiple_child_ids_map_to_one_pdf_page(self):
+        ids = ["MAN-LASER-CVL2508#p52/row", "MAN-LASER-CVL2508#p52/note"]
+        chunks = [dict(PAGES[0], chunk_id=chunk_id) for chunk_id in ids]
+        response = completion(content=json.dumps({
+            "answer": "테스트 답변", "abstained": False, "citation_ids": ids,
+        }))
+        cited = []
+        with patch.object(api, "local_settings", return_value={"OPENAI_API_KEY": "mock-key"}), \
+             patch.object(api, "request_completion", return_value=response):
+            result = answer_from_results(QUESTION, chunks, on_citations=cited.extend)
+        self.assertEqual(cited, ids)
+        self.assertEqual(result["retrieved_chunk_ids"], ids)
+        self.assertEqual(result["evidence"], [{"document_id": "MAN-LASER-CVL2508", "pdf_page": 52}])
+
+    def test_structured_child_maps_to_all_source_pages(self):
+        chunk_id = "MAN-LASER-CVL2508#section-1/child-1"
+        chunk = dict(PAGES[0], chunk_id=chunk_id, source_pages=[52, 53])
+        response = completion(content=json.dumps({
+            "answer": "두 쪽 답변", "abstained": False, "citation_ids": [chunk_id],
+        }))
+        with patch.object(api, "local_settings", return_value={"OPENAI_API_KEY": "mock-key"}), \
+             patch.object(api, "request_completion", return_value=response):
+            result = answer_from_results(QUESTION, [chunk])
+        self.assertEqual(result["evidence"], [
+            {"document_id": "MAN-LASER-CVL2508", "pdf_page": 52},
+            {"document_id": "MAN-LASER-CVL2508", "pdf_page": 53},
+        ])
+
+    def test_unknown_child_id_is_rejected_even_if_page_matches(self):
+        chunk = dict(PAGES[0], chunk_id="MAN-LASER-CVL2508#p52/actual")
+        response = completion(content=json.dumps({
+            "answer": "테스트 답변", "abstained": False, "citation_ids": ["MAN-LASER-CVL2508#p52/unknown"],
+        }))
+        with patch.object(api, "local_settings", return_value={"OPENAI_API_KEY": "mock-key"}), \
+             patch.object(api, "request_completion", return_value=response):
+            result = answer_from_results(QUESTION, [chunk])
+        self.assertTrue(result["abstained"])
+        self.assertEqual(result["evidence"], [])
+
     def test_truncated_json_returns_abstention_with_usage(self):
         truncated = completion("length", content='{"answer": "incomplete')
         with patch.object(api, "local_settings", return_value={"OPENAI_API_KEY": "mock-key"}), \
@@ -63,7 +102,21 @@ class ResponseTest(unittest.TestCase):
             result = answer_from_results(QUESTION, [])
         request.assert_not_called()
         self.assertTrue(result["abstained"])
+        self.assertIs(type(result["abstained"]), bool)
+        self.assertEqual(result["evidence"], [])
         self.assertEqual(result["usage"], api.response_usage(api.DEFAULT_MODEL, 0, 0))
+
+    def test_model_refusal_is_returned_as_boolean_true_with_no_evidence(self):
+        refused = completion(content=json.dumps({
+            "answer": "검색된 설명서에서 답할 근거를 확인하지 못했습니다.",
+            "abstained": True,
+            "citation_ids": [],
+        }))
+        with patch.object(api, "local_settings", return_value={"OPENAI_API_KEY": "mock-key"}), \
+             patch.object(api, "request_completion", return_value=refused):
+            result = answer_from_results(QUESTION, PAGES)
+        self.assertIs(result["abstained"], True)
+        self.assertEqual(result["evidence"], [])
 
     def test_invalid_model_config_prevents_the_call(self):
         with patch.dict(api.os.environ, {"OPENAI_MODEL": "other-model"}, clear=True), \
@@ -96,7 +149,7 @@ class RetrievalExperimentTest(unittest.TestCase):
     def test_rerank_usage_and_generation_usage_are_added(self):
         candidates = [dict(PAGES[0], pdf_page=number) for number in range(52, 58)]
         selection = completion(content='{"page_ids":[6,1,5,4,3]}')
-        with patch("pipelines.sa.search", return_value=candidates) as lookup, \
+        with patch(f"{answer.__module__}.search", return_value=candidates) as lookup, \
              patch.object(api, "local_settings", return_value={"OPENAI_API_KEY": "mock-key"}), \
              patch.object(api, "request_completion", side_effect=[selection, completion()]) as calls:
             result = answer(QUESTION, retriever="bm25", spec_boost=False, llm_rerank=True)
@@ -110,7 +163,7 @@ class RetrievalExperimentTest(unittest.TestCase):
         selection = completion(content='{"page_ids":[6,6,1,2,3]}')
         with patch.object(api, "local_settings", return_value={"OPENAI_API_KEY": "mock-key"}), \
              patch.object(api, "request_completion", side_effect=[selection, completion()]):
-            with patch("pipelines.sa.search", return_value=candidates):
+            with patch(f"{answer.__module__}.search", return_value=candidates):
                 result = answer(QUESTION, retriever="bm25", spec_boost=False, llm_rerank=True)
         self.assertEqual(result["retrieved_chunk_ids"][0], "MAN-LASER-CVL2508#p52")
         self.assertEqual(result["usage"]["total_tokens"], 762)
