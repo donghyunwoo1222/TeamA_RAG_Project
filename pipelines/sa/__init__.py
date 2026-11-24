@@ -198,6 +198,7 @@ def prepare_server():
     if search_flag(settings, "SA_SPEC_BOOST"):
         load_spec_pages(*index_location())
     search_flag(settings, "SA_LLM_RERANK")
+    search_flag(settings, "SA_VALIDATED_CONTEXT")
 
 
 def search_flag(settings, name):
@@ -285,6 +286,7 @@ def generation_context(results):
             "document_id": document_id,
             "pdf_page": pdf_page,
             "source_pages": item.get("source_pages", [pdf_page]),
+            "validated_source": bool(item.get("validated_source", False)),
             "text": body,
         }
     return context
@@ -301,6 +303,7 @@ def answer(
         spec_boost = search_flag(settings, "SA_SPEC_BOOST")
     if llm_rerank is None:
         llm_rerank = search_flag(settings, "SA_LLM_RERANK")
+    validated_context = search_flag(settings, "SA_VALIDATED_CONTEXT")
     retriever = retriever or os.environ.get("SA_RETRIEVER") or settings.get("SA_RETRIEVER") or "bm25"
     if llm_rerank and retriever.strip().lower() != "bm25":
         raise ValueError("SA_LLM_RERANK requires BM25")
@@ -309,6 +312,27 @@ def answer(
         limit=CANDIDATE_LIMIT if llm_rerank else EVIDENCE_LIMIT,
         deadline=deadline, on_embedding_usage=on_embedding_usage,
     )
+    prompt_suffix = None
+    system_prompt = None
+    if validated_context:
+        from .validated import (
+            CANDIDATE_SYSTEM_PROMPT,
+            search_validated,
+            should_abstain_for_absence,
+        )
+
+        results = search_validated(question, results)
+        if should_abstain_for_absence(question):
+            context = generation_context(results)
+            return {
+                "answer": "모델 목록에 없다는 사실만으로 미지원이나 0이라고 단정할 수 없어 답변을 보류합니다.",
+                "evidence": [],
+                "abstained": True,
+                "retrieved_chunk_ids": list(context),
+                "usage": response_usage(DEFAULT_MODEL, 0, 0),
+            }
+        if any(item.get("validated_source") for item in results):
+            system_prompt = CANDIDATE_SYSTEM_PROMPT
     rerank_input = 0
     rerank_output = 0
 
@@ -323,6 +347,7 @@ def answer(
         results, _ = select_pages(question, results, deadline=deadline, on_usage=record_rerank_usage)
     result = answer_from_results(
         question, results, model_override=model_override, on_usage=on_usage, deadline=deadline,
+        prompt_suffix=prompt_suffix, system_prompt=system_prompt,
     )
     usage = result["usage"]
     result["usage"] = response_usage(
@@ -331,7 +356,10 @@ def answer(
     return result
 
 
-def answer_from_results(question, results, *, model_override=None, on_usage=None, on_citations=None, deadline=None):
+def answer_from_results(
+    question, results, *, model_override=None, on_usage=None, on_citations=None,
+    deadline=None, prompt_suffix=None, system_prompt=None,
+):
     if deadline is None:
         deadline = monotonic() + REQUEST_BUDGET
     context = generation_context(results)
@@ -346,7 +374,10 @@ def answer_from_results(question, results, *, model_override=None, on_usage=None
         require_official_models(local_settings(), model_override)
         return abstention
 
-    response = generate(question, context, model_override=model_override, on_usage=on_usage, deadline=deadline)
+    response = generate(
+        question, context, model_override=model_override, on_usage=on_usage,
+        deadline=deadline, prompt_suffix=prompt_suffix, system_prompt=system_prompt,
+    )
     abstention["usage"] = response["usage"]
     if response["answer"] == LENGTH_MESSAGE:
         abstention["answer"] = LENGTH_MESSAGE
