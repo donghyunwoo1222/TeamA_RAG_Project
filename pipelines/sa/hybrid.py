@@ -43,22 +43,26 @@ def decode_vector(value):
         raise HybridError("sa: embedding API returned an invalid vector") from None
 
 
-def load_page_vectors(cache_path, texts):
-    """Load the exact cached page batches created by retrieval_compare.py."""
+def batch_digest(batch):
+    return hashlib.sha256(json.dumps(batch, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def load_vector_cache(cache_path, texts, *, scope="pages"):
+    """Load cached vectors for exactly these texts, batch by batch, from one scope."""
     vectors = []
     try:
         with closing(sqlite3.connect(cache_path)) as cache:
             for start in range(0, len(texts), BATCH_SIZE):
                 batch = texts[start:start + BATCH_SIZE]
-                digest = hashlib.sha256(json.dumps(batch, ensure_ascii=False).encode("utf-8")).hexdigest()
                 cached = cache.execute(
                     "SELECT vectors FROM batches WHERE model = ? AND scope = ? AND digest = ?",
-                    (EMBED_MODEL, "pages", digest),
+                    (EMBED_MODEL, scope, batch_digest(batch)),
                 ).fetchone()
                 if cached is None:
                     raise HybridError(
-                        "sa: page embedding cache does not match the index; "
-                        "run python -m pipelines.sa.retrieval_compare"
+                        f"sa: {scope} embedding cache does not match the index; "
+                        + ("run python -m pipelines.sa.embed_v2 build" if scope != "pages"
+                           else "run python -m pipelines.sa.retrieval_compare")
                     )
                 batch_vectors = [normalized_vector(values) for values in VECTOR.iter_unpack(cached[0])]
                 if len(batch_vectors) != len(batch):
@@ -67,6 +71,53 @@ def load_page_vectors(cache_path, texts):
     except sqlite3.Error:
         raise HybridError("sa: could not read the page embedding cache") from None
     return tuple(vectors)
+
+
+def load_page_vectors(cache_path, texts):
+    """Load the exact cached v1 page batches created by retrieval_compare.py."""
+    return load_vector_cache(cache_path, texts, scope="pages")
+
+
+def embed_batch(texts, api_key, *, timeout=60.0, attempts=3):
+    """Embed a list of texts with one API call. Returns (raw float32 bytes, API tokens)."""
+    payload = {"model": EMBED_MODEL, "input": list(texts), "encoding_format": "base64"}
+    error = "sa: embedding request failed"
+    with httpx.Client() as client:
+        for attempt in range(attempts):
+            try:
+                response = client.post(
+                    EMBED_URL, json=payload, timeout=timeout,
+                    headers={"Authorization": f"Bearer {api_key}"},
+                )
+            except httpx.TimeoutException:
+                error = "sa: embedding request timed out"
+            except httpx.RequestError:
+                error = "sa: could not reach the embedding API"
+            else:
+                if 200 <= response.status_code < 300:
+                    try:
+                        result = response.json()
+                        rows = sorted(result["data"], key=lambda row: row["index"])
+                        tokens = result["usage"]["total_tokens"]
+                        if (
+                            result["model"] != EMBED_MODEL
+                            or [row["index"] for row in rows] != list(range(len(texts)))
+                            or type(tokens) is not int
+                            or tokens <= 0
+                        ):
+                            raise ValueError
+                        raw = [base64.b64decode(row["embedding"], validate=True) for row in rows]
+                        if any(len(vector) != VECTOR.size for vector in raw):
+                            raise ValueError
+                        return b"".join(raw), tokens
+                    except (KeyError, IndexError, TypeError, ValueError, binascii.Error):
+                        raise HybridError("sa: embedding API returned invalid JSON") from None
+                error = f"sa: embedding API returned HTTP {response.status_code}"
+                if response.status_code != 429 and not 500 <= response.status_code < 600:
+                    raise HybridError(error)
+            if attempt + 1 < attempts:
+                sleep(2 ** attempt)
+    raise HybridError(error)
 
 
 def embed_query(text, api_key, *, deadline):

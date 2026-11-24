@@ -37,6 +37,14 @@ def test_absent_wired_lan_model_is_not_claimed_unsupported():
     assert "미지원이라고 단정하지 않음" in record["facts"][1]
 
 
+def test_first_copy_time_links_model_scope_and_both_standby_footnotes():
+    record = next(r for r in build_records() if r["record_id"] == "FIRST-PRINT-COPY-SCOPE")
+    assert "HL-L2464DW" in record["models"]
+    assert record["pdf_pages"] == [132, 626, 627]
+    assert len(record["footnotes"]) == 2
+    assert all("대기 모드 및 표준 용지함" in note["text"] for note in record["footnotes"])
+
+
 def test_method_comparison_covers_all_pages():
     rows = extraction_method_comparison()
     assert len(rows) == 18
