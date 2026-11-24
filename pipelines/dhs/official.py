@@ -3,6 +3,8 @@ import os
 import re
 from functools import lru_cache
 
+from .setup_guide import qsg_limited_answer
+
 
 GENERATION_MODEL = "gpt-6-luna"
 EMBEDDING_MODEL = "text-embedding-3-small"
@@ -156,6 +158,8 @@ def generate(client, question, pages, draft, embedding_model, *, grounding=None)
             "미지원·사용 불가 또는 ADF 전용, Windows 전용 같은 명시적 사용 제한으로 답할 때는 "
             "limitation에 해당 기능과 제한을 함께 설명하는 원문 예외 문장 전체를 그대로 인용하고 원본 페이지 키를 넣으세요. "
             "원문에서 직접 제한을 확인할 수 없으면 보류하세요. 보류하거나 제한으로 답하지 않을 때 limitation은 null입니다. "
+            "빠른 설정 가이드에서 해당 단계 전체의 적용 모델을 명시하면 단계 적용 여부만 확인해 답하세요. "
+            "가이드가 조건과 작업을 명시한 짧은 제한 표기도 근거입니다. 그 작업의 제한을 제품 전체나 다른 작업으로 확대하지 마세요. "
             "grounding.rows의 복원 행을 근거로 사용하면 그 ID를 row_claims에 반드시 넣으세요. "
             "모델의 행 값·수치를 답에 쓰면 value=true로 표시하세요. 답에 명시한 조건과 답을 바꾸는 예외에 "
             "필요한 각주 번호만 footnotes에 넣으세요. 각주만 답에 쓰는 경우 value=false로 표시하세요. "
@@ -203,7 +207,13 @@ def generate(client, question, pages, draft, embedding_model, *, grounding=None)
     answer = output["answer"].strip()
     abstained = output["abstained"] or not answer or not citations or any(key not in context for key in citations)
     if grounding is not None and not abstained:
-        abstained = not limitation_supported(question, answer, output["limitation"], citations[:5], context)
+        limited = qsg_limited_answer(question, answer, output["limitation"], [context[key] for key in citations[:5]])
+        if limited is None:
+            abstained = not limitation_supported(question, answer, output["limitation"], citations[:5], context)
+        elif limited:
+            answer = limited
+        else:
+            abstained = True
     evidence = [] if abstained else [
         {"document_id": context[key]["document_id"], "pdf_page": context[key]["pdf_page"]}
         for key in citations[:5]
