@@ -192,6 +192,62 @@ class JbAnswerTest(unittest.TestCase):
             self.assertIn(rule, v3)
         self.assertEqual(jb.PROMPT_VERSION, "v3")
 
+    def test_prompt_v3_abstention_rules(self):
+        """Stage-4 Step 2 (decision 11/24): [NO_ANSWER] is no longer limited to question types."""
+        from pipelines.jb import generate as gen
+
+        self.assertEqual(gen.PROMPT_VERSIONS, ("v1", "v2", "v3"))   # v2 kept next to v3
+        v2, v3 = (gen.answer_prompt(jb.ANSWER_PROMPT, v) for v in ("v2", "v3"))
+        rule3 = next(line for line in v3.splitlines() if line.startswith("3. "))
+        # missing value / procedure anywhere in the evidence -> marker alone, whatever the question type
+        self.assertIn("질문이 묻는 핵심 값·절차가 [근거]에 전혀 없을 때만, 다른 말 없이 출력하세요", rule3)
+        # redirect-only evidence (D1-03: "see the local website") -> marker
+        self.assertIn("다른 곳(웹사이트, 대리점 등)에서 확인하라고만 안내하거나", rule3)
+        # any related value in the evidence -> answer it (guards against false rejections)
+        self.assertIn("관련 값이 하나라도 있으면 [NO_ANSWER] 대신 그 값을 근거대로 답하세요", rule3)
+        self.assertIn("있는 부분을 답하고 없는 부분만", rule3)
+        self.assertIn("그것은 답이므로 [NO_ANSWER]를 쓰지 마세요", rule3)
+        # v2 still restricts the marker to out-of-scope question types (unchanged)
+        self.assertIn("질문이 설명서가 다루지 않는 종류의 정보(출시일", v2)
+        self.assertNotIn("관련 값이 하나라도 있으면", v2)
+
+    def test_text_rule_patterns(self):
+        """DEFAULTS["abstain"]["text_rule"] pattern set (stage-4 Step 2), fixed by examples."""
+        refusals = ("설명서에서 확인되지 않습니다.",
+                    "제공된 근거에서 해당 모델의 인쇄 속도를 찾을 수 없습니다.",
+                    "근거에 명시되어 있지 않습니다.",
+                    "설명서에 해당 내용이 나와 있지 않습니다. 정확한 값은 알 수 없습니다.",
+                    "A4 인쇄 속도는 설명서에서 확인할 수 없습니다. 현지 Brother 웹 사이트를 참조하라고 안내되어 있습니다.",
+                    "1. **흑백:** 확인되지 않습니다\n2. **컬러:** 확인되지 않습니다")
+        answers = ("설명서에서 확인되지 않습니다. 다만 ADF 용량은 최대 20장입니다.",
+                   "흑백 인쇄 속도는 확인되지 않습니다. 컬러는 분당 최대 6매입니다.",
+                   "DCP-T530DW에는 ADF가 없습니다.",                      # missing feature = an answer
+                   "메뉴 → 일반 설정 → 저소음 모드를 선택하세요.",
+                   "잉크 잔량이 부족하면 화면에 메시지가 표시됩니다. 잉크를 보충하세요.",
+                   "Brother 웹 사이트에서 드라이버를 내려받아 설치하세요.")  # a redirect that is the procedure
+        for text in refusals:
+            self.assertTrue(jb.is_refusal(text), text)
+        for text in answers:
+            self.assertFalse(jb.is_refusal(text), text)
+
+    def test_text_rule_option(self):
+        refusal = "설명서에서 확인되지 않습니다."
+        self.assertIs(jb.DEFAULTS["abstain"]["text_rule"], True)      # 59bb9e2 behaviour kept (Step 7 decides)
+        abstain = {**jb.DEFAULTS["abstain"], "text_rule": False}
+        with patch.dict(jb.DEFAULTS, {"abstain": abstain}):
+            response = self.run_answer(self.llm_result(), generation=True, llm=FakeLLM(refusal, 900, 5))
+            self.assertFalse(response["abstained"])                      # off: the sentence is an answer
+            self.assertEqual(response["answer"], refusal)
+            self.assertIsNone(self.logged[0]["abstain_reason"])
+            log = self.logged[0]["generation"]
+            self.assertTrue(log["natural_abstention"])                  # still logged for offline comparison
+            self.assertFalse(log["text_rule"])
+            response = self.run_answer(self.llm_result(), generation=True, llm=FakeLLM("[NO_ANSWER]", 900, 5))
+            self.assertTrue(response["abstained"])                       # the marker abstains either way
+        response = self.run_answer(self.llm_result(), generation=True, llm=FakeLLM(refusal, 900, 5))
+        self.assertTrue(response["abstained"])                           # on (default)
+        self.assertTrue(self.logged[0]["generation"]["text_rule"])
+
     def test_llm_failure_falls_back_to_guide(self):
         for error in (TimeoutError("slow"), RuntimeError("OPENAI_API_KEY not set"), ValueError("bad")):
             response = self.run_answer(self.llm_result(), generation=True, llm=FakeLLM(error=error))
