@@ -106,6 +106,12 @@ DEFAULTS = {
     # slots are filled in retrieval order (page dedup, EVIDENCE_K cap). No / malformed line, LLM or score
     # abstention -> retrieval order. Read at answer time. Comparison: artifacts/stage4_cited_evidence.md.
     "evidence_order": "retrieval",
+    # Same-question cache (stage-4 Step 4, pipelines/jb/cache.py; data/.cache/jb/, never data/.indexes/jb/).
+    # query_embedding: key (normalised question, embedding model, index_run_id). answer: key (normalised
+    # question, index_run_id, prompt version + hash, config hash) -> whole response; a hit sends tokens 0 and
+    # usage.cache_hit=true (official rule, cache.HIT_USAGE), a miss usage.cache_hit=false; the log keeps the
+    # original call's usage. Read at call time. Measurement: artifacts/stage4_cache.md.
+    "cache": {"answer": False, "query_embedding": False},
 }
 EVIDENCE_ORDERS = ("retrieval", "cited_first")
 MANUAL_CHUNKS_FILE = ARTIFACTS / "chunks.jsonl"
@@ -442,11 +448,25 @@ def _query_embedder(key):
     return embedder
 
 
-def embed_question(index, question):
-    """Return (vector or None, seconds, error text or None). Errors never carry key values."""
+def embed_question(index, question, info=None):
+    """Return (vector or None, seconds, error text or None). Errors never carry key values.
+    With DEFAULTS["cache"]["query_embedding"] the vector of the same normalised question (same embedding
+    model and index_run_id) is read from / written to the cache; info["cache_hit"] tells which."""
+    from pipelines.jb import cache
+
     start = time.perf_counter()
+    use_cache = cache.enabled(DEFAULTS, "query_embedding")
+    model, run_id = index.meta["config"]["embedding"].get("model"), index.meta.get("index_run_id")
+    if use_cache:
+        vector = cache.get_embedding(question, model, run_id)
+        if info is not None:
+            info["cache_hit"] = vector is not None
+        if vector is not None:
+            return vector, time.perf_counter() - start, None
     try:
         vector = _query_embedder(index.meta["config"]["embedding"]["key"]).embed_query(question)
+        if use_cache:
+            cache.put_embedding(question, model, run_id, vector)
         return vector, time.perf_counter() - start, None
     except Exception as error:  # noqa: BLE001  API / network / missing key: fall back to BM25
         code = getattr(error, "code", None) or getattr(error, "status_code", None)
@@ -489,8 +509,11 @@ def run_search(question, request_id=None):
         record["timings_ms"]["total"] = round((time.perf_counter() - started) * 1000, 3)
         return result
 
-    vector, seconds, error = embed_question(index, question)
+    embed_info = {}
+    vector, seconds, error = embed_question(index, question, embed_info)
     record["timings_ms"]["embed_query"] = round(seconds * 1000, 3)
+    if "cache_hit" in embed_info:
+        record["embedding"]["cache_hit"] = embed_info["cache_hit"]
     detail = {}
     if vector is not None and index.retriever == "vector":
         # Search A: one Vector search with the model filter (union mask for multi-model questions).
@@ -1038,7 +1061,8 @@ def llm_answer(question, evidence, parents, targets, record, started):
 
 def make_usage(input_tokens=0, output_tokens=0, embedding_model=None):
     """Team Agent API v2 usage: official model IDs, SDK token counts, total = input + output. No cache_hit
-    (no answer cache), no key / header / request data."""
+    here (answer() adds it when the answer cache is on, see cached_answer / store_answer), no key / header /
+    request data."""
     from pipelines.jb import generate as gen
 
     input_tokens, output_tokens = max(0, int(input_tokens)), max(0, int(output_tokens))
@@ -1056,8 +1080,13 @@ def answer(question, request_id=None):
     (abstained, evidence [], tokens already spent); a missing index raises FileNotFoundError so that
     main.py --serve answers 503 ("build first") as before."""
     started = time.perf_counter()
-    state = {"record": None, "tokens": (0, 0), "embedding_model": None}
+    state = {"record": None, "tokens": (0, 0), "embedding_model": None, "answer_key": None}
     try:
+        if cache_mod().enabled(DEFAULTS, "answer"):
+            state["answer_key"] = answer_cache_key(question, current_index())
+            hit = cached_answer(question, request_id, started, state["answer_key"])
+            if hit is not None:
+                return hit
         return _answer(question, request_id, started, state)
     except FileNotFoundError:
         raise
@@ -1070,6 +1099,85 @@ def answer(question, request_id=None):
         record.setdefault("timings_ms", {})["answer_total"] = round((time.perf_counter() - started) * 1000, 3)
         write_log(record)
         return {"answer": ERROR_TEXT, "evidence": [], "abstained": True, "retrieved_chunk_ids": [], "usage": usage}
+
+
+def cache_mod():
+    from pipelines.jb import cache
+
+    return cache
+
+
+def answer_constants():
+    """Answer-side module constants that change a response but are not in DEFAULTS (part of the key)."""
+    from pipelines.jb import generate as gen
+
+    return {"GENERATION": GENERATION, "QUIET_MODE_VIA_LLM": QUIET_MODE_VIA_LLM, "PROMPT_VERSION": PROMPT_VERSION,
+            "LLM_EVIDENCE_K": LLM_EVIDENCE_K, "EVIDENCE_K": EVIDENCE_K, "MAX_RETRIEVED_IDS": MAX_RETRIEVED_IDS,
+            "SEARCH_K": SEARCH_K, "EVIDENCE_PAGE": EVIDENCE_PAGE, "ABSTAIN_SIGNAL": ABSTAIN_SIGNAL,
+            "ABSTAIN_THRESHOLD": ABSTAIN_THRESHOLD, "NEIGHBOR": NEIGHBOR, "EVIDENCE_TOKEN_CAP": EVIDENCE_TOKEN_CAP,
+            "ABSTAIN_TEXT": ABSTAIN_TEXT, "MAX_ANSWER_CHARS": MAX_ANSWER_CHARS,
+            "generation_model": gen.GENERATION_MODEL, "max_output_tokens": gen.MAX_OUTPUT_TOKENS,
+            "reasoning_effort": gen.REASONING_EFFORT}
+
+
+def answer_cache_key(question, index):
+    from pipelines.jb import generate as gen
+
+    cache = cache_mod()
+    system = gen.answer_prompt(ANSWER_PROMPT, PROMPT_VERSION, cite=cite_mode())
+    return cache.answer_key(question, index.meta["index_run_id"], cache.prompt_id(PROMPT_VERSION, system),
+                            cache.config_hash(DEFAULTS, answer_constants()))
+
+
+# Responses worth keeping: no API error, no BM25 fallback, no internal error (those may succeed next time).
+CACHEABLE_KINDS = ("llm", "llm_abstain", "quiet_mode", "abstain", "guide")
+
+
+def cached_answer(question, request_id, started, key):
+    """The stored response for the same normalised question and key, or None. Logs cache_hit=true."""
+    import copy
+
+    cache = cache_mod()
+    entry = cache.get(key)
+    if entry is None or not isinstance(entry.get("value"), dict):
+        return None
+    response = copy.deepcopy(entry["value"])
+    original = response["usage"]
+    if cache.HIT_USAGE == "zero":   # docs/official-submission.md 5: cache_hit true -> tokens 0
+        response["usage"] = {**make_usage(0, 0, original.get("embedding_model")), "cache_hit": True}
+    else:
+        response["usage"] = {**original, "cache_hit": True}
+    record = {
+        "ts": datetime.now().isoformat(timespec="milliseconds"), "log_id": uuid.uuid4().hex,
+        "request_id": request_id, "index_run_id": key["index_run_id"], "question": question,
+        "cache_hit": True,
+        "cache": {"kind": "answer", "hit": True, "key": {k: key[k] for k in ("question", "prompt", "config")},
+                  "stored_at": entry.get("stored_at"), "original_log_id": entry.get("log_id"),
+                  "original_request_id": entry.get("request_id"), "hit_usage": cache.HIT_USAGE,
+                  "billed_tokens": {"input_tokens": 0, "output_tokens": 0}},
+        "answer_kind": entry.get("answer_kind"), "abstained": response["abstained"],
+        "abstain_reason": entry.get("abstain_reason"), "answer": response["answer"],
+        "evidence": response["evidence"], "retrieved_chunk_ids": response["retrieved_chunk_ids"],
+        "usage": response["usage"], "original_usage": original, "response_bytes": response_bytes(response),
+        "timings_ms": {"answer_total": round((time.perf_counter() - started) * 1000, 3)},
+    }
+    write_log(record)
+    return response
+
+
+def store_answer(state, record, response):
+    """Write a cacheable response under state["answer_key"]; the outcome goes to record["cache"]."""
+    key = state.get("answer_key")
+    if key is None:
+        return
+    cacheable = (record.get("answer_kind") in CACHEABLE_KINDS and not record.get("generation_error")
+                 and not (record.get("embedding") or {}).get("fallback"))
+    stored = cacheable and cache_mod().put(key, response, answer_kind=record.get("answer_kind"),
+                                           abstain_reason=record.get("abstain_reason"),
+                                           log_id=record.get("log_id"), request_id=record.get("request_id"))
+    record["cache_hit"] = False
+    record["cache"] = {"kind": "answer", "hit": False, "cacheable": cacheable, "stored": bool(stored)}
+    response["usage"]["cache_hit"] = False   # stored entry keeps usage without it (put() serialised it first)
 
 
 def _answer(question, request_id, started, state):
@@ -1163,6 +1271,7 @@ def _answer(question, request_id, started, state):
         "usage": usage,
         "response_bytes": size,
     })
+    store_answer(state, record, response)
     record["timings_ms"]["answer_total"] = round((time.perf_counter() - started) * 1000, 3)
     write_log(record)
     return response

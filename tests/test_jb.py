@@ -1093,5 +1093,164 @@ class QsgTest(unittest.TestCase):
                              outs[0]["chunks_qsg_sup.jsonl"])
 
 
+class CacheTest(unittest.TestCase):
+    """Same-question cache (stage-4 Step 4): keys, hits, and invalidation. No API call, temp cache dir."""
+
+    def setUp(self):
+        import tempfile
+
+        from pipelines.jb import cache
+
+        self.cache = cache
+        self.default_dir, self.default_switches = cache.CACHE_DIR, dict(jb.DEFAULTS["cache"])
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        for target in (patch.object(cache, "CACHE_DIR", self.tmp.name),
+                       patch.dict(jb.DEFAULTS, {"cache": {"answer": True, "query_embedding": True}})):
+            target.start()
+            self.addCleanup(target.stop)
+
+    def index(self, run_id="run-a", model="text-embedding-3-small"):
+        parents = [parent("A#p10#01", 10, "용지 걸림"), parent("A#p20#01", 20, "드럼 교체")]
+        index = FakeIndex(parents)
+        index.meta = {"index_run_id": run_id, "config": {"embedding": {"key": "openai", "model": model}}}
+        return index
+
+    def ask(self, question, llm, index=None, ranked=((0, 0.05), (1, 0.04))):
+        index = index or self.index()
+        result = fake_result(index, list(ranked))
+        result["record"].update({"log_id": "log-" + question, "request_id": None})
+        self.logged = []
+        with patch.object(jb, "current_index", return_value=index), \
+                patch.object(jb, "run_search", return_value=result), \
+                patch.object(jb, "write_log", side_effect=self.logged.append), \
+                patch.object(jb, "GENERATION", True), patch("pipelines.jb.generate.generate", llm):
+            return jb.answer(question)
+
+    def test_normalize_touches_only_width_and_whitespace(self):
+        n = self.cache.normalize
+        self.assertEqual(n("  DCP-T730DW   용지\t걸림\n해결 "), "DCP-T730DW 용지 걸림 해결")
+        self.assertEqual(n("ＤＣＰ－Ｔ７３０ＤＷ　용지 걸림？"), "DCP-T730DW 용지 걸림?")
+        self.assertNotEqual(n("용지 걸림"), n("용지가 걸림"))      # similar wording: another key
+        self.assertNotEqual(n("dcp-t730dw"), n("DCP-T730DW"))     # case kept
+        self.assertEqual(n("① 단계"), "① 단계")                   # NFKC only on width forms
+
+    def test_defaults_off(self):
+        self.assertEqual(self.default_switches, {"answer": False, "query_embedding": False})
+
+    def test_answer_hit_returns_same_response_with_zero_tokens(self):
+        first = self.ask("DCP-T730DW 드럼 교체", FakeLLM("드럼을 교체하세요.", 1234, 256))
+        self.assertEqual(self.logged[0]["cache"], {"kind": "answer", "hit": False, "cacheable": True, "stored": True})
+        self.assertIs(self.logged[0]["cache_hit"], False)
+        self.assertIs(first["usage"]["cache_hit"], False)
+        self.assertEqual((first["usage"]["input_tokens"], first["usage"]["output_tokens"]), (1234, 256))
+        guard = FakeLLM(error=AssertionError("cache hit must not call the LLM"))
+        second = self.ask("  DCP-T730DW   드럼 교체 ", guard)
+        self.assertEqual(guard.calls, [])
+        self.assertEqual({k: v for k, v in second.items() if k != "usage"},
+                         {k: v for k, v in first.items() if k != "usage"})
+        usage = second["usage"]
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]), (0, 0, 0))
+        self.assertIs(usage["cache_hit"], True)
+        self.assertEqual((usage["model"], usage["embedding_model"]), ("gpt-6-luna", "text-embedding-3-small"))
+        self.assertIs(self.logged[0]["cache_hit"], True)
+        self.assertEqual(self.logged[0]["original_usage"]["input_tokens"], 1234)
+        self.assertEqual(self.logged[0]["answer_kind"], "llm")
+        self.assertEqual(self.logged[0]["cache"]["billed_tokens"], {"input_tokens": 0, "output_tokens": 0})
+
+    def test_other_question_never_reuses_an_answer(self):
+        self.ask("DCP-T730DW 드럼 교체", FakeLLM("A"))
+        llm = FakeLLM("B")
+        response = self.ask("DCP-T730DW 드럼 교체 방법", llm)
+        self.assertEqual(len(llm.calls), 1)
+        self.assertEqual(response["answer"], "B")
+
+    def test_answer_cache_invalidated_by_index_prompt_and_config(self):
+        question = "DCP-T730DW 드럼 교체"
+        self.ask(question, FakeLLM("A"))
+        changes = [
+            lambda: patch.object(jb, "current_index", return_value=self.index("run-b")),
+            lambda: patch.object(jb, "PROMPT_VERSION", "v2"),
+            lambda: patch.object(jb, "ANSWER_PROMPT", jb.ANSWER_PROMPT + "\n7. 추가 규칙"),
+            lambda: patch.dict(jb.DEFAULTS, {"llm_evidence": {"k": 5}}),
+            lambda: patch.dict(jb.DEFAULTS, {"abstain": {**jb.DEFAULTS["abstain"], "text_rule": False}}),
+            lambda: patch.object(jb, "QUIET_MODE_VIA_LLM", True),
+        ]
+        for i, change in enumerate(changes):
+            with self.subTest(i), change():
+                index = jb.current_index() if i == 0 else None
+                llm = FakeLLM(f"new-{i}")
+                self.assertEqual(self.ask(question, llm, index=index)["answer"], f"new-{i}")
+                self.assertEqual(len(llm.calls), 1)
+        guard = FakeLLM(error=AssertionError("unchanged config must hit"))
+        self.assertEqual(self.ask(question, guard)["answer"], "A")
+        with patch.dict(jb.DEFAULTS, {"cache": {"answer": True, "query_embedding": False}}):
+            self.assertEqual(self.ask(question, guard)["answer"], "A")   # the switches are not in the key
+
+    def test_failed_generation_is_not_cached(self):
+        from pipelines.jb import generate as gen
+
+        self.ask("DCP-T730DW 드럼 교체", FakeLLM(error=gen.IncompleteOutput("cut", {"input_tokens": 9,
+                                                                                   "output_tokens": 0})))
+        self.assertEqual(self.logged[0]["cache"]["stored"], False)
+        llm = FakeLLM("A")
+        self.assertEqual(self.ask("DCP-T730DW 드럼 교체", llm)["answer"], "A")
+        self.assertEqual(len(llm.calls), 1)
+
+    def test_hit_usage_original_mode(self):
+        self.assertEqual(self.cache.HIT_USAGE, "zero")             # default: official cache_hit rule
+        self.ask("DCP-T730DW 드럼 교체", FakeLLM("A", 100, 20))
+        with patch.object(self.cache, "HIT_USAGE", "original"):
+            usage = self.ask("DCP-T730DW 드럼 교체", FakeLLM(error=AssertionError("hit")))["usage"]
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]), (100, 20, 120))
+        self.assertIs(usage["cache_hit"], True)
+
+    def test_cache_off_response_has_no_cache_hit_field(self):
+        with patch.dict(jb.DEFAULTS, {"cache": {"answer": False, "query_embedding": False}}):
+            usage = self.ask("DCP-T730DW 드럼 교체", FakeLLM("A", 100, 20))["usage"]
+        self.assertNotIn("cache_hit", usage)
+
+    def test_entry_under_other_key_fields_is_ignored(self):
+        key = self.cache.answer_key("Q1", "run-a", "v3:x", "c")
+        self.cache.put(key, {"answer": "Q1"})
+        path = self.cache._path(key)
+        other = self.cache.answer_key("Q2", "run-a", "v3:x", "c")
+        target = self.cache._path(other)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(path.read_bytes())            # Q1's entry copied to Q2's file name
+        self.assertIsNone(self.cache.get(other))
+        self.assertEqual(self.cache.get(key)["value"], {"answer": "Q1"})
+
+    def test_query_embedding_cache_key_and_invalidation(self):
+        import numpy as np
+
+        class Embedder:
+            calls = 0
+
+            def embed_query(self, text):
+                Embedder.calls += 1
+                return np.array([0.6, 0.8], dtype=np.float32)
+
+        with patch.object(jb, "_query_embedder", return_value=Embedder()):
+            info = {}
+            vector, _, error = jb.embed_question(self.index(), "DCP-T730DW 드럼", info)
+            self.assertEqual((Embedder.calls, info["cache_hit"], error), (1, False, None))
+            vector2, _, _ = jb.embed_question(self.index(), "DCP-T730DW  드럼 ", info)
+            self.assertEqual((Embedder.calls, info["cache_hit"]), (1, True))
+            np.testing.assert_array_equal(vector, vector2)
+            jb.embed_question(self.index("run-b"), "DCP-T730DW 드럼", info)
+            jb.embed_question(self.index(model="other-model"), "DCP-T730DW 드럼", info)
+            jb.embed_question(self.index(), "DCP-T730DW 드럼은", info)
+            self.assertEqual(Embedder.calls, 4)
+            with patch.dict(jb.DEFAULTS, {"cache": {"answer": False, "query_embedding": False}}):
+                info = {}
+                jb.embed_question(self.index(), "DCP-T730DW 드럼", info)
+                self.assertEqual((Embedder.calls, info), (5, {}))
+
+    def test_cache_dir_is_outside_the_submission_index(self):
+        self.assertEqual(self.default_dir, jb.DATA_DIR / ".cache" / "jb")
+        self.assertNotIn(jb.index_path().parent, [self.default_dir, *self.default_dir.parents])
+
+
 if __name__ == "__main__":
     unittest.main()
