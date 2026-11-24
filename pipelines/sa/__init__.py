@@ -15,7 +15,7 @@ from .generation import (
     DEFAULT_MODEL, LENGTH_MESSAGE, REQUEST_BUDGET, generate, local_settings,
     require_official_models, response_usage,
 )
-from .hybrid import EMBED_MODEL, HybridError, embed_query, load_page_vectors, rrf_ranking, vector_ranking
+from .hybrid import EMBED_MODEL, HybridError, embed_query, load_vector_cache, rrf_ranking, vector_ranking
 from .rerank import CANDIDATE_LIMIT, EVIDENCE_LIMIT, select_pages
 from .retrieval import (
     PROCEDURE_QUERY, SPEC_QUERY, bm25_ranking, bm25_weights, model_priority,
@@ -39,6 +39,10 @@ GUIDE_MODELS = {
     "QSG-INKJET-CVT830": {"DCP-T530DW", "DCP-T730DW", "DCP-T830DW", "DCP-T835DW", "MFC-T930DW"},
     "QSG-LASER-CVL2480": {"HL-L2464DW", "DCP-L2605DW", "DCP-L2640DW", "MFC-L2805DW", "MFC-L2885DW"},
 }
+# v2 hybrid uses its own cache file and scope so v1 page vectors are never reused.
+HYBRID_V1_CACHE = "retrieval_embeddings.sqlite3"
+HYBRID_V2_CACHE = "embeddings_v2.sqlite3"
+HYBRID_V2_SCOPE = "pages_v2"
 DOCUMENT_PAGES = {
     "MAN-INKJET-CVT830": 466, "MAN-LASER-CVL2508": 633,
     "QSG-INKJET-CVT830": 7, "QSG-LASER-CVL2480": 2,
@@ -171,10 +175,10 @@ def load_spec_pages(path, modified_ns):
 
 
 @lru_cache(maxsize=1)
-def load_hybrid_pages(index_path, index_modified_ns, cache_path, cache_modified_ns):
+def load_hybrid_pages(index_path, index_modified_ns, cache_path, cache_modified_ns, scope="pages"):
     del cache_modified_ns
     chunks = load_index(index_path, index_modified_ns)["chunks"]
-    return load_page_vectors(cache_path, [chunk["text"] for chunk in chunks])
+    return load_vector_cache(cache_path, [chunk["text"] for chunk in chunks], scope=scope)
 
 
 def index_location():
@@ -189,8 +193,8 @@ def prepare_server():
     require_official_models(settings)
     load_bm25(*index_location())
     retriever = os.environ.get("SA_RETRIEVER") or settings.get("SA_RETRIEVER") or "bm25"
-    if dataset_version() == "v2" and retriever.strip().lower() in {"hybrid", "structured"}:
-        raise ValueError("sa: v2 hybrid/structured indexes are not validated; use bm25 or tfidf")
+    if dataset_version() == "v2" and retriever.strip().lower() == "structured":
+        raise ValueError("sa: the v2 structured index is not validated; use bm25, tfidf, or hybrid")
     if retriever.strip().lower() == "hybrid":
         load_hybrid_pages(*index_location(), *hybrid_cache_location())
     if retriever.strip().lower() == "structured":
@@ -209,23 +213,29 @@ def search_flag(settings, name):
 
 
 def hybrid_cache_location():
-    path = DATA_DIR / ".indexes" / "sa" / "retrieval_embeddings.sqlite3"
+    """Return (cache path, mtime, scope) for the active dataset's page vectors."""
+    if dataset_version() == "v2":
+        path = DATA_DIR / ".indexes" / "sa" / HYBRID_V2_CACHE
+        command, scope = "python -m pipelines.sa.embed_v2 build", HYBRID_V2_SCOPE
+    else:
+        path = DATA_DIR / ".indexes" / "sa" / HYBRID_V1_CACHE
+        command, scope = "python -m pipelines.sa.retrieval_compare", "pages"
     if not path.is_file():
-        raise FileNotFoundError(
-            f"{path} missing. Run python -m pipelines.sa.retrieval_compare first."
-        )
-    return path, path.stat().st_mtime_ns
+        raise FileNotFoundError(f"{path} missing. Run {command} first.")
+    return path, path.stat().st_mtime_ns, scope
 
 
 def search(
     question, *, retriever=None, spec_boost=False, model_filter=True, limit=EVIDENCE_LIMIT,
-    deadline=None, on_embedding_usage=None,
+    deadline=None, on_embedding_usage=None, query_vector=None,
 ):
+    """Rank pages. ``query_vector`` lets offline comparisons reuse a cached
+    question embedding; normal requests leave it None and call the API."""
     if retriever is None:
         retriever = os.environ.get("SA_RETRIEVER") or local_settings().get("SA_RETRIEVER") or "bm25"
     retriever = retriever.strip().lower()
-    if dataset_version() == "v2" and retriever in {"hybrid", "structured"}:
-        raise ValueError("sa: v2 hybrid/structured indexes are not validated; use bm25 or tfidf")
+    if dataset_version() == "v2" and retriever == "structured":
+        raise ValueError("sa: the v2 structured index is not validated; use bm25, tfidf, or hybrid")
     if retriever not in {"tfidf", "bm25", "hybrid", "structured"}:
         raise ValueError("SA_RETRIEVER must be tfidf, bm25, hybrid, or structured")
     if retriever == "tfidf" and spec_boost:
@@ -249,17 +259,19 @@ def search(
         if retriever == "hybrid":
             settings = local_settings()
             require_official_models(settings)
-            api_key = os.environ.get("OPENAI_API_KEY", settings.get("OPENAI_API_KEY", "")).strip()
-            if not api_key:
-                raise HybridError("sa: set OPENAI_API_KEY for hybrid retrieval")
-            if deadline is None:
-                deadline = monotonic() + REQUEST_BUDGET
+            # Load (and validate) the page vectors before spending an API call.
             page_vectors = load_hybrid_pages(path, modified_ns, *hybrid_cache_location())
-            query_vector, embedding_tokens = embed_query(
-                search_query(question), api_key, deadline=deadline,
-            )
-            if on_embedding_usage is not None:
-                on_embedding_usage({"input_tokens": embedding_tokens}, EMBED_MODEL)
+            if query_vector is None:
+                api_key = os.environ.get("OPENAI_API_KEY", settings.get("OPENAI_API_KEY", "")).strip()
+                if not api_key:
+                    raise HybridError("sa: set OPENAI_API_KEY for hybrid retrieval")
+                if deadline is None:
+                    deadline = monotonic() + REQUEST_BUDGET
+                query_vector, embedding_tokens = embed_query(
+                    search_query(question), api_key, deadline=deadline,
+                )
+                if on_embedding_usage is not None:
+                    on_embedding_usage({"input_tokens": embedding_tokens}, EMBED_MODEL)
             ranking = rrf_ranking(ranking, vector_ranking(page_vectors, query_vector))
         if model_filter:
             ranking = model_priority(ranking, models_in(question), page_models)
