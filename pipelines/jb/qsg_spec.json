@@ -1,6 +1,6 @@
 {
   "spec_version": "qsg-spec-1",
-  "status": "draft, awaiting human review (Step Q4)",
+  "status": "reviewed (Step Q4, 2026-11-24)",
   "conventions": {
     "coordinates": "PDF points, pymupdf get_text('blocks') bbox [x0, y0, x1, y1]",
     "block_in_region": "block bbox fully inside region bbox (1pt tolerance); a block that overlaps a region without being inside it is a straddle error",

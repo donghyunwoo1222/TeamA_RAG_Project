@@ -685,5 +685,128 @@ class QuestionModelsTest(unittest.TestCase):
         self.assertEqual(models.resolve_codes("DCP T830 잉크")[0], {"DCP-T830DW"})
 
 
+class QsgTest(unittest.TestCase):
+    """Step Q5 adapter. Steps are kept whole (400 tokens is a warning); the real-PDF tests lift the
+    hard stop qsg.MAX_TOKENS so that they do not depend on it."""
+
+    def test_over_max_tokens_stops_the_build(self):
+        from pipelines.jb import qsg
+
+        with patch.object(qsg, "MAX_TOKENS", 100), self.assertRaisesRegex(qsg.QSGError, "tokens > 100"):
+            qsg.build(qsg.load_spec())
+
+    LETTERS = {c: str(i) for i, c in enumerate("abcdefghijklm", start=1)}
+
+    @staticmethod
+    def doc(steps, ignore=()):
+        return {"document_id": "test_qsg", "ignore": list(ignore), "steps": steps}
+
+    @staticmethod
+    def block(page, bbox, text, bno=0):
+        return {"page": page, "bno": bno, "bbox": bbox, "text": text}
+
+    def test_block_straddling_two_regions_raises(self):
+        from pipelines.jb import qsg
+
+        doc = self.doc([
+            {"step": "1", "title": "a", "regions": [{"page": 1, "bbox": [0, 0, 100, 100]}], "branches": []},
+            {"step": "2", "title": "b", "regions": [{"page": 1, "bbox": [0, 100, 100, 200]}], "branches": []},
+        ])
+        with self.assertRaisesRegex(qsg.QSGError, "straddles"):
+            qsg.assign(doc, [self.block(1, (10, 90, 50, 110), "걸친 블록")])
+
+    def test_block_in_no_region_or_two_steps_raises(self):
+        from pipelines.jb import qsg
+
+        doc = self.doc([
+            {"step": "1", "title": "a", "regions": [{"page": 1, "bbox": [0, 0, 100, 100]}], "branches": []},
+            {"step": "2", "title": "b", "regions": [{"page": 1, "bbox": [0, 0, 100, 100]}], "branches": []},
+        ], ignore=[{"id": "pn", "pattern": "[0-9]"}])
+        with self.assertRaisesRegex(qsg.QSGError, "no region"):
+            qsg.assign(doc, [self.block(2, (10, 10, 20, 20), "다른 쪽")])
+        with self.assertRaisesRegex(qsg.QSGError, "several steps"):
+            qsg.assign(doc, [self.block(1, (10, 10, 20, 20), "겹친 영역")])
+        self.assertEqual(qsg.assign(doc, [self.block(2, (10, 10, 20, 20), "7")]), {"1": [], "2": []})
+
+    def test_block_straddling_two_branches_raises(self):
+        from pipelines.jb import qsg
+
+        doc = self.doc([{"step": "1", "title": "a", "regions": [{"page": 1, "bbox": [0, 0, 100, 200]}],
+                         "branches": [{"branch": "A", "regions": [{"page": 1, "bbox": [0, 0, 100, 100]}]},
+                                      {"branch": "B", "regions": [{"page": 1, "bbox": [0, 100, 100, 200]}]}]}])
+        with self.assertRaisesRegex(qsg.QSGError, "branches"):
+            qsg.assign(doc, [self.block(1, (10, 90, 50, 110), "걸친 블록")])
+
+    def test_inkjet_letters_to_circled_numbers(self):
+        from pipelines.jb import qsg
+
+        for letter, number in self.LETTERS.items():
+            text, refs = qsg.convert_letters(f"{letter} 제목", self.LETTERS, step_head=letter)
+            self.assertEqual(text, chr(0x2460 + int(number) - 1) + " 제목")
+            self.assertEqual(refs, 0)
+        self.assertEqual(qsg.convert_letters("f 단계로 이동합니다.", self.LETTERS), ("⑥단계로 이동합니다.", 1))
+        self.assertEqual(qsg.convert_letters("l 단계로 이동하여", self.LETTERS), ("⑫단계로 이동하여", 1))
+        # a letter that is not a step head (or not before 단계로) stays
+        self.assertEqual(qsg.convert_letters("a 제품", self.LETTERS)[0], "a 제품")
+        self.assertEqual(qsg.convert_letters("Wi-Fi 단계", self.LETTERS)[0], "Wi-Fi 단계")
+
+    def test_supplement_inserts_only_the_icon_and_keeps_original_spaces(self):
+        from pipelines.jb import qsg
+
+        text = "[Set up?]가 표시되면 을 누르 십시오. 2. 또는 을 눌러 [Set up]을 선택"
+        once = qsg.apply_supplement(text, "[Set up?]가 표시되면 을 누르십시오.", "[▼]을 누르십시오")
+        self.assertEqual(once, "[Set up?]가 표시되면 [▼]을 누르 십시오. 2. 또는 을 눌러 [Set up]을 선택")
+        twice = qsg.apply_supplement(once, "2. 또는 을 눌러 [Set up]을", "[▲] 또는 [▼]을 눌러")
+        self.assertIn("2. [▲] 또는 [▼]을 눌러 [Set up]", twice)
+        self.assertEqual(qsg.apply_supplement("> [Wi-Fi 찾기]를", "> [Wi-Fi 찾기]를", "[Wi-Fi] > [Wi-Fi 찾기]"),
+                         "[Wi-Fi] > [Wi-Fi 찾기]를")
+        self.assertIsNone(qsg.apply_supplement("다른 문장", "없는 문장", "[▲]"))
+
+    def test_real_build_letters_and_scope(self):
+        from pipelines.jb import models, qsg
+
+        with patch.object(qsg, "MAX_TOKENS", 10 ** 6):
+            children, parents, _ = qsg.build(qsg.load_spec())
+        inkjet = [c for c in parents if c["document_id"] == "cv_dcpt830dw_kor_qsg_a"]
+        texts = "\n".join(c["text"] for c in inkjet)
+        self.assertIn("⑥단계로", texts)
+        self.assertIn("⑫단계로", texts)
+        self.assertNotRegex(texts, r"(?<![0-9A-Za-z])[a-m] ?단계로")
+        heads = {c["step"]: c["text"].split("\n")[2] for c in inkjet}
+        self.assertTrue(heads["1"].startswith("① "))
+        in_scope = {code for code, attrs in models.load_catalog().items() if attrs["in_scope"]}
+        for record in children + parents:
+            self.assertTrue(record["applicable_models"], record["chunk_id"])
+            self.assertLessEqual(set(record["applicable_models"]), in_scope, record["chunk_id"])
+        # every child points at an existing parent
+        parent_ids = {p["chunk_id"] for p in parents}
+        self.assertTrue(all(c["parent_chunk_id"] in parent_ids for c in children))
+
+    def test_build_twice_is_byte_identical_and_merge_keeps_manual_bytes(self):
+        import hashlib
+        import tempfile
+        from pathlib import Path
+
+        from pipelines.jb import qsg
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(qsg, "MAX_TOKENS", 10 ** 6):
+            tmp = Path(tmp)
+            manual = tmp / "manual.jsonl"
+            manual.write_bytes('{"chunk_id": "MAN#p1#01", "text": "본문"}\n'.encode("utf-8"))
+            outs = []
+            for run in ("r1", "r2"):
+                qsg.main(["--supplement", "on", "--merge", "--out-dir", str(tmp / run),
+                          "--manual-children", str(manual), "--manual-parents", str(manual)])
+                outs.append({p.name: p.read_bytes() for p in sorted((tmp / run).iterdir())})
+            self.assertEqual(outs[0], outs[1])
+            self.assertIn("chunks_Dp_qsg_sup.jsonl", outs[0])
+            want = hashlib.sha256(manual.read_bytes()).hexdigest()
+            for name in ("chunks_Dp_qsg_sup.jsonl", "chunks_B_qsg_sup.jsonl"):
+                merged = outs[0][name]
+                self.assertEqual(hashlib.sha256(merged[:len(manual.read_bytes())]).hexdigest(), want)
+            self.assertEqual(outs[0]["chunks_Dp_qsg_sup.jsonl"][len(manual.read_bytes()):],
+                             outs[0]["chunks_qsg_sup.jsonl"])
+
+
 if __name__ == "__main__":
     unittest.main()
