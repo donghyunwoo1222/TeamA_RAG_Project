@@ -587,14 +587,15 @@ def attribute_sources(question, models):
     return out
 
 
-def catalog_boost(ranked, chunks, sources, mask=None, k_rrf=HYBRID_K_RRF, weight=CATALOG_BOOST_WEIGHT):
+def catalog_boost(ranked, chunks, sources, mask=None, k_rrf=HYBRID_K_RRF, weight=CATALOG_BOOST_WEIGHT, bonus=None):
     """Add the catalog as one more RRF list: every chunk whose page range holds a source page gets
     weight / (k_rrf + 1) on top of its fused score (chunks outside `ranked` enter with that score
-    alone). `mask` (model filter) is respected. Returns a new ranked list; `ranked` unchanged when
+    alone). `bonus` overrides that amount for other score scales (re-ranker scores: 1.0).
+    `mask` (model filter) is respected. Returns a new ranked list; `ranked` unchanged when
     `sources` is empty."""
     if not sources:
         return ranked
-    bonus = weight / (k_rrf + 1)
+    bonus = weight / (k_rrf + 1) if bonus is None else bonus
     scores = dict(ranked)
     for i, chunk in enumerate(chunks):
         if mask is not None and not mask[i]:

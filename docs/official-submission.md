@@ -192,4 +192,6 @@ v1([초기 세팅](initial-setup.md) 4번)에서 바뀌거나 추가된 부분�
 - [ ] `/agent/invoke` 응답에 `usage`(실제 usage 합산)와 `usage.embedding_model` 추가 (11/24 09:00 전)
 - [ ] 캐시를 쓴다면 `cache_hit`을 Boolean으로 보내고, 캐시로 답할 때만 토큰 0
 - [ ] `abstained`를 항상 Boolean으로 명시
+- [x] 추가 문서(QSG) 사용 여부 (QSG 전략 Step Q0, 2026-11-24 확인): **허용**. 빠른 설정 가이드(QSG) 두 파일을 근거로 참조해도 됩니다. → Q8에서 `build_index` 연결과 `check_pdfs` 대상 추가를 진행합니다.
+- [ ] 로컬 Re-ranker(`BAAI/bge-reranker-v2-m3`, cross-encoder) 사용 가능 여부 확인: 4절은 LLM 기반 Reranking을 `gpt-6-luna`로 정하고 Local LLM·Local Embedding을 금지합니다. cross-encoder가 여기에 해당하는지 Portal에 문의한 뒤 검색 C를 검토합니다.
 - [ ] [프로젝트 계획](project-plan.md) 3번의 "생성·임베딩 LLM과 예산 확정" 항목 갱신, [초기 세팅](initial-setup.md) 5번 일정표(11/30 Final 09:00~12:00, 운영 리더보드와 최종 점수 차이) 갱신
