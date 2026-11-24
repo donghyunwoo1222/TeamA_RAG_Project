@@ -38,14 +38,14 @@ MANUALS = {
     "MAN-LASER-CVL2508": "b53fe97856ebb4cf5c7c1a1f0c21893452bd70337363a4e16e4f5b64e0992280",
 }
 QSGS = {
-    "cv_dcpt830dw_kor_qsg_a": "9c48b9b77861f38384c260dc3156bbc616ab35d113d21de8aad74b7b90891c10",
-    "cv_hll2480dw_kor_qsg": "46ae3f930e39901434c11ebaf7dd18d31102f2bff567b783cf2aa074eb1ee43b",
+    "QSG-INKJET-CVT830": "9c48b9b77861f38384c260dc3156bbc616ab35d113d21de8aad74b7b90891c10",
+    "QSG-LASER-CVL2480": "46ae3f930e39901434c11ebaf7dd18d31102f2bff567b783cf2aa074eb1ee43b",
 }
 MANUAL_LABELS = {
     "MAN-INKJET-CVT830": "잉크젯 설명서",
     "MAN-LASER-CVL2508": "레이저 설명서",
-    "cv_dcpt830dw_kor_qsg_a": "잉크젯 빠른 설정 가이드",
-    "cv_hll2480dw_kor_qsg": "레이저 빠른 설정 가이드",
+    "QSG-INKJET-CVT830": "잉크젯 빠른 설정 가이드",
+    "QSG-LASER-CVL2480": "레이저 빠른 설정 가이드",
 }
 MODEL = re.compile(r"\b(?:DCP|MFC|HL)-[A-Z0-9]+\b", re.ASCII | re.I)
 MODEL_GROUP = re.compile(r"((?:DCP|MFC|HL)-[A-Z0-9]+(?:/\s*(?:DCP|MFC|HL)-[A-Z0-9]+)*)")

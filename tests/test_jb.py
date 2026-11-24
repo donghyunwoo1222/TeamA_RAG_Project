@@ -880,7 +880,7 @@ class QsgTest(unittest.TestCase):
 
         with patch.object(qsg, "MAX_TOKENS", 10 ** 6):
             children, parents, _ = qsg.build(qsg.load_spec())
-        inkjet = [c for c in parents if c["document_id"] == "cv_dcpt830dw_kor_qsg_a"]
+        inkjet = [c for c in parents if c["document_id"] == "QSG-INKJET-CVT830"]
         texts = "\n".join(c["text"] for c in inkjet)
         self.assertIn("⑥단계로", texts)
         self.assertIn("⑫단계로", texts)
