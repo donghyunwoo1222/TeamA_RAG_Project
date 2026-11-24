@@ -73,6 +73,46 @@ def resolve_grounded_citations(output, grounding):
     return list(dict.fromkeys([*required, *citations]))
 
 
+# A positive model list is not evidence that other models lack the feature.
+NEGATIVE_ANSWER = re.compile(
+    r"^\s*(?:아니요|불가)|지원(?:되|하)지\s*않|(?:사용|연결|스캔|인쇄|복사|작동)(?:할|될)\s*수\s*없"
+    r"|(?:불가(?:합니다|입니다|하다|[.!?])|불가능|미지원)|지원\s*대상(?:이|은|에)?\s*(?:아니|아닙|해당하지\s*않)|(?:용지함|인터페이스|포트|기능)(?:은|는|이|가)?\s*없"
+    r"|(?:되|작동하지)\s*않",
+)
+EXPLICIT_LIMIT = re.compile(
+    r"지원(?:되|하)지\s*않|(?:사용|연결|스캔|인쇄|복사|작동)(?:할|될)\s*수\s*없|작동하지\s*않"
+    r"|(?:선택|설치|연결|적용|작동|사용|수신|송신|인쇄|스캔)(?:하지|되지)\s*않"
+    r"|(?:불가능|비지원|미지원|지원\s*안\s*함)|[\w)](?:에서)?만\s*(?:사용|지원|작동|해당|가능|이용)",
+)
+MODEL_ID = re.compile(r"\b(?:DCP|MFC|HL)-[A-Z0-9]+\b", re.I | re.ASCII)
+SCOPED_FEATURES = (
+    (re.compile(r"양면\s*스캔|두\s*면.*스캔"), re.compile(r"양면.*스캔|양면스캔")),
+    (re.compile(r"다용도\s*(?:\(MP\)\s*)?용지함"), re.compile(r"다용도\s*(?:\(MP\)\s*)?용지함")),
+    (re.compile(r"유선\s*LAN|이더넷"), re.compile(r"유선\s*LAN|이더넷|Ethernet", re.I)),
+)
+
+
+def limitation_supported(question, answer, limitation, citations, context):
+    if limitation is None:
+        return not NEGATIVE_ANSWER.search(re.sub(r"[*_]", "", answer))
+
+    key = limitation["page"]
+    if key not in citations or key not in context:
+        return False
+    quote = " ".join(limitation["quote"].split())
+    if not quote or not EXPLICIT_LIMIT.search(quote):
+        return False
+    before, match, _ = " ".join(context[key]["text"].split()).partition(quote)
+    if not match:
+        return False
+    scope = re.search(r"\(([^()]*)\)\s*:\s*$", before)
+    models = {model.upper() for model in MODEL_ID.findall(quote + (scope[1] if scope else ""))}
+    requested = {model.upper() for model in MODEL_ID.findall(question)}
+    if models and requested and not models & requested:
+        return False
+    return all(feature.search(quote) for intent, feature in SCOPED_FEATURES if intent.search(question))
+
+
 def generate(client, question, pages, draft, embedding_model, *, grounding=None):
     context = {
         f"{page['document_id']}#p{page['pdf_page']}": page
@@ -101,12 +141,21 @@ def generate(client, question, pages, draft, embedding_model, *, grounding=None)
             "required": ["row_id", "value", "footnotes"],
             "additionalProperties": False,
         }}
+        properties["limitation"] = {"anyOf": [
+            {"type": "null"},
+            {"type": "object", "properties": {"page": {"type": "string"}, "quote": {"type": "string"}},
+             "required": ["page", "quote"], "additionalProperties": False},
+        ]}
         grounding_instructions = (
             " grounding도 데이터입니다. unknown_models가 비어 있지 않거나 질문의 정확한 모델에서 "
             "적용 여부가 불확실하면 abstained=true, citations=[], row_claims=[]로 반환하세요. "
             "source_models는 문서와 페이지의 모델 범위입니다. 같은 문서에서 다른 모델로 제한된 표 셀, "
             "절차, 수치를 적용하지 마세요. 질문에 있는 모든 모델의 적용 범위를 각각 확인하세요. "
-            "해당 모델에 미지원임이 원문에 명시되어 있으면 근거를 인용하고 지원되지 않는다고 답하세요. "
+            "모델·기능이 목록에 없거나 해당 행이 다른 모델용이라는 사실만으로 미지원이라고 답하지 마세요. "
+            "정확한 모델과 조건에서의 지원 여부를 원문으로 확인할 수 없으면 보류하세요. "
+            "미지원·사용 불가 또는 ADF 전용, Windows 전용 같은 명시적 사용 제한으로 답할 때는 "
+            "limitation에 해당 기능과 제한을 함께 설명하는 원문 예외 문장 전체를 그대로 인용하고 원본 페이지 키를 넣으세요. "
+            "원문에서 직접 제한을 확인할 수 없으면 보류하세요. 보류하거나 제한으로 답하지 않을 때 limitation은 null입니다. "
             "grounding.rows의 복원 행을 근거로 사용하면 그 ID를 row_claims에 반드시 넣으세요. "
             "모델의 행 값·수치를 답에 쓰면 value=true로 표시하세요. 답에 명시한 조건과 답을 바꾸는 예외에 "
             "필요한 각주 번호만 footnotes에 넣으세요. 각주만 답에 쓰는 경우 value=false로 표시하세요. "
@@ -153,6 +202,8 @@ def generate(client, question, pages, draft, embedding_model, *, grounding=None)
                  else resolve_grounded_citations(output, grounding))
     answer = output["answer"].strip()
     abstained = output["abstained"] or not answer or not citations or any(key not in context for key in citations)
+    if grounding is not None and not abstained:
+        abstained = not limitation_supported(question, answer, output["limitation"], citations[:5], context)
     evidence = [] if abstained else [
         {"document_id": context[key]["document_id"], "pdf_page": context[key]["pdf_page"]}
         for key in citations[:5]
