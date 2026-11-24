@@ -392,6 +392,121 @@ class JbAnswerTest(unittest.TestCase):
         self.assertTrue(response["answer"].startswith("검색 오류:"))
         self.assertEqual(response["evidence"], [{"document_id": "MAN-INKJET-CVT830", "pdf_page": 10}])
 
+    # ------------------------------------------------------------ stage-4 Step 3: cited evidence
+
+    def test_parse_cited_line(self):
+        answer = "ADF에는 최대 20매를 넣을 수 있습니다."
+        cases = {                                   # text -> (status, numbers, dropped)
+            f"{answer}\n근거: [2][7]": ("ok", [2, 7], []),
+            f"{answer}\n\n근거: [7], [2]  ": ("ok", [7, 2], []),
+            f"{answer}\n**근거:** [3, 1]": ("ok", [3, 1], []),
+            f"{answer}\n근거: [2][2][7][2]": ("ok", [2, 7], []),               # duplicates
+            f"{answer}\n근거: [2][9][0]": ("ok", [2], [9, 0]),                 # out of range dropped
+            f"{answer}\n근거: [9]": ("out_of_range", [], [9]),
+            f"{answer} 근거: [2]": ("ok", [2], []),                            # after the last sentence
+            f"1. 메뉴를 누릅니다.\n2. **[OK]**를 누릅니다. 근거: [4][1]": ("ok", [4, 1], []),
+            f"{answer}\n근거: 2번, 7번": ("malformed", [], []),
+            f"{answer}\n근거: 없음": ("malformed", [], []),
+            answer: ("missing", [], []),
+            f"{answer} 근거: 무선 설정만 나와 있습니다.": ("missing", [], []),     # answer text, kept
+            f"{answer} [1]": ("missing", [], []),                              # no label
+            f"근거: [1]\n{answer}": ("missing", [], []),                       # not at the end
+        }
+        for text, (status, numbers, dropped) in cases.items():
+            with self.subTest(text=text):
+                rest, info = jb.parse_cited(text, 8)
+                self.assertEqual((info["status"], info["numbers"], info["dropped"]), (status, numbers, dropped))
+                if status in ("missing", "malformed"):
+                    self.assertEqual(rest, text.strip())                      # answer untouched
+                    self.assertEqual(info["line"] is None, status == "missing")
+                else:
+                    self.assertTrue(info["line"].lstrip("*").startswith("근거"))
+                    self.assertNotIn("근거", rest)                            # the citation never reaches the answer
+                    self.assertTrue(rest.endswith(("있습니다.", "누릅니다.")), rest)
+
+    def test_cited_evidence_order_and_limit(self):
+        evidence = [{"document_id": "D", "pdf_page": p, "parent_chunk_id": f"D#{p}"} for p in (10, 20, 30, 40, 50)]
+        llm = evidence + [{"document_id": "D", "pdf_page": p, "parent_chunk_id": f"D#{p}"} for p in (60, 70, 80)]
+        llm.insert(6, {"document_id": "D", "pdf_page": 69, "parent_chunk_id": "D#69", "_record": {},
+                       "neighbor_of": "D#70"})               # attached neighbor = [7], right before [8] (p70)
+        pages = lambda items: [e["pdf_page"] for e in items]                  # noqa: E731
+        self.assertEqual(pages(jb.cited_evidence(evidence, llm, [7, 2])), [69, 20, 10, 30, 40])
+        self.assertEqual(pages(jb.cited_evidence(evidence, llm, [8, 9, 7])), [70, 80, 69, 10, 20])
+        self.assertNotIn("_record", jb.cited_evidence(evidence, llm, [7])[0])
+        self.assertEqual(pages(jb.cited_evidence(evidence, llm, [6, 7, 8, 9, 10, 1])), [60, 69, 70, 80, 10])
+        self.assertEqual(pages(jb.cited_evidence(evidence, llm, [])), [10, 20, 30, 40, 50])
+        same_page = [{"document_id": "D", "pdf_page": 30, "parent_chunk_id": "D#30b"}]
+        self.assertEqual(pages(jb.cited_evidence(evidence, same_page, [1])), [30, 10, 20, 40, 50])  # page dedup
+
+    def cite_result(self):
+        parents = [parent(f"A#p{p}#01", p, f"절 {p}") for p in (10, 20, 30, 40, 50, 60, 70, 80)]
+        return fake_result(FakeIndex(parents), [(i, 0.05 - i * 0.001) for i in range(len(parents))])
+
+    def test_cited_first_answer(self):
+        llm = FakeLLM("ADF 최대 20매입니다.\n근거: [8][2]", 900, 30)
+        with patch.object(jb, "NEIGHBOR", {"enabled": False}), \
+                patch.dict(jb.DEFAULTS, {"evidence_order": "cited_first"}):
+            response = self.run_answer(self.cite_result(), generation=True, llm=llm)
+        self.assertEqual(response["answer"], "ADF 최대 20매입니다.")
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [80, 20, 10, 30, 40])
+        self.assert_usage(response, 900, 30)
+        system, user = (m["content"] for m in llm.calls[0][0])
+        from pipelines.jb import generate as gen
+
+        self.assertIn(gen.PROMPT_RULE5_CITE, system)
+        self.assertNotIn("근거 번호나 쪽 번호는 답에 적지 않아도", system)
+        self.assertIn("[1] 문서 MAN-INKJET-CVT830", user)
+        self.assertIn("[8] 문서 MAN-INKJET-CVT830", user)
+        log = self.logged[0]
+        self.assertEqual(log["generation"]["cited"]["numbers"], [8, 2])
+        self.assertEqual(log["generation"]["cited"]["parents"], ["A#p80#01", "A#p20#01"])
+        self.assertTrue(log["evidence_order"]["applied"])
+        self.assertEqual(log["answer"], "ADF 최대 20매입니다.")
+
+        # no / malformed line: retrieval order, answer as written
+        for text, answer in (("ADF 최대 20매입니다.", "ADF 최대 20매입니다."),
+                             ("ADF 최대 20매입니다.\n근거: 8번", "ADF 최대 20매입니다.\n근거: 8번")):
+            with patch.object(jb, "NEIGHBOR", {"enabled": False}), \
+                    patch.dict(jb.DEFAULTS, {"evidence_order": "cited_first"}):
+                response = self.run_answer(self.cite_result(), generation=True, llm=FakeLLM(text))
+            self.assertEqual(response["answer"], answer)
+            self.assertEqual([e["pdf_page"] for e in response["evidence"]], [10, 20, 30, 40, 50])
+            self.assertFalse(self.logged[0]["evidence_order"]["applied"])
+
+    def test_retrieval_order_keeps_prompt_and_answer(self):
+        self.assertEqual(jb.DEFAULTS["evidence_order"], "retrieval")           # off by default
+        llm = FakeLLM("ADF 최대 20매입니다.\n근거: [8]")
+        with patch.object(jb, "NEIGHBOR", {"enabled": False}):
+            response = self.run_answer(self.cite_result(), generation=True, llm=llm)
+        system, user = (m["content"] for m in llm.calls[0][0])
+        from pipelines.jb import generate as gen
+
+        self.assertEqual(system, gen.answer_prompt(jb.ANSWER_PROMPT, jb.PROMPT_VERSION))
+        self.assertIn("[근거 8] 문서", user)
+        self.assertEqual(response["answer"], "ADF 최대 20매입니다.\n근거: [8]")   # not parsed when off
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [10, 20, 30, 40, 50])
+        self.assertNotIn("cited", self.logged[0]["generation"])
+        self.assertNotIn("evidence_order", self.logged[0])
+
+    def test_cited_first_ignored_on_abstention(self):
+        with patch.object(jb, "NEIGHBOR", {"enabled": False}), \
+                patch.dict(jb.DEFAULTS, {"evidence_order": "cited_first"}):
+            for text in ("[NO_ANSWER]\n근거: [3]", "설명서에서 확인되지 않습니다.\n근거: [3]"):
+                response = self.run_answer(self.cite_result(), generation=True, llm=FakeLLM(text, 900, 5))
+                self.assertTrue(response["abstained"], text)
+                self.assertEqual(response["evidence"], [])
+                self.assertEqual(response["answer"], jb.ABSTAIN_TEXT)
+                self.assertFalse(self.logged[0]["generation"]["marker_with_text"])   # the line is not text
+                self.assertNotIn("evidence_order", self.logged[0])
+            low = fake_result(self.cite_result()["index"], [(0, 0.05)], signal=jb.ABSTAIN_THRESHOLD - 0.01)
+            response = self.run_answer(low, generation=True)             # score abstention: no LLM call
+            self.assertTrue(response["abstained"])
+            self.assertEqual(response["evidence"], [])
+
+    def test_evidence_order_is_checked(self):
+        with patch.dict(jb.DEFAULTS, {"evidence_order": "cited"}), self.assertRaises(ValueError):
+            jb.check_defaults()
+
 
 class MergePageTablesTest(unittest.TestCase):
     """parse.py --merge-page-tables: rules for a table continued on the next page."""

@@ -20,6 +20,7 @@
 !/artifacts/stage1_review.md
 !/artifacts/stage4_eval.py
 !/artifacts/stage4_abstain.py
+!/artifacts/stage4_cited_evidence.py
 !/artifacts/stage4_*.md
 /.venv/
 __pycache__/
