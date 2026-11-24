@@ -1,8 +1,8 @@
-# jb 파이프라인: 4단계 답변 생성·거절·최적화·생성 모델 비교 (WorkPlace 작업)
+# jb 파이프라인: 4단계 답변 생성·거절·최적화 (WorkPlace 작업)
 
 2026-11-24 · 브랜치 `jb/pipeline-dev` · 선행 문서: [jb 3단계](jb-stage3-retrieval-tasks.md), [jb 사전 테스트·첫 제출](jb-preflight-tasks.md), [jb 쪽 넘김 보완](jb-page-continuation-tasks.md)
 
-4단계는 검색 근거로 `gpt-6-luna` 답변을 만들고, 거절·근거 구성·속도를 다듬어 정답 점수(70%)와 근거 점수(30%)를 올리는 단계입니다. 프로젝트 필수 구현 중 "최적화 1개 이상"(4번)과 "생성 모델 2개 이상 비교"(5번)도 이 단계에서 끝냅니다. 각 Step의 `text` 블록을 그대로 WorkPlace 작업 프롬프트로 씁니다.
+4단계는 검색 근거로 `gpt-6-luna` 답변을 만들고, 거절·근거 구성·속도를 다듬어 정답 점수(70%)와 근거 점수(30%)를 올리는 단계입니다. 프로젝트 필수 구현 중 "최적화 1개 이상"(4번)도 이 단계에서 끝냅니다. 모델은 공식 규칙대로 생성 `gpt-6-luna`, 임베딩 `text-embedding-3-small` 하나씩만 씁니다. 각 Step의 `text` 블록을 그대로 WorkPlace 작업 프롬프트로 씁니다.
 
 ## 1. 현재 상태와 범위
 
@@ -20,10 +20,10 @@
 
 | 문항 | 문제 | 다룰 Step |
 | --- | --- | --- |
-| D1-03 | 설명서에 없는 사양(인쇄 속도)을 물었는데 "확인되지 않습니다"라고 문장으로만 답하고 `abstained=false`. 프롬프트 규칙 3이 `[NO_ANSWER]`를 출시일·가격 같은 질문 유형으로만 제한함 | Step 2 |
+| D1-03 | 설명서에 없는 사양(인쇄 속도)을 물었는데 "확인되지 않습니다"라고 문장으로만 답하고 `abstained=false`. 프롬프트 규칙 3이 `[NO_ANSWER]`를 출시일·가격 같은 질문 유형으로만 제한함. 결정: 거절로 처리 | Step 2 |
 | D1-07, D1-30 | 답은 맞게 바뀌었지만, 답의 근거 쪽(I458, L625)이 응답 evidence 5개에 없음. 그 부모가 LLM 입력에서는 7~8위였기 때문 | Step 3 |
 | D1-05, D1-10 | 같은 설정으로 다시 실행해도 답이 바뀜(LLM 비결정성) | Step 1(반복 실행 측정) |
-| grid54 E07·Q08·T11·T14 | 사양 수치·모델 구분 질문을 상위 5개에서 놓침 | Step 5, Step 7 |
+| grid54 E07·Q08·T11·T14 | 사양 수치·모델 구분 질문을 상위 5개에서 놓침 | Step 5, Step 6 |
 
 ### 할 것
 
@@ -32,16 +32,16 @@
 3. LLM이 인용한 부모를 응답 evidence 앞으로 올리기
 4. 최적화 ①: 같은 질문 캐시(답변·질문 임베딩), 적용 전후 측정
 5. 최적화 ②: 쿼리 리라이트(`gpt-6-luna`), 적용 전후 측정
-6. 생성 모델 2개 비교(오프라인 전용)
-7. (선택) LLM 리랭킹(`gpt-6-luna`)
-8. 비교와 기본값 결정, 제출 준비
-9. 완료 검토
+6. (선택) LLM 리랭킹(`gpt-6-luna`)
+7. 비교와 기본값 결정, 제출 준비
+8. 완료 검토
 
 ### 하지 않음
 
 | 항목 | 이유 |
 | --- | --- |
-| 다른 임베딩 모델 비교(text-embedding-3-large 등) | 공식 평가에서 `text-embedding-3-small` 외 임베딩은 금지. 3단계에서 OpenAI·Gemini·KURE-v1 3종 비교를 이미 남김 |
+| 생성 모델 비교 | 팀 결정(11/24): 공식 규칙상 생성은 `gpt-6-luna` 하나만 쓸 수 있어 다른 생성 모델과의 비교는 하지 않음. 프로젝트 계획 필수 구현 5번(배점 5점)은 발표 자료에 이 이유를 적어 대응 |
+| 다른 임베딩 모델 비교(text-embedding-3-large 등) | 팀 결정(11/24): 임베딩은 `text-embedding-3-small` 하나만 씀. 공식 평가에서도 다른 임베딩은 금지. 3단계에서 OpenAI·Gemini·KURE-v1 3종 비교를 이미 남김 |
 | 파서·청킹 재비교 | 2단계와 쪽 넘김 작업에서 확정 |
 | Supabase pgvector 등 DB 이전 | 11/26~27 일정(목적에 맞는 비교 DB 1종)에서 따로 함 |
 | Streamlit UI | 11/26~27 일정 |
@@ -50,11 +50,11 @@
 
 - 수정은 `pipelines/jb/`와 `tests/test_jb.py` 안에서만 합니다. `main.py`와 다른 파이프라인 폴더는 바꾸지 않습니다.
 - 실행은 `.venv/Scripts/python.exe`로 합니다. 패키지 설치와 git commit/push는 WorkPlace에서 할 수 없으므로, 필요하면 "사람이 할 일"로 적습니다.
-- API 키는 루트 `.env`(`OPENAI_API_KEY`, `GEMINI_API_KEY`)에서 읽고, 키 값을 출력·로그·파일에 쓰지 않습니다.
-- **공식 모델 규칙** ([official-submission.md](official-submission.md) 5절): 질문 처리 중 모든 생성형 LLM 호출(쿼리 리라이트, 답변 생성, LLM 리랭킹, 검증)은 `gpt-6-luna`, 임베딩은 `text-embedding-3-small`만 씁니다. 다른 생성 모델은 Step 6의 오프라인 비교 스크립트에서만 부르고, `answer()`·`--serve` 경로에서는 import하지도 않습니다.
+- API 키는 루트 `.env`의 `OPENAI_API_KEY`에서 읽고, 키 값을 출력·로그·파일에 쓰지 않습니다.
+- **공식 모델 규칙** ([official-submission.md](official-submission.md) 5절): 질문 처리 중 모든 생성형 LLM 호출(쿼리 리라이트, 답변 생성, LLM 리랭킹, 검증)은 `gpt-6-luna`, 임베딩은 `text-embedding-3-small`만 씁니다. Step 1의 자동 채점도 `gpt-6-luna`로 합니다.
 - **상태 공유 금지**: 문항 사이에 상태를 공유하지 않습니다. 허용되는 것은 같은 질문의 캐시뿐입니다(Step 4).
-- **새 기능은 옵션으로**: 새 동작은 `DEFAULTS`의 옵션으로 추가하고 기본값은 켜지 않습니다. 기본값을 바꾸는 것은 Step 8에서 비교 결과를 보고 정합니다.
-- **Git 예외**: 루트 `.gitignore`가 `pipelines/*/artifacts/*`를 무시합니다. 올려야 할 새 스크립트·요약 md(`stage4_eval.py`, `compare_generation.py`, `stage4_*.md`)는 `pipelines/jb/.gitignore`에 예외 줄을 추가합니다. 실행 결과 JSONL과 캐시는 `data/` 아래에 두어 무시되게 합니다.
+- **새 기능은 옵션으로**: 새 동작은 `DEFAULTS`의 옵션으로 추가하고 기본값은 켜지 않습니다. 기본값을 바꾸는 것은 Step 7에서 비교 결과를 보고 정합니다.
+- **Git 예외**: 루트 `.gitignore`가 `pipelines/*/artifacts/*`를 무시합니다. 올려야 할 새 스크립트·요약 md(`stage4_eval.py`, `stage4_*.md`)는 `pipelines/jb/.gitignore`에 예외 줄을 추가합니다. 실행 결과 JSONL과 캐시는 `data/` 아래에 두어 무시되게 합니다.
 - **제출 서버 보호**: 8001 제출 서버가 쓰는 `data/.indexes/jb/`를 덮어쓰지 않습니다. 이번 단계는 색인을 다시 만들 필요가 없습니다.
 - **비결정성**: LLM이 들어간 비교는 구성마다 최소 2회 실행하고, 평균과 "실행마다 판정이 바뀐 문항 수"를 함께 적습니다. 한 번 실행한 차이로 채택하지 않습니다.
 - **비공개 문항**: `eval/2026-11-23-day1-baseline.jsonl` 문항의 문장은 산출물 md에 옮기지 않고 `id`로만 적습니다.
@@ -69,24 +69,23 @@
 ## 3. 사람이 먼저 할 일
 
 - [ ] `1740ace`까지 main에 합치고, 8001 서버를 재시작한 뒤 Preflight를 다시 실행합니다. 이렇게 해야 4단계 비교의 기준선이 제출 서버와 같아집니다.
-- [ ] Step 6에서 비교할 두 번째 생성 모델을 정합니다. `.env`에 키가 있는 Gemini 생성 모델 1종이 후보이고, 모델 ID를 Step 6 프롬프트에 적어 넣습니다. 비교 비용은 질문셋 91문항 × 2회 정도입니다.
-- [ ] Step 2의 D1-03 처리 방향을 정합니다. "설명서에 그 값이 없음"을 거절(`abstained=true`)로 볼지, 안내 문장으로 둘지 정해야 합니다. 1일차 정답 기준을 다시 보고 결정합니다.
+- [x] D1-03 처리 방향: 설명서에 질문한 값이 없으면 거절(`abstained=true`)로 처리합니다 (11/24 결정, Step 2에 반영).
+- [x] 모델: 생성 `gpt-6-luna`, 임베딩 `text-embedding-3-small` 하나씩만 쓰고 모델 간 비교는 하지 않습니다 (11/24 결정).
 
 ## 4. Step 목록
 
 | Step | 제목 | 실행 한도 | 선행 | 결과물 |
 | --- | --- | --- | --- | --- |
 | 1 | 평가 하네스: 자동 채점과 반복 실행 | 긴 작업 | 없음 | `artifacts/stage4_eval.py`, `stage4_baseline.md` |
-| 2 | 거절 정책과 임계값 | 긴 작업 | 1, 사람 결정 | `generate.py` 프롬프트 v3, `stage4_abstain.md` |
+| 2 | 거절 정책과 임계값 | 긴 작업 | 1 | `generate.py` 프롬프트 v3, `stage4_abstain.md` |
 | 3 | 인용 부모를 evidence로 올리기 | 긴 작업 | 2 | `__init__.py` 옵션, 테스트, `stage4_cited_evidence.md` |
 | 4 | 최적화 ①: 같은 질문 캐시 | 짧은 작업 | 1 (2·3과 동시 가능) | `cache.py`, `stage4_cache.md` |
 | 5 | 최적화 ②: 쿼리 리라이트 | 긴 작업 | 3 | `rewrite.py`, `stage4_rewrite.md` |
-| 6 | 생성 모델 2개 비교 (오프라인) | 긴 작업 | 3, 사람 결정 | `artifacts/compare_generation.py`, `stage4_generation_models.md` |
-| 7 | (선택) LLM 리랭킹 | 긴 작업 | 5 | `__init__.py` 옵션, `stage4_llm_rerank.md` |
-| 8 | 비교와 기본값 결정, 제출 준비 | 긴 작업 | 2~6 (7은 했으면) | `stage4_summary.md`, README |
-| 9 | 완료 검토 | 짧은 작업 | 8 | `stage4_review.md` |
+| 6 | (선택) LLM 리랭킹 | 긴 작업 | 5 | `__init__.py` 옵션, `stage4_llm_rerank.md` |
+| 7 | 비교와 기본값 결정, 제출 준비 | 긴 작업 | 2~5 (6은 했으면) | `stage4_summary.md`, README |
+| 8 | 완료 검토 | 짧은 작업 | 7 | `stage4_review.md` |
 
-Step 2·3·5·7은 모두 `__init__.py`와 `generate.py`의 같은 경로를 바꾸므로 차례대로 합니다. Step 4는 다른 파일(`cache.py`)을 쓰고 `answer()` 앞뒤에만 붙기 때문에 2·3과 같은 시간에 해도 됩니다. 단, `__init__.py`를 함께 고치므로 같은 작업 공간에서 동시에 돌리지는 않습니다.
+Step 2·3·5·6은 모두 `__init__.py`와 `generate.py`의 같은 경로를 바꾸므로 차례대로 합니다. Step 4는 다른 파일(`cache.py`)을 쓰고 `answer()` 앞뒤에만 붙기 때문에 2·3과 같은 시간에 해도 됩니다. 단, `__init__.py`를 함께 고치므로 같은 작업 공간에서 동시에 돌리지는 않습니다.
 
 ### 4단계 - Step 1. 평가 하네스: 자동 채점과 반복 실행
 
@@ -121,18 +120,18 @@ LLM 거절([NO_ANSWER])과 점수 거절(rrf_top1 임계값)을 함께 보고 jb
 
 [배경]
 - 지금 프롬프트(generate.py PROMPT_RULES_V2, __init__.py ANSWER_PROMPT)는 [NO_ANSWER]를 "설명서 범위 밖 질문 유형(출시일, 가격 등)"으로 제한합니다. 그래서 설명서에 그 값이 없는 사양 질문(D1-03)에는 "확인되지 않습니다"라는 문장만 쓰고 abstained=false가 됩니다.
-- 사람 결정: <여기에 D1-03 처리 방향을 적음: 거절로 처리 / 안내 문장 유지>
+- 사람 결정(11/24): 설명서에 질문한 값·절차가 없으면 거절(abstained=true)로 처리합니다. D1-03처럼 근거에 "다른 곳을 보라"는 안내만 있는 경우도 거절입니다.
 - 답할 수 있는 질문을 거절하면 오답입니다. 거절을 넓힐수록 이 위험이 커지므로 혼동표로 판단합니다.
 
 [할 일]
 1. 현황: Step 1 기준선 실행 로그에서, 답 있음/없음 문항별로 점수 거절·모델 거절·LLM 거절·"확인되지 않습니다"류 문장 답변(거절 아님)을 분류한 표를 만듭니다.
-2. 프롬프트 v3를 PROMPT_VERSIONS에 추가합니다(v2는 그대로 둠). 사람 결정에 맞게 [NO_ANSWER] 조건을 고칩니다. 예: "근거 어디에도 질문한 값·절차가 없고, 근거에 다른 곳을 보라는 안내만 있으면 [NO_ANSWER]". 근거에 값이 일부라도 있으면 답하도록 하는 문장을 함께 둡니다.
+2. 프롬프트 v3를 PROMPT_VERSIONS에 추가합니다(v2는 그대로 둠). 위 결정대로 [NO_ANSWER]를 질문 유형(출시일·가격 등)에 한정하지 않도록 조건을 고칩니다. 예: "근거 어디에도 질문한 값·절차가 없고, 근거에 다른 곳을 보라는 안내만 있으면 [NO_ANSWER]". 근거에 값이 일부라도 있으면 답하도록 하는 문장을 함께 둡니다.
 3. 선택 옵션: 답변 문장이 "확인되지 않습니다/찾을 수 없습니다"류로만 이루어졌을 때 abstained=true로 바꾸는 후처리(DEFAULTS["abstain"]["text_rule"], 기본 off). 문장 패턴은 테스트로 고정합니다.
 4. 비교(세 질문셋 × 2회): v2 / v3 / v3+후처리. 각 구성에서 rrf_top1 임계값을 0(끔), 0.0261, 그리고 혼동표가 가장 좋은 값으로 바꿔 봅니다. 임계값 탐색은 retrieval 로그의 rrf_top1을 재사용하고 LLM을 다시 부르지 않아도 됩니다.
 5. 채택 기준: 답 있음 문항의 부당 거절이 늘지 않으면서 답 없음 문항의 거절이 늘어나는 구성. 부당 거절이 1건이라도 늘면 그 문항 id와 원인을 적고 사람 판단으로 넘깁니다.
 6. 테스트: v3 프롬프트에 새 규칙이 들어가는지, 후처리 패턴(거절/거절 아님 예문 각 3개 이상).
 
-[완료 기준] pipelines/jb/artifacts/stage4_abstain.md에 현황 분류표, 구성별 혼동표와 Answer Accuracy, 임계값별 부당 거절 수, 추천 구성과 이유를 적어 주세요. DEFAULTS 기본값은 바꾸지 않습니다(Step 8에서 정함).
+[완료 기준] pipelines/jb/artifacts/stage4_abstain.md에 현황 분류표, 구성별 혼동표와 Answer Accuracy, 임계값별 부당 거절 수, 추천 구성과 이유를 적어 주세요. DEFAULTS 기본값은 바꾸지 않습니다(Step 7에서 정함).
 ```
 
 ### 4단계 - Step 3. 인용 부모를 evidence로 올리기
@@ -200,32 +199,7 @@ gpt-6-luna 쿼리 리라이트를 옵션으로 추가하고 검색·답변 효�
 [완료 기준] pipelines/jb/artifacts/stage4_rewrite.md에 전후 비교표, 문항별로 좋아진 것·나빠진 것(id만), 비용·지연 증가, 추천 여부와 이유를 적어 주세요. tests/ unittest가 모두 통과해야 합니다.
 ```
 
-### 4단계 - Step 6. 생성 모델 2개 비교 (오프라인)
-
-실행 한도: 긴 작업
-
-```text
-같은 검색 결과와 같은 프롬프트로 생성 모델 2개의 정확도·시간·비용을 비교해 주세요. 프로젝트 필수 구현 "생성 모델 2개 이상 비교"에 해당합니다. 공통 조건은 docs/jb-stage4-generation-tasks.md 2절을 따릅니다.
-
-[중요: 공식 규칙]
-공식 평가에서는 gpt-6-luna만 쓸 수 있고 여러 생성 모델을 섞어 쓰는 것도 금지입니다. 그래서 이 비교는 오프라인 보고서용입니다.
-- 두 번째 모델 호출 코드는 pipelines/jb/artifacts/compare_generation.py 안에만 둡니다.
-- pipelines/jb/__init__.py, generate.py, main.py에서 이 파일을 import하지 않습니다. 테스트로 확인합니다.
-- 제출 구성은 gpt-6-luna 그대로입니다.
-
-[비교 모델] gpt-6-luna(reasoning low), gpt-6-luna(reasoning medium), <사람이 정한 두 번째 생성 모델 ID>
-
-[할 일]
-1. 검색 고정: 세 질문셋을 현재 기본 구성으로 한 번 검색해, 질문마다 LLM에 넘기는 메시지(시스템 프롬프트 + 근거 8개 + 질문)를 data/.eval/stage4/generation_inputs.jsonl에 저장합니다. 모든 모델이 이 파일을 그대로 입력으로 씁니다.
-2. 모델마다 2회 생성합니다. [NO_ANSWER] 처리, 근거 번호 줄(Step 3) 처리는 jb와 같은 함수로 합니다.
-3. 채점은 Step 1의 자동 채점(gpt-6-luna 판정)을 쓰고, 모델 이름은 채점기에 넘기지 않습니다.
-4. 지표: Answer Accuracy, 거절 혼동표, 지시 위반 수(근거에 없는 값, 형식 위반, 번호 줄 누락), P50·P95 생성 시간, 질문당 입력·출력 토큰, 공개 단가 기준 예상 비용(단가와 확인 날짜 명시), 반복 실행 간 판정 변화 수.
-5. 오답 유형을 모델별로 5개씩 골라 비교합니다(id와 한 줄 설명만).
-
-[완료 기준] pipelines/jb/artifacts/stage4_generation_models.md에 비교표, 오답 유형, "제출은 gpt-6-luna로 고정" 이유와 reasoning low/medium 중 추천을 적어 주세요.
-```
-
-### 4단계 - Step 7. (선택) LLM 리랭킹
+### 4단계 - Step 6. (선택) LLM 리랭킹
 
 실행 한도: 긴 작업
 
@@ -242,36 +216,36 @@ gpt-6-luna로 Hybrid 후보를 다시 정렬하는 검색 C′를 옵션으로 �
 [완료 기준] pipelines/jb/artifacts/stage4_llm_rerank.md에 비교표와 추천 여부를 적어 주세요. tests/ unittest가 모두 통과해야 합니다.
 ```
 
-### 4단계 - Step 8. 비교와 기본값 결정, 제출 준비
+### 4단계 - Step 7. 비교와 기본값 결정, 제출 준비
 
 실행 한도: 긴 작업
 
 ```text
-4단계 Step 2~7 결과로 jb 기본 구성을 정하고 제출 준비를 해 주세요. 수정은 pipelines/jb/와 tests/test_jb.py 안에서만 합니다. 공통 조건은 docs/jb-stage4-generation-tasks.md 2절을 따릅니다.
+4단계 Step 2~6 결과로 jb 기본 구성을 정하고 제출 준비를 해 주세요. 수정은 pipelines/jb/와 tests/test_jb.py 안에서만 합니다. 공통 조건은 docs/jb-stage4-generation-tasks.md 2절을 따릅니다.
 
 [할 일]
 1. 후보 구성을 4개 이하로 추립니다(예: 기준선 / 거절 v3 / + cited_first / + 리라이트). 세 질문셋 × 3회로 다시 실행해 대회 점수 추정, Answer Accuracy, Evidence@5, 거절 혼동표, P95, 질문당 토큰·비용을 비교합니다.
 2. 채택 규칙: 대회 점수 추정 평균이 기준선보다 높고, 부당 거절이 늘지 않고, P95가 30초 이하이며, 형식 오류가 0인 구성 중 점수가 가장 높은 것. 차이가 반복 실행 편차보다 작으면 단순한 구성을 고릅니다.
 3. 채택 구성으로 DEFAULTS 기본값을 바꾸고, __init__.py 맨 위 DEFAULTS 주석에 결정 근거(산출물 파일 이름)를 적습니다. check_defaults()가 통과해야 합니다.
 4. pipelines/jb/artifacts/preflight_check.py로 공통 10문항 형식 검사(usage 포함)를 통과하는지 확인합니다.
-5. pipelines/jb/README.md에 4단계 구성, stage4_eval.py 사용법, 캐시 위치와 지우는 방법, 오프라인 비교 스크립트는 제출 경로에 쓰지 않는다는 설명을 추가합니다.
+5. pipelines/jb/README.md에 4단계 구성, stage4_eval.py 사용법, 캐시 위치와 지우는 방법, 자동 채점(stage4_eval.py)은 평가용이라 제출 경로(answer()·--serve)에서 부르지 않는다는 설명을 추가합니다.
 
 [완료 기준] pipelines/jb/artifacts/stage4_summary.md에 다음을 적어 주세요.
 - 최종 비교표와 채택 구성, 이유
-- 필수 구현 대응표: 최적화(캐싱·리라이트 전후), 생성 모델 비교, 근거 기반 답변·거절 구분
+- 필수 구현 대응표: 최적화(캐싱·리라이트 전후), 근거 기반 답변·거절 구분, 생성·임베딩 모델을 하나씩만 쓰고 모델 비교를 하지 않은 이유(공식 규칙)
 - 남은 오답 유형과 5단계(11/26~27 실패 유형 개선)로 넘길 사항
 - preflight_check 결과
 ```
 
-### 4단계 - Step 9. 완료 검토
+### 4단계 - Step 8. 완료 검토
 
 실행 한도: 짧은 작업
 
 ```text
-4단계 작업(docs/jb-stage4-generation-tasks.md Step 1~8)이 완료 기준대로 끝났는지 검토하고, 결과를 pipelines/jb/artifacts/stage4_review.md에 정리해 주세요. 검토만 하고 기존 산출물은 고치지 않습니다. 재실행 결과는 pipelines/jb/artifacts/review4/ 아래에 씁니다.
+4단계 작업(docs/jb-stage4-generation-tasks.md Step 1~7)이 완료 기준대로 끝났는지 검토하고, 결과를 pipelines/jb/artifacts/stage4_review.md에 정리해 주세요. 검토만 하고 기존 산출물은 고치지 않습니다. 재실행 결과는 pipelines/jb/artifacts/review4/ 아래에 씁니다.
 
 [확인]
-- 공식 모델 규칙: answer()·--serve 경로의 LLM 호출이 모두 gpt-6-luna인지(코드 검색과 로그), compare_generation.py가 제출 경로에서 import되지 않는지, usage 토큰 합계가 리라이트·리랭킹·답변 호출을 모두 포함하는지
+- 공식 모델 규칙: answer()·--serve 경로의 LLM 호출이 모두 gpt-6-luna인지(코드 검색과 로그), usage 토큰 합계가 리라이트·리랭킹·답변 호출을 모두 포함하는지
 - 캐시: 키가 같은 질문에만 맞는지, index_run_id·설정 변경 시 무효화되는지, 캐시 히트 응답의 usage 형식
 - stage4_summary.md 수치와 채택 구성으로 재실행한 결과(세 질문셋 1회)가 반복 편차 안에서 일치하는지
 - 자동 채점과 사람 판정 일치표(Step 1)
@@ -288,12 +262,12 @@ gpt-6-luna로 Hybrid 후보를 다시 정렬하는 검색 C′를 옵션으로 �
 | 11/24(화) 오후 | 사람 준비, Step 1 | 평가 하네스가 모든 비교의 기준 |
 | 11/24(화) 저녁 | Step 2, Step 4 (동시 가능) | Step 2 결과가 좋으면 11/25 첫 제출에 반영 검토 |
 | 11/25(수) 오전 | Step 3 | 거절 v3 + cited_first로 그날 제출 후보 |
-| 11/25(수) 오후 | Step 5, Step 6 | Step 6은 오프라인이라 제출과 무관 |
-| 11/25(수) 저녁 | (Step 7), Step 8, Step 9 | 다음 날 제출 구성 확정 |
+| 11/25(수) 오후 | Step 5, (Step 6) | Step 6은 선택 |
+| 11/25(수) 저녁 | Step 7, Step 8 | 다음 날 제출 구성 확정 |
 
-정규 제출은 하루 2회입니다. 각 Step의 결과가 기준선보다 확실히 좋을 때만(Step 8 채택 규칙과 같은 기준) 중간 제출합니다.
+정규 제출은 하루 2회입니다. 각 Step의 결과가 기준선보다 확실히 좋을 때만(Step 7 채택 규칙과 같은 기준) 중간 제출합니다.
 
-## 6. 사람이 할 일 (Step 8 이후)
+## 6. 사람이 할 일 (Step 7 이후)
 
 - [ ] 결과를 확인하고 커밋·push, main PR
 - [ ] 8001 제출 서버를 재시작하고 Preflight를 다시 실행 (코드 SHA가 바뀜. 색인은 그대로)
