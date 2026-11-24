@@ -37,7 +37,16 @@ MANUALS = {
     "MAN-INKJET-CVT830": "8887de50224f50958ce4652873feb1761904176854e3f70517e6710a9d401287",
     "MAN-LASER-CVL2508": "b53fe97856ebb4cf5c7c1a1f0c21893452bd70337363a4e16e4f5b64e0992280",
 }
-MANUAL_LABELS = {"MAN-INKJET-CVT830": "잉크젯 설명서", "MAN-LASER-CVL2508": "레이저 설명서"}
+QSGS = {
+    "cv_dcpt830dw_kor_qsg_a": "9c48b9b77861f38384c260dc3156bbc616ab35d113d21de8aad74b7b90891c10",
+    "cv_hll2480dw_kor_qsg": "46ae3f930e39901434c11ebaf7dd18d31102f2bff567b783cf2aa074eb1ee43b",
+}
+MANUAL_LABELS = {
+    "MAN-INKJET-CVT830": "잉크젯 설명서",
+    "MAN-LASER-CVL2508": "레이저 설명서",
+    "cv_dcpt830dw_kor_qsg_a": "잉크젯 빠른 설정 가이드",
+    "cv_hll2480dw_kor_qsg": "레이저 빠른 설정 가이드",
+}
 MODEL = re.compile(r"\b(?:DCP|MFC|HL)-[A-Z0-9]+\b", re.ASCII | re.I)
 MODEL_GROUP = re.compile(r"((?:DCP|MFC|HL)-[A-Z0-9]+(?:/\s*(?:DCP|MFC|HL)-[A-Z0-9]+)*)")
 QUIET_MODE = re.compile(r"인쇄\s*소음|(?:정숙|저소음)\s*모드|quiet\s*mode", re.I)
@@ -60,7 +69,7 @@ QUIET_MODE = re.compile(r"인쇄\s*소음|(?:정숙|저소음)\s*모드|quiet\s*
 RETRIEVERS = ("vector", "hybrid")
 DEFAULTS = {
     "retriever": "hybrid",        # OpenAI: B 1:1 MRR 0.644 vs A 0.598 on the extended set (gap > 0.02 -> B)
-    "chunking": "Dp",
+    "chunking": "Dp_qsg",      # D′ manual chunks + QSG step chunks; QSG supplement remains off per Q7.
     "embedder": "openai",
     "hybrid": {"k_rrf": 60, "candidates": 50, "weights": [1, 1], "multi_model": "union"},
     "rerank": None,               # e.g. {"model": retrieve.RERANK_MODEL, "top_n": 20, "input": "text"} to re-test C
@@ -76,7 +85,9 @@ DEFAULTS = {
     # Answer-prompt version (generate.answer_prompt): "v1" = ANSWER_PROMPT as before, "v2" = + Step 4 rules
     # (missing feature -> say so and name the model's alternative; footnote belongs to its own item; check
     # the model list in a row's parentheses). v2 adopted together with neighbor (page-split Step 5, config B).
-    "prompt_version": "v2",
+    # "v3" = v2 with rule 3 widened (stage-4 Step 2, D1-03 decision 11/24): whenever the asked value or
+    # procedure is nowhere in the evidence -> [NO_ANSWER] alone, whatever the question type.
+    "prompt_version": "v3",
     # Parents sent to the LLM (D1 review: D1-06 / D1-07 / D1-30). The LLM gets the top k DISTINCT PARENTS
     # in rank order; the response evidence stays the top EVIDENCE_K distinct pages. Before, the LLM got the
     # page-deduplicated 5, so a second parent on an already listed page was dropped (D1-06: the 470 W row
@@ -84,10 +95,13 @@ DEFAULTS = {
     # 20 sheets, D1-30 L625 address book 200). k=5 restores the old parent count (still parent-deduped).
     "llm_evidence": {"k": 8},
 }
-CHUNKS_FILE = ARTIFACTS / "chunks.jsonl"        # D′ small chunks (chunk.DEFAULT_STRATEGY must equal CHUNKING)
-PARENTS_FILE = ARTIFACTS / "chunks_B.jsonl"     # B parents (evidence unit)
+MANUAL_CHUNKS_FILE = ARTIFACTS / "chunks.jsonl"
+MANUAL_PARENTS_FILE = ARTIFACTS / "chunks_B.jsonl"
+QSG_ARTIFACTS = ARTIFACTS / "qsg"
+CHUNKS_FILE = QSG_ARTIFACTS / "chunks_Dp_qsg.jsonl"       # Manual D′ + reviewed QSG step chunks (supplement off)
+PARENTS_FILE = QSG_ARTIFACTS / "chunks_B_qsg.jsonl"       # Manual B + reviewed QSG step parents
 RETRIEVER = DEFAULTS["retriever"]               # "vector" (search A) or "hybrid" (search B)
-CHUNKING = DEFAULTS["chunking"]               # embedding cache slug: data/.indexes/jb/emb_{model}_Dp.npy
+CHUNKING = DEFAULTS["chunking"]               # embedding cache slug: data/.indexes/jb/emb_{model}_{CHUNKING}.npy
 EMBEDDER = DEFAULTS["embedder"]                 # embed.make_embedder key: text-embedding-3-small, 1,536 dims
 HYBRID = DEFAULTS["hybrid"]                     # = retrieve.STEP4_HYBRID
 RERANK = DEFAULTS["rerank"]                     # None: answer() uses Hybrid order (search B)
@@ -168,8 +182,9 @@ def check_defaults():
     problems = []
     if RETRIEVER not in RETRIEVERS:
         problems.append(f"RETRIEVER {RETRIEVER!r} not in {RETRIEVERS}")
-    if chunk.DEFAULT_STRATEGY != CHUNKING:
-        problems.append(f"chunk.DEFAULT_STRATEGY {chunk.DEFAULT_STRATEGY!r} != CHUNKING {CHUNKING!r}")
+    manual_chunking = CHUNKING.removesuffix("_qsg")
+    if chunk.DEFAULT_STRATEGY != manual_chunking:
+        problems.append(f"chunk.DEFAULT_STRATEGY {chunk.DEFAULT_STRATEGY!r} != manual chunking {manual_chunking!r}")
     if {**rt.STEP4_HYBRID, "weights": list(rt.STEP4_HYBRID["weights"])} != HYBRID:
         problems.append(f"retrieve.STEP4_HYBRID {rt.STEP4_HYBRID} != HYBRID {HYBRID}")
     if RERANK is not None:
@@ -207,6 +222,10 @@ def check_pdfs(data_dir):
         path = data_dir / f"{doc}.pdf"
         if sha256_file(path) != digest:
             raise ValueError(f"{path.name}: SHA-256 differs from BROTHER10-PUBLIC-v1")
+    for doc, digest in QSGS.items():
+        path = data_dir / f"{doc}.pdf"
+        if sha256_file(path) != digest:
+            raise ValueError(f"{path.name}: SHA-256 differs from the reviewed QSG source")
 
 
 def _write_then_swap(final, run):
@@ -225,24 +244,29 @@ def _write_then_swap(final, run):
 
 
 def ensure_chunks(data_dir):
-    """Use chunks.jsonl + chunks_B.jsonl as they are; when either is missing make both (a matched pair)."""
-    if CHUNKS_FILE.is_file() and PARENTS_FILE.is_file():
-        print(f"jb: using existing {CHUNKS_FILE.name} and {PARENTS_FILE.name}")
-        return
+    """Ensure the manual pair exists, then deterministically merge reviewed QSG chunks (no supplements)."""
     from pipelines.jb import chunk, parse
 
-    blocks, tables = ARTIFACTS / "blocks.jsonl", ARTIFACTS / "blocks_e2.jsonl"
-    if not blocks.is_file():
-        print(f"jb: {blocks.name} missing -> parse (stage-1 default)")
-        _write_then_swap(blocks, lambda out: parse.main(["--data-dir", str(data_dir), "--out", str(out)]))
-    if not tables.is_file():
-        print(f"jb: {tables.name} missing -> parse --tables e2")
-        _write_then_swap(tables, lambda out: parse.main(
-            ["--tables", "e2", "--data-dir", str(data_dir), "--out", str(out)]))
-    source = ["--blocks", str(blocks), "--tables-from", str(tables)]
-    print(f"jb: chunk {chunk.DEFAULT_STRATEGY} -> {CHUNKS_FILE.name}, chunk B -> {PARENTS_FILE.name}")
-    _write_then_swap(CHUNKS_FILE, lambda out: chunk.main(source + ["--out", str(out)]))
-    _write_then_swap(PARENTS_FILE, lambda out: chunk.main(source + ["--strategy", "B", "--out", str(out)]))
+    if not (MANUAL_CHUNKS_FILE.is_file() and MANUAL_PARENTS_FILE.is_file()):
+        blocks, tables = ARTIFACTS / "blocks.jsonl", ARTIFACTS / "blocks_e2.jsonl"
+        if not blocks.is_file():
+            print(f"jb: {blocks.name} missing -> parse (stage-1 default)")
+            _write_then_swap(blocks, lambda out: parse.main(["--data-dir", str(data_dir), "--out", str(out)]))
+        if not tables.is_file():
+            print(f"jb: {tables.name} missing -> parse --tables e2")
+            _write_then_swap(tables, lambda out: parse.main(
+                ["--tables", "e2", "--data-dir", str(data_dir), "--out", str(out)]))
+        source = ["--blocks", str(blocks), "--tables-from", str(tables)]
+        print(f"jb: chunk {chunk.DEFAULT_STRATEGY} -> {MANUAL_CHUNKS_FILE.name}, chunk B -> {MANUAL_PARENTS_FILE.name}")
+        _write_then_swap(MANUAL_CHUNKS_FILE, lambda out: chunk.main(source + ["--out", str(out)]))
+        _write_then_swap(MANUAL_PARENTS_FILE, lambda out: chunk.main(source + ["--strategy", "B", "--out", str(out)]))
+    else:
+        print(f"jb: using existing {MANUAL_CHUNKS_FILE.name} and {MANUAL_PARENTS_FILE.name}")
+
+    from pipelines.jb import qsg
+    print("jb: merge reviewed QSG step chunks (supplement off)")
+    qsg.main(["--supplement", "off", "--merge", "--out-dir", str(QSG_ARTIFACTS),
+              "--manual-children", str(MANUAL_CHUNKS_FILE), "--manual-parents", str(MANUAL_PARENTS_FILE)])
 
 
 def compact_chunk(chunk, with_text=False):
@@ -779,6 +803,23 @@ def abstain_reason(result):
 
 SECRET = re.compile(r"(sk-[A-Za-z0-9_\-*]{4,}|Bearer\s+\S+)")
 NO_ANSWER = re.compile(r"\[?\s*NO_ANSWER\s*\]?")
+# Natural-language refusal (D1-03 / D1-18: the model wrote "설명서에서 확인되지 않습니다." and no marker).
+# An answer counts as a refusal only when EVERY sentence is one, so a partial answer ("A는 확인되지
+# 않습니다. B는 30페이지입니다.") and a missing-feature answer ("다용도 용지함이 없습니다.") stay answers.
+REFUSAL_PHRASE = re.compile(
+    r"확인되지\s*않|확인할\s*수\s*없|확인하지\s*못|찾을\s*수\s*없|찾지\s*못|나와\s*있지\s*않|"
+    r"(?:기재|명시|포함|안내)되어\s*있지\s*않|알\s*수\s*없|모르겠|답할\s*수\s*없|(?:근거|정보|내용)가\s*없|"
+    r"(?:참조|확인|문의)하라고\s*(?:만\s*)?(?:안내|되어|나와)")   # D1-03: "웹 사이트를 참조하라고 안내합니다"
+SENTENCE_BREAK = re.compile(r"(?<=[.!?。])\s+|\n+")
+MARKUP = re.compile(r"\*\*|__|`|^\s*(?:[-*•]|\d+\.)\s+", re.M)
+
+
+def is_refusal(text):
+    """True when the answer is only refusal sentences (see REFUSAL_PHRASE)."""
+    sentences = [s.strip() for s in SENTENCE_BREAK.split(MARKUP.sub("", text)) if s.strip(" .")]
+    return bool(sentences) and all(REFUSAL_PHRASE.search(s) for s in sentences)
+
+
 _ENCODING = []          # [tiktoken encoding or None]; a failed load is remembered (no download per question)
 
 
@@ -826,8 +867,9 @@ def build_messages(question, evidence, parents, targets):
     blocks, clipped = [], 0
     for pos, item in enumerate(evidence, 1):
         parent = item.get("_record") or parents[item["parent_chunk_id"]]   # _record: attached neighbor
-        text, count = clip_tokens((parent.get("text") or "").strip())
-        clipped += bool(count and count > EVIDENCE_TOKEN_CAP)
+        raw_text = (parent.get("text") or "").strip()
+        text, count = clip_tokens(raw_text)
+        clipped += (count > EVIDENCE_TOKEN_CAP) if count is not None else (text != raw_text)
         manual = MANUAL_LABELS.get(item["document_id"], "")
         models = ", ".join(parent.get("applicable_models") or []) or "표시 없음"
         blocks.append(f"[근거 {pos}] 문서 {item['document_id']}({manual}), PDF {item['pdf_page']}쪽\n"
@@ -897,10 +939,13 @@ def llm_answer(question, evidence, parents, targets, record, started):
                 "output_tokens": info["output_tokens"]}
     seconds = time.perf_counter() - t0
     text = (text or "").strip()
-    abstained = bool(NO_ANSWER.search(text))
+    marker_abstained = bool(NO_ANSWER.search(text))
+    natural_abstained = is_refusal(text)
+    abstained = marker_abstained or natural_abstained
     info.update({"ok": True, "seconds": round(seconds, 3), "input_tokens": input_tokens,
                  "output_tokens": output_tokens, "total_tokens": input_tokens + output_tokens,
-                 "no_answer_marker": abstained,
+                 "no_answer_marker": marker_abstained,
+                 "natural_abstention": natural_abstained,
                  # the marker came with other text (the prompt asks for the marker alone): logged for review
                  "marker_with_text": abstained and bool(NO_ANSWER.sub("", text).strip()),
                  "answer_chars": len(text)})

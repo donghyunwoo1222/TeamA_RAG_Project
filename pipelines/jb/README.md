@@ -11,6 +11,7 @@ $ragPython = '.\.venv\Scripts\python.exe'
 & $ragPython main.py --pipeline jb --eval eval/practice-questions.jsonl
 ```
 
+- 최신 기본색인은 매뉴얼 D′ 청크에 검토된 QSG 단계 청크를 합친 `Dp_qsg`이며, QSG supplement는 비활성화되어 있습니다. QSG 소스 PDF 해시를 검증한 뒤 기존 `text-embedding-3-small` 캐시를 재사용하고, 없으면 임베딩합니다. 기본 빌드 명령은 그대로 `python main.py --pipeline jb --build`입니다.
 - `__init__.py`에서 파싱, 검색, 답변을 변경하세요. 공용 실행기는 `build_index(data_dir)`와 `answer(question)`을 호출합니다.
 - 공용 패키지에 더 필요한 패키지는 이 폴더의 `requirements.txt`에 추가하세요.
 - API 키는 저장소 루트의 `.env`에 넣습니다(`embed.load_env()`가 읽음, Git 무시 대상). 키 이름은 아래 "3단계 > 필요한 것"을 보세요.

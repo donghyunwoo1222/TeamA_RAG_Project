@@ -1,0 +1,2 @@
+50 questions, P95 2.790s
+exit_code=0

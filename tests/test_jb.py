@@ -145,6 +145,53 @@ class JbAnswerTest(unittest.TestCase):
             self.assertEqual(self.logged[0]["abstain_reason"], "llm_no_answer")
             self.assert_well_formed(response)
 
+    def test_natural_refusal_abstains_but_partial_answer_does_not(self):
+        for text in ("\uc124\uba85\uc11c\uc5d0\uc11c \ud574\ub2f9 \uc815\ubcf4\ub97c \ud655\uc778\ud560 \uc218 \uc5c6\uc2b5\ub2c8\ub2e4.",
+                     "\uc81c\uacf5\ub41c \uadfc\uac70\ub97c \ucc3e\uc9c0 \ubabb\ud588\uc2b5\ub2c8\ub2e4.", "\ubaa8\ub974\uaca0\uc2b5\ub2c8\ub2e4."):
+            response = self.run_answer(self.llm_result(), generation=True, llm=FakeLLM(text, 900, 5))
+            self.assertTrue(response["abstained"], text)
+            self.assertEqual(response["answer"], jb.ABSTAIN_TEXT)
+            self.assertEqual(response["evidence"], [])
+            self.assertTrue(self.logged[0]["generation"]["natural_abstention"])
+            self.assertEqual(self.logged[0]["abstain_reason"], "llm_no_answer")
+
+        response = self.run_answer(self.llm_result(), generation=True,
+                                   llm=FakeLLM("\uc774 \uae30\ub2a5\uc740 \uc9c0\uc6d0\ud558\uc9c0 \uc54a\uc2b5\ub2c8\ub2e4. \uc124\uc815\uc740 \uba54\ub274\uc5d0\uc11c \uc120\ud0dd\ud558\uc138\uc694.", 900, 5))
+        self.assertFalse(response["abstained"])
+        self.assertEqual(response["answer"], "\uc774 \uae30\ub2a5\uc740 \uc9c0\uc6d0\ud558\uc9c0 \uc54a\uc2b5\ub2c8\ub2e4. \uc124\uc815\uc740 \uba54\ub274\uc5d0\uc11c \uc120\ud0dd\ud558\uc138\uc694.")
+
+    def test_refusal_needs_every_sentence(self):
+        refusals = ("설명서에서 확인되지 않습니다.", "**모르겠습니다.**", "근거에 해당 정보가 없습니다.",
+                    "- **A:** 확인되지 않습니다\n- **B:** 설명서에 나와 있지 않습니다",
+                    "설명서에서 A4 인쇄 속도는 확인되지 않습니다. 현지 Brother 웹 사이트에서 참조하라고 안내합니다.")
+        answers = ("DCP-T730DW에는 다용도 용지함이 없습니다. 설명서에서 최대 용지량은 확인되지 않습니다.",
+                   "한국 제공 여부는 확인되지 않습니다. 한국 제외 기준으로는 약 1,200페이지입니다.",
+                   "이 기능은 지원하지 않습니다.", "DCP-T830DW는 잉크젯 프린터입니다.",
+                   "드라이버는 Brother 웹 사이트에서 내려받으세요. 설치 후 제품을 다시 시작합니다.")
+        for text in refusals:
+            self.assertTrue(jb.is_refusal(text), text)
+        for text in answers:
+            self.assertFalse(jb.is_refusal(text), text)
+        response = self.run_answer(self.llm_result(), generation=True,
+                                   llm=FakeLLM("설명서에서 확인되지 않습니다.", 900, 5))   # D1-03 / D1-18
+        self.assertTrue(response["abstained"])
+        self.assertEqual(response["answer"], jb.ABSTAIN_TEXT)
+        self.assertEqual(response["evidence"], [])
+        self.assert_usage(response, 900, 5)
+
+    def test_prompt_v3_replaces_rule_three(self):
+        from pipelines.jb import generate as gen
+
+        v2, v3 = (gen.answer_prompt(jb.ANSWER_PROMPT, v) for v in ("v2", "v3"))
+        self.assertIn("출시일, 가격, 판매량", v2)
+        self.assertIn(gen.PROMPT_RULE3_V3, v3)
+        self.assertNotIn("출시일, 가격, 판매량, 보증 기간", v3)                 # old rule 3 gone
+        self.assertNotIn("프린터의 기능·설정·사양·절차·문제 해결을 묻는 질문은", v3)
+        self.assertEqual(v2.count("\n"), v3.count("\n"))                       # same numbered rules
+        for rule in gen.PROMPT_RULES_V2:
+            self.assertIn(rule, v3)
+        self.assertEqual(jb.PROMPT_VERSION, "v3")
+
     def test_llm_failure_falls_back_to_guide(self):
         for error in (TimeoutError("slow"), RuntimeError("OPENAI_API_KEY not set"), ValueError("bad")):
             response = self.run_answer(self.llm_result(), generation=True, llm=FakeLLM(error=error))
@@ -501,9 +548,9 @@ class NeighborTest(unittest.TestCase):
         self.assertTrue(v2.startswith(jb.ANSWER_PROMPT))
         self.assertEqual([n for n in range(1, 10) if f"\n{n}. " in "\n" + v2], list(range(1, 10)))
         with self.assertRaises(ValueError):
-            gen.answer_prompt(jb.ANSWER_PROMPT, "v3")
+            gen.answer_prompt(jb.ANSWER_PROMPT, "v4")
         self.assertEqual(jb.DEFAULTS["neighbor"], {"enabled": True, "max_added": 2})
-        self.assertEqual(jb.DEFAULTS["prompt_version"], "v2")
+        self.assertEqual(jb.DEFAULTS["prompt_version"], "v3")
 
 
 # parse.DOCUMENTS targets / out_of_scope before the model catalog (Step Q1); order matters.
