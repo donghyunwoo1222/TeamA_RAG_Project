@@ -13,7 +13,8 @@ answer(question); responses follow the Team Agent API (docs/project-plan.md sect
                 fails), abstains for out-of-scope or unknown model codes, a low top-1 score or the LLM's [NO_ANSWER] marker;
                 Team Agent API v2 usage in every response (docs/official-submission.md section 5); one log
                 line per question in data/.logs/jb/retrieval.jsonl (abstain_reason, generation seconds,
-                tokens, prompt length, generation_error)
+                tokens, prompt length, generation_error); DEFAULTS["evidence_order"] = "cited_first" puts the
+                pages of the parents the LLM cited ("근거: [2][7]", parse_cited) first in the evidence
 """
 
 import gzip
@@ -98,7 +99,15 @@ DEFAULTS = {
     # parent p622#01 behind p622#02) and spec-table parents ranked 6-8 never reached it (D1-07 I458 ADF
     # 20 sheets, D1-30 L625 address book 200). k=5 restores the old parent count (still parent-deduped).
     "llm_evidence": {"k": 8},
+    # Response evidence order (stage-4 Step 3, D1-07 / D1-30: the answer parent was 7th-8th of the LLM's 8,
+    # outside the 5 scored pages). "retrieval" = top EVIDENCE_K distinct pages in rank order (unchanged).
+    # "cited_first" = the LLM evidence is numbered [1]..[N], the model ends with "근거: [2][7]" (removed from
+    # the answer, logged as generation.cited); the cited parents' pages go first in citation order, the free
+    # slots are filled in retrieval order (page dedup, EVIDENCE_K cap). No / malformed line, LLM or score
+    # abstention -> retrieval order. Read at answer time. Comparison: artifacts/stage4_cited_evidence.md.
+    "evidence_order": "retrieval",
 }
+EVIDENCE_ORDERS = ("retrieval", "cited_first")
 MANUAL_CHUNKS_FILE = ARTIFACTS / "chunks.jsonl"
 MANUAL_PARENTS_FILE = ARTIFACTS / "chunks_B.jsonl"
 QSG_ARTIFACTS = ARTIFACTS / "qsg"
@@ -197,6 +206,8 @@ def check_defaults():
 
     if PROMPT_VERSION not in gen.PROMPT_VERSIONS:
         problems.append(f"PROMPT_VERSION {PROMPT_VERSION!r} not in {gen.PROMPT_VERSIONS}")
+    if DEFAULTS.get("evidence_order", "retrieval") not in EVIDENCE_ORDERS:
+        problems.append(f"evidence_order {DEFAULTS.get('evidence_order')!r} not in {EVIDENCE_ORDERS}")
     if problems:
         raise ValueError("jb defaults disagree: " + "; ".join(problems))
 
@@ -771,6 +782,59 @@ def merge_evidence(evidence, added, limit=EVIDENCE_K):
     return out
 
 
+# ---------------------------------------------------------------- cited evidence (stage-4 Step 3)
+
+def cite_mode():
+    """True when the answer prompt asks for the citation line (DEFAULTS read at call time)."""
+    return DEFAULTS.get("evidence_order", "retrieval") == "cited_first"
+
+
+# Citation at the end of the answer: "근거: [2][7]" (also "[2], [7]", "[2, 7]", markdown bold around the
+# label), on a line of its own or - as the model wrote in 23 of 25 misses of the first s3_cited runs - after
+# the last sentence on the same line ("... 270 W입니다. 근거: [1]").
+_CITE_LABEL = r"[*_]*(?:근거|출처)\s*(?:번호)?[\s*_]*[:：][\s*_]*"
+_CITE_NUMBERS = r"(?:\[\s*\d+(?:\s*[,，、]\s*\d+)*\s*\][\s,，、]*)+"
+CITE_TAIL = re.compile(rf"(?:^|(?<=\s))[>\s]*{_CITE_LABEL}(?P<body>{_CITE_NUMBERS})[\s*_.]*$")
+CITE_LINE = re.compile(rf"^[\s*_>]*{_CITE_LABEL}(?P<body>.*?)[\s*_.]*$")   # own line, any body (malformed check)
+
+
+def parse_cited(text, count):
+    """(answer without the citation, info). info: {"status": "ok" | "missing" | "malformed" |
+    "out_of_range", "numbers": cited 1-based numbers in citation order (duplicates and out-of-range numbers
+    removed), "dropped": out-of-range numbers, "line": the raw citation text or None}.
+    A citation with valid bracket numbers is removed from the answer (status ok / out_of_range). A last line
+    of its own that starts with "근거:" but holds no bracket numbers ("근거: 2번", "근거: 무선 ... 안내")
+    is "malformed" and stays in the answer, like a missing line (it may be answer text). status "ok" needs at
+    least one number in 1..count."""
+    text = (text or "").strip()
+    lines = text.split("\n")
+    info = {"status": "missing", "numbers": [], "dropped": [], "line": None}
+    match = CITE_TAIL.search(lines[-1])
+    if not match:
+        if CITE_LINE.match(lines[-1]):
+            info.update(status="malformed", line=lines[-1].strip())
+        return text, info
+    info["line"] = lines[-1][match.start():].strip()
+    rest = "\n".join(lines[:-1] + [lines[-1][:match.start()]]).strip()
+    body = match["body"]
+    for number in (int(n) for n in re.findall(r"\d+", body)):
+        if not 1 <= number <= count:
+            info["dropped"].append(number)
+        elif number not in info["numbers"]:
+            info["numbers"].append(number)
+    info["status"] = "ok" if info["numbers"] else "out_of_range"
+    return rest, info
+
+
+def cited_evidence(evidence, llm_evidence, numbers, limit=EVIDENCE_K):
+    """Response evidence with the cited LLM evidence (1-based `numbers`, citation order) first, then the
+    retrieval-order `evidence`; distinct (document_id, pdf_page), at most `limit`. A cited attached
+    neighbor (attach_neighbors) brings its own page."""
+    cited = [llm_evidence[n - 1] for n in numbers if 1 <= n <= len(llm_evidence)]
+    cited = [item for item in cited if item.get("pdf_page") is not None]
+    return merge_evidence(cited, evidence, limit)
+
+
 # ---------------------------------------------------------------- answer
 
 _LOG_LOCK = threading.Lock()
@@ -867,7 +931,8 @@ def build_messages(question, evidence, parents, targets):
     """(messages, log info). One block per evidence parent: document, PDF page, section path, models, text."""
     from pipelines.jb import generate as gen
 
-    system = gen.answer_prompt(ANSWER_PROMPT, PROMPT_VERSION)
+    cite = cite_mode()
+    system = gen.answer_prompt(ANSWER_PROMPT, PROMPT_VERSION, cite=cite)
     blocks, clipped = [], 0
     for pos, item in enumerate(evidence, 1):
         parent = item.get("_record") or parents[item["parent_chunk_id"]]   # _record: attached neighbor
@@ -876,7 +941,8 @@ def build_messages(question, evidence, parents, targets):
         clipped += (count > EVIDENCE_TOKEN_CAP) if count is not None else (text != raw_text)
         manual = MANUAL_LABELS.get(item["document_id"], "")
         models = ", ".join(parent.get("applicable_models") or []) or "표시 없음"
-        blocks.append(f"[근거 {pos}] 문서 {item['document_id']}({manual}), PDF {item['pdf_page']}쪽\n"
+        label = f"[{pos}]" if cite else f"[근거 {pos}]"
+        blocks.append(f"{label} 문서 {item['document_id']}({manual}), PDF {item['pdf_page']}쪽\n"
                       f"절: {section_label(parent)}\n적용 모델: {models}\n{text}")
     user = (f"[질문 모델] {', '.join(sorted(targets)) or '질문에 모델 없음'}\n\n[근거]\n" + "\n\n".join(blocks)
             + f"\n\n[질문] {question}")
@@ -885,7 +951,7 @@ def build_messages(question, evidence, parents, targets):
     encoding = token_encoding()
     # prompt_tokens_tiktoken is a local count for the log only; usage always carries the SDK numbers.
     info = {"evidence": len(blocks), "evidence_clipped": clipped, "prompt_chars": chars,
-            "prompt_version": PROMPT_VERSION,
+            "prompt_version": PROMPT_VERSION, "cite": cite,
             "prompt_tokens_tiktoken": (len(encoding.encode(system)) + len(encoding.encode(user))
                                        if encoding else None)}
     return messages, info
@@ -943,6 +1009,15 @@ def llm_answer(question, evidence, parents, targets, record, started):
                 "output_tokens": info["output_tokens"]}
     seconds = time.perf_counter() - t0
     text = (text or "").strip()
+    cited = None
+    if info.get("cite"):
+        # The citation line goes before the marker / refusal checks ("[NO_ANSWER]\n근거: [1]" is a marker
+        # alone) and never reaches the answer; it lives in the log only.
+        raw_chars = len(text)
+        text, cited = parse_cited(text, info["evidence"])
+        cited["parents"] = [evidence[n - 1]["parent_chunk_id"] for n in cited["numbers"]]
+        cited["removed_chars"] = raw_chars - len(text)
+        info["cited"] = cited
     marker_abstained = bool(NO_ANSWER.search(text))
     natural_abstained = is_refusal(text)
     text_rule = bool(DEFAULTS["abstain"].get("text_rule", True))   # read now: stage4_eval overrides DEFAULTS
@@ -957,7 +1032,8 @@ def llm_answer(question, evidence, parents, targets, record, started):
                  "answer_chars": len(text)})
     record["timings_ms"]["generate"] = round(seconds * 1000, 3)
     return {"answer": None if abstained else text[:MAX_ANSWER_CHARS], "abstained": abstained,
-            "input_tokens": input_tokens, "output_tokens": output_tokens}
+            "input_tokens": input_tokens, "output_tokens": output_tokens,
+            "cited": cited["numbers"] if cited and cited["status"] == "ok" else None}
 
 
 def make_usage(input_tokens=0, output_tokens=0, embedding_model=None):
@@ -1050,6 +1126,13 @@ def _answer(question, request_id, started, state):
                 record["abstain"]["reason"] = reason
             elif generated["answer"]:
                 kind, text = "llm", generated["answer"]
+                if cite_mode():
+                    order = {"mode": "cited_first", "applied": False,
+                             "retrieval_pages": [[e["document_id"], e["pdf_page"]] for e in evidence]}
+                    if generated.get("cited"):
+                        evidence = cited_evidence(evidence, llm_evidence, generated["cited"])
+                        order["applied"] = True
+                    record["evidence_order"] = order
             else:
                 kind = "guide_after_generation_error"     # error only in the log, not in the answer
         if text is None:

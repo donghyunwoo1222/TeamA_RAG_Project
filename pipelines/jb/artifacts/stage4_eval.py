@@ -69,6 +69,8 @@ DERIVED = {
 }
 # Read from the index meta at answer time: overriding them here would change nothing (rebuild instead).
 INDEX_KEYS = {"retriever", "chunking", "embedder", "hybrid"}
+# Read from jb.DEFAULTS by answer() at call time (no derived constant).
+CALL_TIME_KEYS = {"evidence_order"}
 
 # ---------------------------------------------------------------- judge prompt
 JUDGE_PROMPT_VERSION = "j3"   # j2 -> j3: page references in the key are locations, not values (D1-15)
@@ -218,7 +220,7 @@ def overridden_defaults(jb, override):
         for key in override:
             for name, derive in DERIVED.get(key, {}).items():
                 setattr(jb, name, derive(merged))
-            if key not in DERIVED:
+            if key not in DERIVED and key not in CALL_TIME_KEYS:
                 print(f"stage4_eval: note: DEFAULTS[{key!r}] set; it only takes effect if answer() reads "
                       "DEFAULTS at call time", file=sys.stderr)
         jb.check_defaults()

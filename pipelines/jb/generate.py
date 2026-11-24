@@ -70,12 +70,28 @@ PROMPT_RULE3_V3 = (
 )
 RULE3 = re.compile(r"^3\. .*$", re.M)
 
+# Stage-4 Step 3 (cited evidence): the evidence blocks are numbered [1]..[N] and the model ends its answer
+# with one line naming the blocks it used ("근거: [2][7]"). jb.parse_cited() reads and removes that line.
+# Replaces rule 5 of the base prompt ("근거 번호나 쪽 번호는 답에 적지 않아도 됩니다").
+CITE_LABEL = "근거"
+PROMPT_RULE5_CITE = (
+    "5. 답 본문에는 근거 번호나 쪽 번호를 적지 마세요. 답을 다 쓴 뒤 맨 마지막 줄에, 답에 실제로 쓴 근거의 "
+    f"번호를 '{CITE_LABEL}: [2][7]'처럼 한 줄로 적으세요. 번호는 [근거]의 각 발췌 앞에 붙은 [1]~[N]이고, "
+    "답에 가장 중요한 근거부터 적습니다. [NO_ANSWER]를 출력할 때는 이 줄을 쓰지 마세요."
+)
+RULE5 = re.compile(r"^5\. .*$", re.M)
 
-def answer_prompt(base, version="v1"):
+
+def answer_prompt(base, version="v1", cite=False):
     """System prompt for the answer call: `base` for v1, base + numbered PROMPT_RULES_V2 for v2,
-    and for v3 the v2 prompt with rule 3 replaced by PROMPT_RULE3_V3."""
+    and for v3 the v2 prompt with rule 3 replaced by PROMPT_RULE3_V3. cite=True replaces rule 5 by
+    PROMPT_RULE5_CITE (any version)."""
     if version not in PROMPT_VERSIONS:
         raise ValueError(f"prompt version {version!r} not in {PROMPT_VERSIONS}")
+    if cite:
+        if len(RULE5.findall(base)) != 1:
+            raise ValueError("cite needs exactly one rule 5 line in the base prompt")
+        base = RULE5.sub(lambda _m: PROMPT_RULE5_CITE, base)
     if version == "v1":
         return base
     if version == "v3":
