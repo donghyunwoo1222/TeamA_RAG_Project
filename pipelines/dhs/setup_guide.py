@@ -1,5 +1,7 @@
 """Page-local sections verified against the Korean Brother setup guides."""
 
+import re
+
 
 INK = "QSG-INKJET-CVT830"
 LASER = "QSG-LASER-CVL2480"
@@ -63,6 +65,64 @@ SECTIONS = {
 
 MODELS = {INK: f"{INK_DCP} {INK_MFC}", LASER: LASER_MODELS}
 PAGE_COUNTS = {INK: 7, LASER: 2}
+
+
+INK_PHONE_SCOPE = (
+    "이 단계는 MFC-T930DW / MFC-T935DW 모델과 이 제품을 팩스 기기로 사용하는 경우에만 수행하십시오."
+)
+
+
+def ink_phone_model(question):
+    models = set(re.findall(r"\b(?:DCP|MFC|HL)-[A-Z0-9]+\b", question.upper(), re.ASCII))
+    if (len(models) == 1 and models <= set(MODELS[INK].split())
+            and re.search(r"전화선.*(?:연결|단계)|(?:연결|단계).*전화선", question)
+            and re.search(r"해야|필요|대상|건너뛰|해야만|해야됩", question)
+            and not re.search(r"그리고|또한|드라이버|전원|어떻게|[?？]\s*\S", question)):
+        return next(iter(models))
+    return None
+
+
+def include_phone_scope(context, question):
+    if not ink_phone_model(question):
+        return context
+    excerpt = f"빠른 설정 가이드 3단계 · 전화선 코드 연결\n{INK_PHONE_SCOPE}"
+    for i, page in enumerate(context):
+        if (page["document_id"], page["pdf_page"]) == (INK, 2):
+            return [*context[:i], {**page, "text": excerpt + "\n\n" + page["text"]}, *context[i+1:]]
+    return [*context, {"document_id": INK, "pdf_page": 2, "text": excerpt}]
+
+
+def phone_scope_answer(question, pages):
+    model = ink_phone_model(question)
+    if not model or not any(p["document_id"] == INK and p["pdf_page"] == 2
+                            and INK_PHONE_SCOPE in p["text"] for p in pages):
+        return None
+    if model in INK_MFC.split():
+        answer = f"{model}을 팩스 기기로 사용할 때만 전화선 코드를 연결합니다."
+    else:
+        answer = f"{model}은 전화선 코드 연결 단계를 수행할 필요가 없습니다. " \
+                 "이 단계는 MFC-T930DW 또는 MFC-T935DW를 팩스 기기로 사용할 때만 수행합니다."
+    return {"answer": answer, "abstained": False, "evidence": [{"document_id": INK, "pdf_page": 2}]}
+
+
+NEXT_STEP_DETAIL = re.compile(
+    r"(?:다음|그다음|그 단계|넘어간 단계|이동한 단계)[^?？]{0,35}"
+    r"(?:무엇|뭘|뭐|어떤|해야|작업|내용|어떻게|하나요)"
+)
+STEP_DESTINATION = re.compile(r"\b(\d+)\s*단계(?:로|으로)\s*(?:이동|넘어)")
+
+
+def referenced_step(question, seed, steps):
+    """Return a direct transition's destination when the question asks what to do there."""
+    if "step" not in seed or not NEXT_STEP_DETAIL.search(question):
+        return ()
+    mentioned = set(re.findall(r"\b(\d+)\s*단계", question))
+    if mentioned and seed["step"] not in mentioned:
+        return ()
+    destinations = set(STEP_DESTINATION.findall(seed["text"])) - {seed["step"]}
+    if len(destinations) != 1:
+        return ()
+    return steps.get((seed["document_id"], destinations.pop()), ())
 
 
 def guide_chunks(document):
