@@ -183,7 +183,7 @@ def read_index(official=False, mode=None):
 
 
 def row_index_path(data_dir=DATA_DIR):
-    return index_path(data_dir, mode="steps").with_name("brother-v2.manual-rows.v2.json.gz")
+    return index_path(data_dir, mode="steps").with_name("brother-v2.manual-rows.v3.json.gz")
 
 
 def read_row_index():
@@ -634,12 +634,14 @@ def answer(question):
         if manual_table_mode() == "rows":
             from .manual_rows import generation_grounding
 
-            from .manual_rows import missing_item, verify_values
+            from .manual_rows import missing_item, specification_answer, verify_values
 
             grounding = generation_grounding(question, results, read_row_index())
             result = generate(client, question, results, draft, embedding_model, grounding=grounding)
             if phone := phone_scope_answer(question, results):
                 return {**result, **phone}
+            if spec := specification_answer(question, grounding):
+                return {**result, **spec}
             if missing_item(question, read_row_index()):
                 return {**result, "answer": ABSTENTION, "evidence": [], "abstained": True, "verification": "item_absent"}
             return verify_values(result, question, grounding, read_row_index())

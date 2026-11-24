@@ -13,6 +13,24 @@ RELATED_MODELS = re.compile(
 )
 
 
+PRINT_TECHNOLOGY = re.compile(
+    r"인쇄\s*(?:방식|기술|원리)|인쇄\s*방법(?:은|이)?\s*(?:무엇|뭐|어떤)"
+    r"|프린터\s*(?:유형|종류)|어떤\s*방식의\s*프린터",
+)
+WIRED_LAN = re.compile(r"유선\s*(?:LAN|랜|네트워크)|이더넷|Ethernet", re.I)
+
+
+def specification_kind(question):
+    if re.search(r"설정|드라이버|케이블|어떻게|연결하는\s*(?:법|방법)|절차|그리고|또한|[?？]\s*\S", question):
+        return None
+    if (WIRED_LAN.search(question) and re.search(r"지원|가능|되는|되나요|있나요|있습니까", question)
+            and not re.search(r"무선|Wi-Fi|USB", question, re.I)):
+        return "wired_lan"
+    if PRINT_TECHNOLOGY.search(question):
+        return "print_technology"
+    return None
+
+
 # Each layout is anchored to its named table and item. Matched groups retain the
 # original page even when the next page starts with a repeated parent cell.
 INTENTS = {
@@ -166,6 +184,16 @@ def restore_rows(chunks, manual_ids):
             ("1", "2"),
         )
         match_row(
+            "일반 사양", "print_technology", "인쇄 방식",
+            r"^(?:인쇄 방법 전자사진 레이저 프린터|프린터 유형 잉크젯)$",
+            value_groups=(0,),
+        )
+        match_row(
+            "인터페이스 사양", "wired_lan", "유선 LAN(이더넷) 적용 모델 및 규격",
+            r"^(?P<item>LAN) (?P<scope>\([A-Z0-9/\n-]+\))\n"
+            r"(?P<value>10Base-T/100Base-TX)(?: (?P<marks>[1-9]))?$",
+        )
+        match_row(
             "인터페이스 사양", "usb", "USB 인터페이스",
             r"^(?P<value>USB 유형: [^\n]+\n버전: USB 2\.0 고속 (?P<marks>1 2)\n길이가 [^\n]+)$",
         )
@@ -188,6 +216,8 @@ def add_row_evidence(context, question, index, ranked):
     """Keep page retrieval intact and add matching row fragments by source page."""
     requested = set(MODEL.findall(question.upper()))
     kinds = {kind for kind, pattern in INTENTS.items() if re.search(pattern, question, re.I)}
+    if spec_kind := specification_kind(question):
+        kinds.add(spec_kind)
     if re.search(r"저소음|정숙|피크", question):
         kinds -= {"laser_print_power", "laser_copy_power"}
     if re.search(r"용지|종이|트레이", question):
@@ -203,14 +233,26 @@ def add_row_evidence(context, question, index, ranked):
         return context
 
     rows = index["chunks"]
-    eligible = [rows[i] for i in ranked if rows[i]["kind"] in kinds and requested.intersection(rows[i]["models"])]
+    catalog = defaultdict(set)
+    if "wired_lan" in kinds:
+        for row in rows:
+            catalog[row["document_id"]].update(row["models"])
+        # A verified feature row can establish which models its list covers even when none match.
+        ranked = [*ranked, *(i for i, row in enumerate(rows) if row["kind"] == "wired_lan"
+                             and i not in ranked and requested <= catalog[row["document_id"]])]
+    eligible = [
+        rows[i] for i in ranked if rows[i]["kind"] in kinds
+        and (requested.intersection(rows[i]["models"])
+             or rows[i]["kind"] == "wired_lan" and requested <= catalog[rows[i]["document_id"]])
+    ]
     pages = {(page["document_id"], page["pdf_page"]): page for page in context}
     used = set()
     excerpts = defaultdict(list)
     row_sources = defaultdict(dict)
     for row in eligible:
         kind = row["kind"]
-        covered = {(kind, model) for model in requested.intersection(row["models"])}
+        covered_models = catalog[row["document_id"]] if kind == "wired_lan" else row["models"]
+        covered = {(kind, model) for model in requested.intersection(covered_models)}
         if covered <= used:
             continue
         used |= covered
@@ -229,8 +271,9 @@ def add_row_evidence(context, question, index, ranked):
         }
         for page, lines in by_page.items():
             key = row["document_id"], page
-            summary = f"행 요약: {', '.join(sorted(requested.intersection(row['models'])))} → {row['display']}"
-            excerpts[key].append(label + "\n" + summary + "\n" + "\n".join(lines))
+            applicable = ", ".join(provenance["models"])
+            summary = f"행 요약: {applicable} → {row['display']}\n" if applicable else ""
+            excerpts[key].append(label + "\n" + summary + "\n".join(lines))
             row_sources[key][row["row_id"]] = provenance
     for (document, page), fragments in excerpts.items():
         original = pages.get((document, page))
@@ -275,6 +318,35 @@ def generation_grounding(question, pages, row_index):
         "source_models": sources,
         "rows": rows,
     }
+
+
+def specification_answer(question, grounding):
+    kind = specification_kind(question)
+    rows = [row for row in grounding["rows"].values() if row["kind"] == kind]
+    requested = grounding["requested_models"]
+    if len(rows) != 1 or not requested or grounding["unknown_models"]:
+        return None
+    row = rows[0]
+    if len(row["core"]) != 1:
+        return None
+    key = row["core"][0]
+    if not set(requested) <= set(grounding["source_models"][key]):
+        return None
+    supported = row["models"]
+    if not supported:
+        return {"answer": ABSTENTION, "evidence": [], "abstained": True}
+    if kind == "print_technology":
+        if set(requested) != set(supported):
+            return None
+        value = re.sub(r"^(?:인쇄 방법|프린터 유형) ", "", row["display"])
+        answer = f"{', '.join(supported)}의 인쇄 방식은 {value}입니다."
+    else:
+        answer = f"{', '.join(supported)}는 유선 LAN({row['display']})을 지원합니다."
+        outside = set(requested) - set(supported)
+        if outside:
+            answer += f" {', '.join(sorted(outside))}는 설명서의 해당 유선 LAN 적용 모델 목록에 없습니다."
+    document, page = key.split("#p")
+    return {"answer": answer, "evidence": [{"document_id": document, "pdf_page": int(page)}], "abstained": False}
 
 
 UNIT = re.compile(r"(\d+(?:\.\d+)?)\s*(kg|W|dB|mm|매)")
