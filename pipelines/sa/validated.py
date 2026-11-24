@@ -45,6 +45,8 @@ CANDIDATE_PROMPT_SUFFIX = """
 검증 청크에는 PDF 화면과 표 행을 대조한 전사가 포함될 수 있습니다. 같은 원본 페이지의
 일반 추출 텍스트와 순서·기호가 다르면 검증 청크를 우선하세요.
 모델 목록에 질문 모델이 없다는 사실만으로 미지원, 0개 또는 기능 없음이라고 결론 내리지 마세요.
+질문이 표의 적용 모델을 비교하면 '해당 행의 적용 모델 목록에 없음'은 그대로 말할 수 있지만,
+그 사실을 기능 미지원이라는 결론으로 바꾸지 마세요.
 그 경우 필요한 긍정 근거를 찾지 못했다면 답변 문장으로 '확인 불가'라고만 쓰지 말고
 abstained를 true, citation_ids를 빈 배열로 반환하세요.
 값·단위·조건 중 질문에 필요한 하나라도 근거가 없을 때도 같은 방식으로 보류하세요.
@@ -64,6 +66,8 @@ validated_source 청크는 공식 PDF의 화면 또는 표 행과 대조한 전�
 질문의 핵심 답을 뒷받침하는 긍정 근거가 하나도 없으면 abstained를 true,
 citation_ids를 빈 배열로 반환하세요. '목록에 없다'는 사실만으로 미지원, 0개 또는 기능 없음이라고
 결론 내리지 말고 이 경우도 보류하세요.
+질문이 표의 적용 모델 목록 자체를 비교하면, 목록에 있는 모델과 없는 모델을 구분해 말하되
+해당 행의 적용 모델 목록에 없음은 그대로 말하고 기능 미지원으로 표현하지 마세요.
 
 다음 두 경우에는 전체 보류하지 말고 근거가 있는 범위만 정확히 답할 수 있습니다.
 1) validated_source 청크가 질문의 장치·기능 전제를 명시적으로 교정하면 그 전제를 바로잡고
@@ -137,7 +141,10 @@ def search_validated(question: str, page_results: list[dict]) -> list[dict]:
         searcher = procedure_searcher()
         if searcher is not None:
             structured.extend(as_result(x, "chunk_id") for x in searcher.search(question, 5))
-    if table_active:
+    # A QSG procedure can mention words such as "LCD model" that also occur in
+    # specification-table queries.  Once a verified QSG branch is active, keep
+    # the context source-bound to that guide instead of mixing manual tables.
+    if table_active and not qsg_active:
         structured.extend(as_result(x, "record_id") for x in table_searcher().search(question, 4))
     if not structured:
         return page_results[:5]

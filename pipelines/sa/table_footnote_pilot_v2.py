@@ -117,7 +117,7 @@ def build_records() -> list[dict]:
         })
 
     with pymupdf.open(DATA_DIR / "MAN-LASER-CVL2508.pdf") as pdf:
-        p52, p622, p625, p626, p627 = pdf[51], pdf[621], pdf[624], pdf[625], pdf[626]
+        p52, p132, p622, p625, p626, p627 = pdf[51], pdf[131], pdf[621], pdf[624], pdf[625], pdf[626]
         general622 = p622.find_tables().tables[0]
         tables625, tables626, tables627 = p625.find_tables().tables, p626.find_tables().tables, p627.find_tables().tables
         printer_type = row_source(p622, general622, 0)
@@ -227,6 +227,25 @@ def build_records() -> list[dict]:
         require(scan["text"], "자동 양면 스캔", "가능", "ADF")
         require(first_print["text"], "첫장 인쇄 시간", "8", "5초 미만")
         require(wired_lan["text"], "LAN", "10Base-T", "100Base-TX")
+        copy_scope_models = [
+            "HL-L2464DW", "DCP-L2605DW", "DCP-L2640DW", "MFC-L2800DW", "MFC-L2805DW",
+            "HL-L2480DW", "DCP-L2680DW", "MFC-L2820DW", "MFC-L2885DW", "MFC-L2880DW",
+            "MFC-L2880DWXL", "MFC-L2920DW",
+        ]
+        copy_scope_text = p132.get_text()
+        require(copy_scope_text, "HL-L2464DW", "DCP-L2605DW", "MFC-L2885DW", "용지의 단면에 복사")
+        copy_scope = {
+            "pdf_page": 132,
+            "text": "복사 절 적용 모델: " + ", ".join(copy_scope_models),
+            "rects": [list(r) for r in p132.search_for("HL-L2464DW")],
+        }
+        standby_note = "대기 모드 및 표준 용지함에서."
+        require(p626.get_text(), standby_note)
+        require(p627.get_text(), standby_note)
+        copy_note = {"pdf_page": 626, "number": 1, "text": standby_note,
+                     "rects": [list(r) for r in p626.search_for(standby_note)]}
+        print_note = {"pdf_page": 627, "number": 4, "text": standby_note,
+                      "rects": [list(r) for r in p627.search_for(standby_note)]}
         records.extend([
             {"record_id": "DUPLEX-COPY", "document_id": "MAN-LASER-CVL2508", "pdf_page": 626,
              "pdf_pages": [626], "models": duplex_models, "scope_status": "explicit models in row",
@@ -237,23 +256,24 @@ def build_records() -> list[dict]:
              "subject": "자동 양면 스캔", "facts": ["가능(ADF에서)"], "conflict": None,
              "source_rows": [scan], "footnotes": []},
             {"record_id": "FIRST-COPY-TIME", "document_id": "MAN-LASER-CVL2508", "pdf_page": 626,
-             "pdf_pages": [626], "models": [],
-             "scope_status": "value is present but this continuation row has no explicit model list; verify model applicability separately",
-             "subject": "첫 복사본 출력 시간", "facts": ["23°C에서 10초 미만", "이 행만으로 특정 모델 적용 여부는 확정하지 않음"],
-             "conflict": None, "source_rows": [first_copy], "footnotes": []},
+             "pdf_pages": [132, 626], "models": copy_scope_models,
+             "scope_status": "copy section model headings on page 132 linked to the specification value on page 626",
+             "subject": "첫 복사본 출력 시간", "facts": ["23°C에서 10초 미만"],
+             "conflict": None, "source_rows": [copy_scope, first_copy], "footnotes": [copy_note]},
             {"record_id": "FIRST-PRINT-TIME", "document_id": "MAN-LASER-CVL2508", "pdf_page": 627,
              "pdf_pages": [627], "models": [],
              "scope_status": "printer specification common row; no model exclusion stated",
              "subject": "첫장 인쇄 시간", "facts": ["23°C에서 8.5초 미만"],
-             "conflict": None, "source_rows": [first_print], "footnotes": []},
+             "conflict": None, "source_rows": [first_print], "footnotes": [print_note]},
             {"record_id": "FIRST-PRINT-COPY-SCOPE", "document_id": "MAN-LASER-CVL2508", "pdf_page": 626,
-             "pdf_pages": [626, 627], "models": [],
-             "scope_status": "cross-section comparison; copy-row applicability must be verified separately",
+             "pdf_pages": [132, 626, 627], "models": copy_scope_models,
+             "scope_status": "page 132 copy-section model headings linked to the copy and print specification rows",
              "subject": "첫장 인쇄 시간과 첫 복사본 출력 시간 비교",
              "facts": ["첫장 인쇄: 23°C에서 8.5초 미만",
-                       "첫 복사본: 23°C에서 10초 미만 값은 있으나 이 행만으로 특정 질문 모델 적용 여부는 확정하지 않음",
-                       "특정 모델의 복사 적용 근거가 없으면 첫장 인쇄 값만 답하고 첫 복사본 값은 확인 불가로 구분"],
-             "conflict": None, "source_rows": [first_copy, first_print], "footnotes": []},
+                        "첫 복사본: 23°C에서 10초 미만",
+                        "두 값 모두 대기 모드 및 표준 용지함 조건"],
+             "conflict": None, "source_rows": [copy_scope, first_copy, first_print],
+             "footnotes": [copy_note, print_note]},
             {"record_id": "WIRED-LAN-MODELS", "document_id": "MAN-LASER-CVL2508", "pdf_page": 627,
              "pdf_pages": [627],
              "models": ["DCP-L2605DW", "DCP-L2640DW", "HL-L2480DW", "DCP-L2680DW", "MFC-L2800DW",

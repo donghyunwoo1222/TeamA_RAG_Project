@@ -52,6 +52,20 @@ def test_candidate_prompt_preserves_unknown_not_unsupported():
     assert "abstained" in CANDIDATE_PROMPT_SUFFIX
     assert "validated_source" in CANDIDATE_SYSTEM_PROMPT
     assert "전제를 바로잡고" in CANDIDATE_SYSTEM_PROMPT
+    assert "적용 모델 목록에 없음" in CANDIDATE_SYSTEM_PROMPT
+
+
+def test_qsg_narrow_intents_keep_only_the_answer_branch():
+    firmware = search_validated(
+        "MFC-T930DW와 DCP-T530DW의 펌웨어 업데이트 알림 적용 범위", [page()]
+    )
+    characters = search_validated(
+        "DCP-L2605DW 네트워크 키 문자를 어떤 버튼으로 선택하나요?", [page()]
+    )
+    assert [x.get("chunk_id") for x in firmware if x.get("validated_kind") == "qsg"] == ["B12"]
+    assert [x.get("chunk_id") for x in characters if x.get("validated_kind") == "qsg"] == ["B37"]
+    assert not any(x.get("validated_kind") == "table" for x in characters)
+    assert all(x["document_id"] == "QSG-LASER-CVL2480" for x in characters)
 
 
 def test_raw_page_is_not_reintroduced_over_verified_transcription():
