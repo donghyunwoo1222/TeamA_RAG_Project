@@ -98,7 +98,9 @@ def phone_scope_answer(question, pages):
                             and INK_PHONE_SCOPE in p["text"] for p in pages):
         return None
     if model in INK_MFC.split():
-        answer = f"{model}을 팩스 기기로 사용할 때만 전화선 코드를 연결합니다."
+        answer = f"{model}의 전화선 연결은 팩스 기기로 사용할 때만 수행합니다."
+        if re.search(r"팩스[^?.]{0,15}(?:사용하지|쓰지|사용할 계획이 없)", question):
+            answer += " 팩스 기능을 사용하지 않는 경우에는 이 단계를 건너뜁니다."
     else:
         answer = f"{model}은 전화선 코드 연결 단계를 수행할 필요가 없습니다. " \
                  "이 단계는 MFC-T930DW 또는 MFC-T935DW를 팩스 기기로 사용할 때만 수행합니다."
@@ -123,6 +125,86 @@ def referenced_step(question, seed, steps):
     if len(destinations) != 1:
         return ()
     return steps.get((seed["document_id"], destinations.pop()), ())
+
+
+MODEL_NAME = re.compile(r"\b(?:DCP|MFC|HL)-[A-Z0-9]+\b", re.I | re.ASCII)
+STEP_APPLICABILITY = re.compile(r"적용|대상|따라|해야|필요|수행")
+STEP_OVERSCOPE = re.compile(
+    r"미지원|지원(?:되|하)지\s*않|(?:기능|제품|기기|프린터)(?:\s*자체)?(?:는|도|를|을|이|가)?"
+    r"[^.,;]{0,24}(?:불가|사용할 수 없)"
+)
+COMPACT_LIMIT = re.compile(r"\((?P<source>(?P<environment>[A-Za-z][A-Za-z0-9 .-]*)에서 "
+                           r"(?P<action>[가-힣 ]+) 불가)\)")
+PRODUCT_OVERSCOPE = re.compile(
+    r"(?:제품|프린터|기기|본체)(?:\s*자체|도|는|을|를|이|가|까지)+\s*"
+    r"(?:설정하거나\s*)?(?:사용|설치|연결|작동|지원)(?:하|되|할|될)?[^.,;]{0,8}(?:없|않|불가)"
+    r"|수동\s*설정(?:도|은|을|이|까지|는)?\s*(?:사용|진행|선택)?(?:할\s*수\s*)?(?:없|불가|안\s*되)"
+    r"|(?:macOS\s*자체|사용\s*자체)[^.,;]{0,18}(?:불가|없|미지원)"
+    r"|(?:제품|프린터|기기|본체)\s*(?:자체\s*)?사용(?:은|이|도)?\s*(?:불가|미지원)"
+    r"|(?:제품|프린터|기기|본체|수동\s*설정)[^.,;]{0,14}(?:미지원|지원(?:되|하)지\s*않)",
+    re.I,
+)
+
+
+def qsg_limited_answer(question, answer, proof, cited_pages):
+    """Return a source-scoped answer, an empty string to reject, or None to defer."""
+    requested = {model.upper() for model in MODEL_NAME.findall(question)}
+    if not requested:
+        return None
+    query = " ".join(question.split())
+    quote = proof["quote"] if proof else ""
+    normalized_answer = re.sub(r"[*_]", "", answer)
+
+    for page in cited_pages:
+        document = page["document_id"]
+        if document not in SECTIONS or not requested <= set(MODELS[document].split()):
+            continue
+        for section, chunk in zip(SECTIONS[document], guide_chunks(document), strict=True):
+            step, page_number, scope, body = section
+            if page_number != page["pdf_page"] or chunk["text"] not in page["text"]:
+                continue
+            same_step = [candidate[2] for candidate in SECTIONS[document] if candidate[0] == step]
+            # The list is closed only for a whole step, not a model-specific branch of a shared step.
+            if scope and step.isdecimal() and all(other == scope for other in same_step):
+                title = re.split(r"[.(]", body, maxsplit=1)[0].strip()
+                if (title in query and STEP_APPLICABILITY.search(query) and not NEXT_STEP_DETAIL.search(query)
+                    and not re.search(
+                    r"어떻게|순서|버튼|기능.{0,10}지원", query,
+                    )):
+                    if STEP_OVERSCOPE.search(normalized_answer):
+                        return ""
+                    applies = requested & set(scope.split())
+                    outside = requested - applies
+                    parts = [f"빠른 설정 가이드의 {step}단계({title}) 적용 모델은 {', '.join(scope.split())}입니다."]
+                    if applies:
+                        parts.append(f"{', '.join(sorted(applies))}에는 이 단계가 적용됩니다.")
+                    if outside:
+                        parts.append(f"{', '.join(sorted(outside))}에는 이 단계가 적용되지 않습니다.")
+                    if "팩스" in query and "팩스를 사용하지 않으면" in body:
+                        condition = re.search(r"팩스를 사용하지 않으면 (\d+)단계로 이동합니다\.", body)
+                        if condition:
+                            parts.append(f"팩스를 사용하지 않으면 전화선 연결을 건너뛰고 {condition[1]}단계로 이동합니다.")
+                    return " ".join(parts)
+
+            limit = COMPACT_LIMIT.search(body)
+            if not limit:
+                continue
+            environment, action = limit["environment"], limit["action"].strip()
+            if environment.casefold() not in query.casefold() or action not in query:
+                if limit["source"] in quote:
+                    return ""
+                continue
+            if PRODUCT_OVERSCOPE.search(normalized_answer):
+                return ""
+            if re.search(r"수동\s*설정[^?]{0,18}(?:어떻게|무슨 작업|무엇을 하)", query):
+                return None
+            result = f"{environment}에서는 {action}을 사용할 수 없습니다."
+            if "수동 설정" in query:
+                destination = re.search(r"수동 설정은 (\d+)단계로 이동합니다\.", body)
+                if destination:
+                    result += f" 수동 설정은 {destination[1]}단계로 이동합니다."
+            return result
+    return None
 
 
 def guide_chunks(document):
