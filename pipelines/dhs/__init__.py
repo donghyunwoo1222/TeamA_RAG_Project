@@ -10,7 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from .official import ABSTENTION, EMBEDDING_MODEL, embed, generate, openai_client
-from .setup_guide import INK, LASER, PAGE_COUNTS, guide_chunks
+from .setup_guide import INK, LASER, PAGE_COUNTS, guide_chunks, include_phone_scope, phone_scope_answer
 
 
 DATA_DIR = Path(__file__).resolve().parents[2] / "data"
@@ -183,7 +183,7 @@ def read_index(official=False, mode=None):
 
 
 def row_index_path(data_dir=DATA_DIR):
-    return index_path(data_dir, mode="steps").with_name("brother-v2.manual-rows.v1.json.gz")
+    return index_path(data_dir, mode="steps").with_name("brother-v2.manual-rows.v2.json.gz")
 
 
 def read_row_index():
@@ -303,6 +303,7 @@ def search_context(index, question, selected, official=False):
         page_index = read_index(official=official, mode="pages")
         extra = page_backed_fragment(index, page_index, question, selected)
     context = citation_pages(index["chunks"], question, selected, extra_fragment=extra)
+    context = include_phone_scope(context, question)
     table_mode = manual_table_mode()
     if table_mode == "on":
         from .manual_tables import supplement_tables
@@ -637,6 +638,8 @@ def answer(question):
 
             grounding = generation_grounding(question, results, read_row_index())
             result = generate(client, question, results, draft, embedding_model, grounding=grounding)
+            if phone := phone_scope_answer(question, results):
+                return {**result, **phone}
             if missing_item(question, read_row_index()):
                 return {**result, "answer": ABSTENTION, "evidence": [], "abstained": True, "verification": "item_absent"}
             return verify_values(result, question, grounding, read_row_index())
@@ -644,6 +647,8 @@ def answer(question):
 
     pages = search(question)
     result = extracted_answer(question, pages)
+    if phone := phone_scope_answer(question, pages):
+        result.update(phone)
     if manual_table_mode() == "rows" and not result["abstained"]:
         from .manual_rows import generation_grounding
 

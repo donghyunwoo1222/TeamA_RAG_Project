@@ -29,6 +29,10 @@ INTENTS = {
     "first_copy": r"첫\s*(?:복사본|복사)\s*(?:출력\s*)?(?:시간|걸리)",
     "ink_power": r"소비\s*전력|전력\s*소비|와트|W",
     "ink_noise": r"음압|소음\s*레벨|dB|데시벨",
+    "glass_scan_area": r"스캔.*(?:범위|영역|폭|너비|길이)|(?:폭|너비|길이).*스캔",
+    "glass_document": r"(?:원본|문서|원고).*크기",
+    "manual_feed_dimensions": r"수동\s*급지.*(?:폭|너비|길이|크기)",
+    "pc_fax_receive": r"PC[ -]*Fax.*수신",
 }
 
 
@@ -135,6 +139,28 @@ def restore_rows(chunks, manual_ids):
             ("2",),
         )
         match_row(
+            "스캐너 사양", "glass_scan_area", "스캐너 유리 단면 스캔 가능 영역",
+            r"^(?P<item>스캔 너비 및 길이\n\(단면 문서\)\n\(스캐너 유리\))\n"
+            r"(?P<value>폭: 최대 [\d.]+mm\n길이: 최대 [\d.]+mm)$",
+        )
+        match_row(
+            "문서 크기 사양", "glass_document", "스캐너 유리 원본 문서 크기",
+            r"^(?P<value>스캐너 유리 폭 최대 [\d.]+mm\n스캐너 유리 길이 최대 [\d.]+mm)$",
+        )
+        match_row(
+            "인쇄 용지 사양", "manual_feed_dimensions", "수동 급지 슬롯 · 폭, 길이, 용량",
+            r"^(?P<item>수동 급지 슬롯) 용지 유형 [^\n]+\n[^\n]+\n"
+            r"(?P<value>용지 크기 • 너비:\n[\d.]+~[\d.]+ mm\n• 길이:\n[\d.]+~[\d.]+ mm)\n"
+            r"• 봉투:\n[^\n]+\n용지 무게 [^\n]+\n(?P<capacity>최대 용지 용량 한 번에 한 장씩)$",
+            value_groups=("value", "capacity"),
+        )
+        match_row(
+            "네트워크 사양", "pc_fax_receive", "PC-Fax 수신 · Windows만 해당",
+            r"^• (?P<scope>\([A-Z0-9/-]+\))\n"
+            r"(?P<value>네트워크 인쇄, 네트워크 스캔, PC-Fax 송신 및 PC-Fax 수신\(Windows만 해당\)"
+            r"을 위해 제품을 네트워\n크에 연결할 수 있습니다\.)$",
+        )
+        match_row(
             "프린터 사양", "width", "인쇄 폭 · 여백 없이 인쇄",
             r"^(?P<value>인쇄 폭 1 \d+mm\n여백 없이 인쇄 2: \d+mm)$",
             ("1", "2"),
@@ -168,6 +194,10 @@ def add_row_evidence(context, question, index, ranked):
         kinds.discard("weight")
     if re.search(r"문서\s*(?:길이|너비|크기)|\d+\s*mm", question, re.I):
         kinds.discard("adf")
+    if not re.search(r"스캐너\s*유리|평판", question):
+        kinds -= {"glass_scan_area", "glass_document"}
+    if "glass_scan_area" in kinds and not re.search(r"(?:허용|넣|올려).*문서\s*크기|원본\s*문서\s*크기", question):
+        kinds.discard("glass_document")
     # A named but unsupported model must never fall back to a similar model.
     if not requested:
         return context
@@ -282,6 +312,20 @@ def verify_values(result, question, grounding, row_index):
     """
     if result["abstained"]:
         return result
+    dimensions = [row for row in grounding["rows"].values()
+                  if row["kind"] in {"glass_scan_area", "glass_document"}]
+    if (len(dimensions) == 1 and len(grounding["requested_models"]) == 1
+            and re.search(r"폭|너비", question) and "길이" in question
+            and not re.search(r"ADF|해상도|비교|차이", question, re.I)):
+        row = dimensions[0]
+        sizes = re.findall(r"([\d.]+)\s*mm", row["display"])
+        answer_sizes = re.findall(r"([\d.]+)\s*(?=mm|×|x)", result["answer"], re.I)
+        if len(sizes) == 2 and (answer_sizes != sizes or any(
+                f"{c['document_id']}#p{c['pdf_page']}" not in row["core"] for c in result["evidence"])):
+            document, pdf_page = row["core"][0].split("#p")
+            return {**result, "answer": f"{row['label']}은 폭 최대 {sizes[0]} mm, 길이 최대 {sizes[1]} mm입니다.",
+                    "evidence": [{"document_id": document, "pdf_page": int(pdf_page)}],
+                    "verification": "rebuilt_from_row"}
     requested = [m for m in dict.fromkeys(MODEL.findall(question.upper())) if m in grounding["requested_models"]]
     rows = {rid: r for rid, r in grounding["rows"].items() if r.get("display") and set(r["models"]) & set(requested)}
     allowed = defaultdict(set)
