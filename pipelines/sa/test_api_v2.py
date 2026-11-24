@@ -102,7 +102,21 @@ class ResponseTest(unittest.TestCase):
             result = answer_from_results(QUESTION, [])
         request.assert_not_called()
         self.assertTrue(result["abstained"])
+        self.assertIs(type(result["abstained"]), bool)
+        self.assertEqual(result["evidence"], [])
         self.assertEqual(result["usage"], api.response_usage(api.DEFAULT_MODEL, 0, 0))
+
+    def test_model_refusal_is_returned_as_boolean_true_with_no_evidence(self):
+        refused = completion(content=json.dumps({
+            "answer": "검색된 설명서에서 답할 근거를 확인하지 못했습니다.",
+            "abstained": True,
+            "citation_ids": [],
+        }))
+        with patch.object(api, "local_settings", return_value={"OPENAI_API_KEY": "mock-key"}), \
+             patch.object(api, "request_completion", return_value=refused):
+            result = answer_from_results(QUESTION, PAGES)
+        self.assertIs(result["abstained"], True)
+        self.assertEqual(result["evidence"], [])
 
     def test_invalid_model_config_prevents_the_call(self):
         with patch.dict(api.os.environ, {"OPENAI_MODEL": "other-model"}, clear=True), \
