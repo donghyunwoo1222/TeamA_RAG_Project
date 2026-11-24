@@ -662,6 +662,8 @@ class CatalogBoostTest(unittest.TestCase):
         masked = retrieve.catalog_boost(ranked, chunks, {("D", 10)}, mask=[True, True, False])
         self.assertEqual([i for i, _ in masked], [1, 0])
         self.assertEqual(ranked, [(0, 0.03), (1, 0.02)])  # input not changed
+        rescaled = retrieve.catalog_boost([(0, 0.9), (1, 0.2)], chunks, {("D", 10)}, bonus=1.0)  # re-ranker scale
+        self.assertEqual([i for i, _ in rescaled], [1, 2, 0])  # chunk 1: 0.2 + 1.0, chunk 2 enters with 1.0
 
 
 class PostRankingTest(unittest.TestCase):

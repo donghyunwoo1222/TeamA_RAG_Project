@@ -154,7 +154,8 @@ def evaluate(retriever, chunks, parents, questions, use_filter, meta, log, qcach
                 ranked = rt.section_fusion(ranked, chunks, parents)
             if catalog_boost:
                 sources = rt.attribute_sources(q["question"], targets)
-                ranked = rt.catalog_boost(ranked, chunks, sources, mask)[:CANDIDATES]
+                bonus = 1.0 if isinstance(retriever, rt.RerankRetriever) else None  # re-ranker score scale
+                ranked = rt.catalog_boost(ranked, chunks, sources, mask, bonus=bonus)[:CANDIDATES]
         elif qcache is not None:
             qvec, embed_seconds = qcache.get(q["question"])
             ranked, seconds = rt.timed(retriever.search, q["question"], mask, CANDIDATES, query_vector=qvec)
@@ -605,7 +606,8 @@ def main(argv=None):
                         for top_n, reranker in rerankers.items():
                             for field, field_texts in texts.items():
                                 label = (f"rerank-{key}{suffix} n{top_n} [{field}]"
-                                         + hybrid_suffix(k_rrf, cand, weights, mm))
+                                         + hybrid_suffix(k_rrf, cand, weights, mm)
+                                         + (" +catalog" if args.catalog_boost else ""))
                                 retriever = rt.RerankRetriever(base, reranker, field_texts)
                                 indexes.append((chunks_path.stem, label, chunks, parents, retriever, qcaches[key], mm))
 
@@ -627,7 +629,7 @@ def main(argv=None):
                 for mode in filters:
                     meta = {"question_set": qpath.name, "name": name, "retriever": rname, "filter": mode}
                     rows = evaluate(retriever, chunks, parents, questions, mode == "on", meta, log, qcache,
-                                    mm or "per_model", args.catalog_boost and rname.startswith("hybrid-"),
+                                    mm or "per_model", args.catalog_boost and rname.startswith(("hybrid-", "rerank-")),
                                     tuple(args.post) if rname.startswith("hybrid-") else ())
                     variants.append({"name": name, "retriever": rname, "filter": mode, "units": len(chunks),
                                      "rows": rows, "summary": summarize(rows)})
