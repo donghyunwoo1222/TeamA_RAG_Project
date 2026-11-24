@@ -79,6 +79,14 @@ DOCUMENTS = {
     },
 }
 
+# PyMuPDF misses the continuation of the inkjet manual's "크기" table on PDF page 457
+# (inside section MAN-INKJET-CVT830#s0314). The page is a ruled table continuation, but
+# find_tables() returns no table there; use the existing pdfplumber rescue path for this page
+# when building the normal e2 output. Keep the fallback scoped so other sections retain e2 output.
+TARGETED_TABLE_FALLBACK_PAGES = {
+    "MAN-INKJET-CVT830": frozenset({457}),
+}
+
 MODEL = re.compile(r"\b(?:DCP|MFC|HL)-[A-Z0-9]+\b", re.ASCII | re.I)
 HOME = re.compile(r"^\s*Home\s*>")
 RELATED_MODELS = re.compile(r"^\s*관련\s*모델\s*:")
@@ -455,10 +463,12 @@ def detect_all(path, page_count, workers):
 class TableDetector:
     """Detect tables per page and tag the lines inside each table with its Markdown."""
 
-    def __init__(self, path, fallback=False, workers=1):
+    def __init__(self, path, fallback=False, workers=1, fallback_pages=None):
         import pymupdf
 
-        self.fallback, self.plumber = fallback, None
+        self.fallback = fallback
+        self.fallback_pages = None if fallback_pages is None else frozenset(fallback_pages)
+        self.plumber = None
         with pymupdf.open(path) as doc:
             page_count = doc.page_count
         self.found = detect_all(path, page_count, workers)
@@ -550,7 +560,8 @@ class TableDetector:
         stats["tables_pymupdf"] += len(tables)
         if tables:
             stats["table_pages_pymupdf"] += 1
-        elif table_like and self.plumber is not None:
+        elif (table_like and self.plumber is not None
+              and (self.fallback_pages is None or number in self.fallback_pages)):
             stats["fallback_pages_tried"] += 1
             tables = self.plumber_tables(number, stats)
             stats["tables_pdfplumber"] += len(tables)
@@ -1137,7 +1148,11 @@ TABLE_RULES = {"e1": tables_e1, "e2": tables_markdown, "e3": tables_markdown}
 
 def parse_document(doc_id, path, cfg, args):
     stats = Counter()
-    tables = (TableDetector(path, fallback=args.tables == "e3", workers=args.table_workers)
+    targeted_fallback = (TARGETED_TABLE_FALLBACK_PAGES.get(doc_id, frozenset())
+                         if args.tables == "e2" else None)
+    use_fallback = args.tables == "e3" or bool(targeted_fallback)
+    tables = (TableDetector(path, fallback=use_fallback, workers=args.table_workers,
+                            fallback_pages=targeted_fallback)
               if args.tables in ("e2", "e3") else None)
     pages, toc = EXTRACTORS[args.extractor](path, cfg["page_offset"], stats, tables=tables)
     stats["pages"] = len(pages)
@@ -1289,7 +1304,7 @@ def main(argv=None):
                 for entry in stats.get("page_tables_log", []):
                     if " skipped:" in entry or "row_joined" in entry:
                         print(f"    {entry}")
-            if args.tables == "e3":
+            if args.tables == "e3" or stats["fallback_pages_tried"]:
                 print(f"  pdfplumber fallback: table-like pages {stats['table_like_pages']}, "
                       f"tried {stats['fallback_pages_tried']} (no pymupdf table), "
                       f"found lines {stats['fallback_found_lines']} / text {stats['fallback_found_text']}, "

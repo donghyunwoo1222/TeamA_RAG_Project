@@ -43,7 +43,7 @@ REASONING_EFFORT = "low"
 
 
 # Step 4 prompt rules (D1 baseline review): appended to the base prompt for "v2". "v1" = base prompt only.
-PROMPT_VERSIONS = ("v1", "v2")
+PROMPT_VERSIONS = ("v1", "v2", "v3")
 PROMPT_RULES_V2 = (
     "질문이 묻는 장치·기능이 근거상 [질문 모델]에 없으면, 없다고 답하고 근거에 나온 그 모델의 대체 장치·방법을 "
     "근거대로 안내하세요.",
@@ -54,12 +54,34 @@ PROMPT_RULES_V2 = (
 )
 
 
+# v3 (stage-4 Step 2, D1-03 decision 11/24): rule 3 of the base prompt limited [NO_ANSWER] to question
+# TYPES the manual never covers (price, release date...), so a spec question whose value is missing got a
+# "확인되지 않습니다" sentence with abstained=false. v3 replaces rule 3: missing value -> marker alone.
+PROMPT_RULE3_V3 = (
+    "3. [NO_ANSWER]는 질문이 묻는 핵심 값·절차가 [근거]에 전혀 없을 때만, 다른 말 없이 출력하세요. "
+    "출력하기 전에 모든 근거의 본문·표 행·각주에서 [질문 모델](여러 모델을 묶어 적은 목록 포함)과 질문 항목을 "
+    "같은 뜻의 다른 표현까지 넣어 다시 찾아보세요(예: '보관 시 온도'와 '보관', 'ADF'와 '자동 문서 공급장치'). "
+    "관련 값이 하나라도 있으면 [NO_ANSWER] 대신 그 값을 근거대로 답하세요. "
+    "근거가 그 정보를 다른 곳(웹사이트, 대리점 등)에서 확인하라고만 안내하거나, 설명서가 다루지 않는 종류의 "
+    "정보(출시일, 가격, 판매량, 서비스 센터 운영 시간 등)를 묻는 경우는 [NO_ANSWER]입니다. "
+    "질문이 여러 항목을 묻고 그중 일부만 근거에 있으면, 있는 부분을 답하고 없는 부분만 "
+    "'설명서에서 확인되지 않습니다'라고 밝히세요. 질문 모델에 그 기능·장치가 없다고 근거에 나와 있으면 "
+    "그것은 답이므로 [NO_ANSWER]를 쓰지 마세요."
+)
+RULE3 = re.compile(r"^3\. .*$", re.M)
+
+
 def answer_prompt(base, version="v1"):
-    """System prompt for the answer call: `base` for v1, base + numbered PROMPT_RULES_V2 for v2."""
+    """System prompt for the answer call: `base` for v1, base + numbered PROMPT_RULES_V2 for v2,
+    and for v3 the v2 prompt with rule 3 replaced by PROMPT_RULE3_V3."""
     if version not in PROMPT_VERSIONS:
         raise ValueError(f"prompt version {version!r} not in {PROMPT_VERSIONS}")
     if version == "v1":
         return base
+    if version == "v3":
+        if len(RULE3.findall(base)) != 1:
+            raise ValueError("v3 needs exactly one rule 3 line in the base prompt")
+        base = RULE3.sub(lambda _m: PROMPT_RULE3_V3, base)
     count = len(re.findall(r"^\d+\. ", base, re.M))
     return base + "".join(f"\n{count + i}. {rule}" for i, rule in enumerate(PROMPT_RULES_V2, 1))
 

@@ -1064,7 +1064,18 @@ def split_parent_d(parent, mapper, small_tokens, glue_fallout=True, fix=False, m
     prefix = parent_prefix(parent)
     body = lines[len(prefix):]
     headers = row_headers(body)
+    carry_blank_header = fix and parent.get("block_id") == "MAN-INKJET-CVT830#s0314"
     columns = column_rows(body, headers) if fix else {}
+    if carry_blank_header:
+        # The dimensions table continues on PDF page 458 with a blank merged-cell header.
+        # Its first model/value row looks like a column-name row to column_rows(); keep it as data
+        # so fill_row_head can inherit "크기" across the blank page-continuation header.
+        column_texts = {line.text.strip() for line in columns.values()}
+        for index, header in headers.items():
+            key = id(header[0])
+            if (key in columns and row_head(body, index, header[0].text.strip(), column_texts,
+                                            carry_blank_header=True) == "크기"):
+                columns.pop(key)
     header_texts = {line.text.strip() for header in headers.values() for line in header}
     header_texts |= {line.text.strip() for line in columns.values()}
     budget = small_tokens - count_tokens("\n".join(prefix)) - 2
@@ -1076,7 +1087,8 @@ def split_parent_d(parent, mapper, small_tokens, glue_fallout=True, fix=False, m
             continue
         piece = repeat_row_header(piece, body, headers, fix)  # may go over the budget by one header
         if fix:
-            piece = fill_row_head(add_column_row(piece, body, headers, columns), body, headers, columns)
+            piece = fill_row_head(add_column_row(piece, body, headers, columns), body, headers, columns,
+                                  carry_blank_header=carry_blank_header)
         pieces.append(piece)
     if fix:
         pieces = carry_group_lines(pieces)
@@ -1130,7 +1142,7 @@ def add_column_row(piece, body, headers, columns):
     return out
 
 
-def fill_row_head(piece, body, headers, columns):
+def fill_row_head(piece, body, headers, columns, carry_blank_header=False):
     """If the first data row of the piece's table has an empty first cell (a continuation row),
     put back the first cell of the nearest earlier row of that table that has one (the row
     head, with its model condition)."""
@@ -1149,7 +1161,8 @@ def fill_row_head(piece, body, headers, columns):
     index = body_index(row, body)
     if index is None or index not in headers:
         return piece
-    head = row_head(body, index, headers[index][0].text.strip(), column_texts)
+    head = row_head(body, index, headers[index][0].text.strip(), column_texts,
+                    carry_blank_header=carry_blank_header)
     if not head:
         return piece
     text = row.text.strip()
@@ -1157,7 +1170,7 @@ def fill_row_head(piece, body, headers, columns):
     return piece[:position] + [filled] + piece[position + 1:]
 
 
-def row_head(body, index, header_text, column_texts):
+def row_head(body, index, header_text, column_texts, carry_blank_header=False):
     """First cell of the nearest row before body[index] that has one, within the same table
     (a repeated header with the same text is the same table; another header ends the search)."""
     for i in range(index - 1, -1, -1):
@@ -1166,6 +1179,8 @@ def row_head(body, index, header_text, column_texts):
             continue
         if is_header_row(body, i):
             if text == header_text:
+                continue
+            if carry_blank_header and not any(cells(text)) and not any(cells(header_text)):
                 continue
             return None
         if not TABLE_LINE.match(text):
