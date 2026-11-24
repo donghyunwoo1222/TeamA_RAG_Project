@@ -76,7 +76,7 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8")
 
     parser = argparse.ArgumentParser(description="Run a Brother RAG pipeline")
-    parser.add_argument("--pipeline", required=True, choices=("sa", "dh", "jb"))
+    parser.add_argument("--pipeline", required=True, choices=("sa", "dh", "jb", "dhs"))
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--build", action="store_true")
     mode.add_argument("--question")
