@@ -14,7 +14,8 @@ answer(question); responses follow the Team Agent API (docs/project-plan.md sect
                 Team Agent API v2 usage in every response (docs/official-submission.md section 5); one log
                 line per question in data/.logs/jb/retrieval.jsonl (abstain_reason, generation seconds,
                 tokens, prompt length, generation_error); DEFAULTS["evidence_order"] = "cited_first" puts the
-                pages of the parents the LLM cited ("근거: [2][7]", parse_cited) first in the evidence
+                pages of the parents the LLM cited ("근거: [2][7]", parse_cited) first in the evidence;
+                DEFAULTS["rewrite"] searches with gpt-6-luna rewritten queries (rewrite.py, log "rewrite")
 """
 
 import gzip
@@ -112,6 +113,14 @@ DEFAULTS = {
     # usage.cache_hit=true (official rule, cache.HIT_USAGE), a miss usage.cache_hit=false; the log keeps the
     # original call's usage. Read at call time. Measurement: artifacts/stage4_cache.md.
     "cache": {"answer": False, "query_embedding": False},
+    # Query rewrite (stage-4 Step 5, pipelines/jb/rewrite.py): one gpt-6-luna call (reasoning low, JSON, 5 s)
+    # turns the question into search queries in manual terms; the model filter, scope checks and the answer
+    # LLM keep the original question. None = off. {"mode": "expand", ...}: one search over "question +
+    # rewritten query" (its rrf_top1 is the abstain signal). {"mode": "multi", "max_queries": 3}: original +
+    # up to 2 rewritten queries searched one by one and fused with RRF (abstain signal stays the original
+    # search's rrf_top1, whose scale the threshold was set on). The call's tokens are added to usage; a
+    # failed / timed-out call searches the original question. Read at call time. artifacts/stage4_rewrite.md.
+    "rewrite": None,
 }
 EVIDENCE_ORDERS = ("retrieval", "cited_first")
 MANUAL_CHUNKS_FILE = ARTIFACTS / "chunks.jsonl"
@@ -214,6 +223,9 @@ def check_defaults():
         problems.append(f"PROMPT_VERSION {PROMPT_VERSION!r} not in {gen.PROMPT_VERSIONS}")
     if DEFAULTS.get("evidence_order", "retrieval") not in EVIDENCE_ORDERS:
         problems.append(f"evidence_order {DEFAULTS.get('evidence_order')!r} not in {EVIDENCE_ORDERS}")
+    from pipelines.jb import rewrite as rw
+
+    problems += rw.check_config(DEFAULTS.get("rewrite"))
     if problems:
         raise ValueError("jb defaults disagree: " + "; ".join(problems))
 
@@ -509,11 +521,29 @@ def run_search(question, request_id=None):
         record["timings_ms"]["total"] = round((time.perf_counter() - started) * 1000, 3)
         return result
 
+    config = DEFAULTS.get("rewrite")
+    pending = None
+    if config:
+        # The rewrite call runs while the original question is embedded (it is bounded by rewrite.TIMEOUT_S).
+        from concurrent.futures import ThreadPoolExecutor
+
+        from pipelines.jb import rewrite as rw
+
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jb-rewrite")
+        pending = pool.submit(rw.rewrite, question, config["mode"], config.get("max_queries", 3))
+        pool.shutdown(wait=False)
     embed_info = {}
     vector, seconds, error = embed_question(index, question, embed_info)
     record["timings_ms"]["embed_query"] = round(seconds * 1000, 3)
     if "cache_hit" in embed_info:
         record["embedding"]["cache_hit"] = embed_info["cache_hit"]
+    if pending is not None:
+        info = pending.result()
+        result["rewrite"] = info
+        record["rewrite"] = {"mode": config["mode"], "max_queries": config.get("max_queries", 3),
+                             **{k: info[k] for k in ("ok", "queries", "dropped", "seconds", "tokens", "error")},
+                             "used": False, "search_queries": [question]}
+        record["timings_ms"]["rewrite"] = round(info["seconds"] * 1000, 3)
     detail = {}
     if vector is not None and index.retriever == "vector":
         # Search A: one Vector search with the model filter (union mask for multi-model questions).
@@ -537,10 +567,94 @@ def run_search(question, request_id=None):
         ranked, seconds = rt.timed(index.bm25.search, question, rt.model_mask(chunks, targets), SEARCH_K)
         rt.add_stage(record, "bm25", ranked, chunks, seconds)
         result["signal"] = {"bm25_top1": ranked[0][1] if ranked else 0.0}
+    if vector is not None and (result.get("rewrite") or {}).get("queries"):
+        ranked, result["signal"] = rewrite_search(index, question, targets, ranked, result["signal"],
+                                                  result["rewrite"]["queries"], config["mode"], record)
     result["ranked"] = ranked
     record["signal"] = {k: round(float(v), 6) for k, v in result["signal"].items()}
     record["timings_ms"]["total"] = round((time.perf_counter() - started) * 1000, 3)
     return result
+
+
+def search_one(index, text, vector, targets):
+    """(ranked, detail, signal) of one search text with the index retriever and the question's model filter."""
+    from pipelines.jb import retrieve as rt
+
+    chunks, parents = index.chunks, index.parents
+    if index.retriever == "vector":
+        ranked, seconds = rt.timed(index.vector.search, text, rt.model_mask(chunks, targets), SEARCH_K,
+                                   query_vector=vector)
+        return ranked, {"stages": {"vector": ranked}, "timings": {"vector": seconds}}, {
+            "vector_top1": ranked[0][1] if ranked else 0.0}
+    detail = {}
+    ranked = rt.search_question(index.hybrid, text, chunks, parents, targets, SEARCH_K, vector,
+                                index.multi_model, detail)
+    vector_hits = detail.get("stages", {}).get("vector") or []
+    return ranked, detail, {"vector_top1": vector_hits[0][1] if vector_hits else 0.0,
+                            "rrf_top1": ranked[0][1] if ranked else 0.0}
+
+
+def _stage_list(ranked, chunks):
+    return [{"rank": r, "chunk_id": chunks[i]["chunk_id"], "score": round(float(s), 6)}
+            for r, (i, s) in enumerate(ranked[:SEARCH_K], 1)]
+
+
+def rewrite_search(index, question, targets, ranked, signal, queries, mode, record):
+    """Ranking and abstain signal after the query rewrite (DEFAULTS["rewrite"]); `ranked` / `signal` are
+    those of the original question. A rewritten text whose embedding fails is skipped (original kept).
+    expand: one search over rewrite.expand_text(question, queries); its signal replaces the original.
+    multi:  the original ranking and one search per rewritten query fused with rt.rrf (same k_rrf); the
+            signal stays the original search's (the threshold scale), plus "fused_top1".
+    The log keeps the original ranking as stages.original_<stage> and the final one under the usual name."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from pipelines.jb import retrieve as rt
+    from pipelines.jb import rewrite as rw
+
+    chunks = index.chunks
+    info = record["rewrite"]
+    info["original_signal"] = {k: round(float(v), 6) for k, v in signal.items()}
+    texts = [rw.expand_text(question, queries)] if mode == "expand" else list(queries)
+    started = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=len(texts), thread_name_prefix="jb-rewrite-embed") as pool:
+        embedded = list(pool.map(lambda text: embed_question(index, text), texts))
+    record["timings_ms"]["embed_rewrite"] = round((time.perf_counter() - started) * 1000, 3)
+    errors = [error for vector, _s, error in embedded if vector is None]
+    if errors:
+        info["embed_errors"] = errors
+    final = "vector" if index.retriever == "vector" else "hybrid"
+    if mode == "expand":
+        vector = embedded[0][0]
+        if vector is None:
+            return ranked, signal
+        new_ranked, detail, new_signal = search_one(index, texts[0], vector, targets)
+        for stage in list(record["stages"]):
+            record["stages"][f"original_{stage}"] = record["stages"].pop(stage)
+        if index.retriever == "vector":
+            rt.add_stage(record, "vector", new_ranked, chunks, detail["timings"]["vector"])
+        else:
+            rt.add_hybrid_detail(record, detail, chunks, keep=SEARCH_K)
+        info.update(used=True, search_queries=texts)
+        return new_ranked, new_signal
+    lists, used = [ranked], [question]
+    for n, (text, (vector, _s, _e)) in enumerate(zip(texts, embedded), 1):
+        if vector is None:
+            continue
+        extra, _detail, extra_signal = search_one(index, text, vector, targets)
+        record["stages"][f"rewrite{n}"] = _stage_list(extra, chunks)
+        info.setdefault("rewrite_signals", []).append({k: round(float(v), 6) for k, v in extra_signal.items()})
+        lists.append(extra)
+        used.append(text)
+    if len(lists) == 1:
+        return ranked, signal
+    k_rrf = getattr(index.hybrid, "k_rrf", rt.HYBRID_K_RRF)
+    fused, seconds = rt.timed(rt.rrf, lists, k_rrf)
+    fused = fused[:SEARCH_K]
+    record["stages"][f"original_{final}"] = record["stages"].get(final)
+    record["stages"][final] = _stage_list(fused, chunks)
+    record["timings_ms"]["rewrite_rrf"] = round(seconds * 1000, 3)
+    info.update(used=True, search_queries=used)
+    return fused, {**signal, "fused_top1": fused[0][1] if fused else 0.0}
 
 
 def search(question):
@@ -1196,7 +1310,12 @@ def _answer(question, request_id, started, state):
                          "value": (result["signal"] or {}).get(ABSTAIN_SIGNAL), "reason": reason}
     embedding_model = getattr(index, "meta", {}).get("config", {}).get("embedding", {}).get("model")
     state["embedding_model"] = embedding_model
-    usage = make_usage(embedding_model=embedding_model)   # responses without an LLM call: tokens 0
+    # Query-rewrite call (DEFAULTS["rewrite"]): its tokens are part of every response's usage, abstentions
+    # included (official rule: usage sums all LLM calls made for the question).
+    spent = (result.get("rewrite") or {}).get("tokens") or {}
+    rw_in, rw_out = int(spent.get("input_tokens", 0)), int(spent.get("output_tokens", 0))
+    state["tokens"] = (rw_in, rw_out)
+    usage = make_usage(rw_in, rw_out, embedding_model)   # responses without an answer call: rewrite tokens only
 
     if reason in ("out_of_scope", "unknown_model"):
         kind = "abstain"
@@ -1226,8 +1345,8 @@ def _answer(question, request_id, started, state):
                 except Exception as error:  # noqa: BLE001  the safety net must not break the answer
                     record["neighbor"] = {"enabled": True, "added": [], "error": error_text(error)}
             generated = llm_answer(question, llm_evidence, parents, result["targets"], record, started)
-            state["tokens"] = (generated["input_tokens"], generated["output_tokens"])
-            usage = make_usage(generated["input_tokens"], generated["output_tokens"], embedding_model)
+            state["tokens"] = (generated["input_tokens"] + rw_in, generated["output_tokens"] + rw_out)
+            usage = make_usage(*state["tokens"], embedding_model)
             if generated["abstained"]:
                 # The LLM's own tokens are reported: the call was made (docs/official-submission.md 5).
                 kind, text, reason = "llm_abstain", ABSTAIN_TEXT, "llm_no_answer"

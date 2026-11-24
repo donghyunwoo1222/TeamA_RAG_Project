@@ -1252,5 +1252,241 @@ class CacheTest(unittest.TestCase):
         self.assertNotIn(jb.index_path().parent, [self.default_dir, *self.default_dir.parents])
 
 
+class RewriteTest(unittest.TestCase):
+    """Query rewrite (stage-4 Step 5): config check, query sanitising, the call's failure paths, the search
+    path (expand / multi / failure) and the usage sum. The real API is never called."""
+
+    QUESTION = "DCP-T730DW 종이 몇 장 들어가요?"
+
+    def setUp(self):
+        from pipelines.jb import rewrite as rw
+
+        self.rw = rw
+
+    # ------------------------------------------------------------ config
+
+    def test_default_off_and_config_check(self):
+        self.assertIsNone(jb.DEFAULTS["rewrite"])
+        check = self.rw.check_config
+        self.assertEqual(check(None), [])
+        self.assertEqual(check({"mode": "expand", "max_queries": 3}), [])
+        self.assertEqual(check({"mode": "multi", "max_queries": 2}), [])
+        self.assertTrue(check({"mode": "hyde"}))
+        self.assertTrue(check({"mode": "multi", "max_queries": 4}))
+        self.assertTrue(check({"mode": "multi", "max_queries": True}))
+        self.assertTrue(check("expand"))
+        with patch.dict(jb.DEFAULTS, {"rewrite": {"mode": "bad"}}), self.assertRaisesRegex(ValueError, "rewrite.mode"):
+            jb.check_defaults()
+        self.assertEqual((self.rw.wanted("expand", 3), self.rw.wanted("multi", 3), self.rw.wanted("multi", 1)),
+                         (1, 2, 0))
+
+    # ------------------------------------------------------------ sanitize
+
+    def test_sanitize_keeps_codes_and_never_adds_models(self):
+        kept, dropped = self.rw.sanitize(self.QUESTION, [
+            "DCP-T730DW 사양 용지 용량 최대 매수",       # kept as is
+            "DCP-T830DW 사양 용지 용량",                 # another model: dropped
+            "T830DW 용지함 용량",                        # variant spelling of another model: dropped
+            "MFC-X9999 용지",                            # unknown code: dropped
+            "  사양   용지 입력\n용량 ",                    # lost the question's model: code put in front
+            "DCP-T730DW 사양 용지 용량 최대 매수",       # duplicate
+            "",
+        ], n=3)
+        self.assertEqual(kept, ["DCP-T730DW 사양 용지 용량 최대 매수", "DCP-T730DW 사양 용지 입력 용량"])
+        reasons = [d["reason"] for d in dropped]
+        self.assertEqual(reasons.count("new_model_code"), 3)
+        self.assertIn("duplicate", reasons)
+        self.assertIn("empty", reasons)
+        kept, dropped = self.rw.sanitize(self.QUESTION, ["DCP-T730DW 가", "DCP-T730DW 나"], n=1)
+        self.assertEqual((kept, dropped[0]["reason"]), (["DCP-T730DW 가"], "over_limit"))
+        # a variant spelling written in the question itself is allowed back
+        kept, _ = self.rw.sanitize("t730dw 용지 걸림", ["T730DW 용지 걸림 해결"], n=1)
+        self.assertEqual(kept, ["T730DW 용지 걸림 해결"])
+        self.assertEqual(self.rw.sanitize(self.QUESTION, [self.QUESTION], n=1)[0], [])   # the question itself
+
+    # ------------------------------------------------------------ the call
+
+    def fake_call(self, text='{"queries": ["DCP-T730DW 사양 용지 용량"]}', status="completed",
+                  usage=None, error=None, sleep=0.0):
+        usage = {"input_tokens": 400, "output_tokens": 60} if usage is None else usage
+
+        def call(messages, **options):
+            self.calls.append((messages, options))
+            if sleep:
+                time.sleep(sleep)
+            if error is not None:
+                raise error
+            return {"text": text, "usage": usage, "status": status}
+        self.calls = []
+        return patch("pipelines.jb.generate.call", call)
+
+    def test_rewrite_ok_uses_low_reasoning_and_short_output(self):
+        with self.fake_call():
+            out = self.rw.rewrite(self.QUESTION, "expand")
+        self.assertEqual((out["ok"], out["queries"], out["error"]), (True, ["DCP-T730DW 사양 용지 용량"], None))
+        self.assertEqual(out["tokens"], {"input_tokens": 400, "output_tokens": 60})
+        messages, options = self.calls[0]
+        self.assertEqual(options["reasoning_effort"], "low")
+        self.assertLessEqual(options["max_output_tokens"], 1000)
+        self.assertLessEqual(options["timeout_s"], 5)
+        self.assertEqual(options["schema"][0], "search_queries")
+        self.assertEqual(messages[-1]["content"], f"[질문] {self.QUESTION}")
+        self.assertIn("1개", messages[0]["content"])
+        with self.fake_call('{"queries": ["a DCP-T730DW", "b DCP-T730DW", "c DCP-T730DW"]}'):
+            out = self.rw.rewrite(self.QUESTION, "multi", 3)
+        self.assertEqual(out["queries"], ["a DCP-T730DW", "b DCP-T730DW"])
+        self.assertIn("2개", self.calls[0][0][0]["content"])
+
+    def test_rewrite_failures_fall_back_and_keep_spent_tokens(self):
+        from pipelines.jb import generate as gen
+
+        cases = [
+            ({"error": RuntimeError("network")}, {"input_tokens": 0, "output_tokens": 0}),
+            ({"error": gen.IncompleteOutput("cut", {"input_tokens": 410, "output_tokens": 600})},
+             {"input_tokens": 410, "output_tokens": 600}),
+            ({"status": "incomplete", "text": ""}, {"input_tokens": 400, "output_tokens": 60}),
+            ({"text": "not json"}, {"input_tokens": 400, "output_tokens": 60}),
+            ({"text": '{"queries": ["DCP-T830DW 용지"]}'}, {"input_tokens": 400, "output_tokens": 60}),
+        ]
+        for i, (kwargs, tokens) in enumerate(cases):
+            with self.subTest(i), self.fake_call(**kwargs):
+                out = self.rw.rewrite(self.QUESTION, "expand")
+                self.assertEqual((out["ok"], out["queries"], out["tokens"]), (False, [], tokens))
+                self.assertTrue(out["error"])
+
+    def test_rewrite_timeout(self):
+        with self.fake_call(sleep=1.0):
+            started = time.perf_counter()
+            out = self.rw.rewrite(self.QUESTION, "expand", timeout_s=0.1)
+        self.assertLess(time.perf_counter() - started, 0.9)
+        self.assertEqual((out["ok"], out["queries"]), (False, []))
+        self.assertIn("TimeoutError", out["error"])
+
+    # ------------------------------------------------------------ search path
+
+    def search_index(self):
+        import types
+
+        chunks = [{"chunk_id": f"c{i}", "document_id": "MAN-INKJET-CVT830", "parent_chunk_id": None,
+                   "pdf_page_start": i, "pdf_page_end": i, "applicable_models": ["DCP-T730DW"]} for i in range(6)]
+        index = types.SimpleNamespace(
+            chunks=chunks, parents={c["chunk_id"]: c for c in chunks}, retriever="hybrid",
+            hybrid=types.SimpleNamespace(k_rrf=60), multi_model="union",
+            meta={"index_run_id": "run-a", "config": {"hybrid": {}, "embedding": {"model": "m", "key": "openai"}}})
+        return index
+
+    def run_search(self, config, rewrite_out, rankings):
+        """run_search with a fake index / embedding / search_question; rankings: {text: ranked}."""
+        import numpy as np
+
+        searched = []
+
+        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail):
+            searched.append((text, set(targets or ())))
+            ranked = rankings[text]
+            detail.update({"stages": {"bm25": ranked, "vector": ranked, "hybrid": ranked}, "timings": {},
+                           "components": {}})
+            return ranked
+
+        def rewrite(question, mode, max_queries):
+            self.assertEqual(question, self.QUESTION)
+            return rewrite_out
+        with patch.dict(jb.DEFAULTS, {"rewrite": config}), \
+                patch.object(jb, "current_index", return_value=self.search_index()), \
+                patch.object(jb, "embed_question", return_value=(np.array([1.0]), 0.01, None)), \
+                patch("pipelines.jb.retrieve.search_question", search_question), \
+                patch.object(self.rw, "rewrite", rewrite):
+            result = jb.run_search(self.QUESTION)
+        return result, searched
+
+    def rewritten(self, queries, ok=True):
+        return {"mode": "x", "ok": ok, "queries": queries, "dropped": [], "seconds": 1.2,
+                "tokens": {"input_tokens": 400, "output_tokens": 60}, "error": None if ok else "TimeoutError"}
+
+    def test_off_never_calls_rewrite(self):
+        original = [(0, 0.03), (1, 0.02)]
+        with patch.object(self.rw, "rewrite", side_effect=AssertionError("rewrite is off")):
+            result, searched = self.run_search(None, None, {self.QUESTION: original})
+        self.assertEqual(result["ranked"], original)
+        self.assertNotIn("rewrite", result["record"])
+        self.assertNotIn("rewrite", result)
+
+    def test_expand_searches_question_plus_query(self):
+        query = "DCP-T730DW 사양 용지 용량"
+        text = f"{self.QUESTION} {query}"
+        original, expanded = [(0, 0.03), (1, 0.02)], [(4, 0.032), (0, 0.03)]
+        result, searched = self.run_search({"mode": "expand", "max_queries": 3}, self.rewritten([query]),
+                                           {self.QUESTION: original, text: expanded})
+        self.assertEqual([t for t, _ in searched], [self.QUESTION, text])
+        self.assertTrue(all(models == {"DCP-T730DW"} for _, models in searched))   # filter = original question
+        self.assertEqual(result["ranked"], expanded)
+        self.assertEqual(result["signal"]["rrf_top1"], 0.032)             # expanded search is the signal
+        log = result["record"]["rewrite"]
+        self.assertEqual((log["used"], log["queries"], log["search_queries"]), (True, [query], [text]))
+        self.assertEqual(log["tokens"], {"input_tokens": 400, "output_tokens": 60})
+        self.assertEqual(log["seconds"], 1.2)
+        self.assertEqual(log["original_signal"]["rrf_top1"], 0.03)
+        self.assertEqual(result["record"]["stages"]["hybrid"][0]["chunk_id"], "c4")
+        self.assertEqual(result["record"]["stages"]["original_hybrid"][0]["chunk_id"], "c0")
+
+    def test_multi_fuses_with_rrf_and_keeps_original_signal(self):
+        from pipelines.jb import retrieve as rt
+
+        q1, q2 = "DCP-T730DW 사양 용지 용량", "DCP-T730DW 용지 넣기"
+        lists = {self.QUESTION: [(0, 0.03), (1, 0.02)], q1: [(2, 0.031), (1, 0.02)], q2: [(1, 0.03), (3, 0.02)]}
+        result, searched = self.run_search({"mode": "multi", "max_queries": 3}, self.rewritten([q1, q2]), lists)
+        self.assertEqual([t for t, _ in searched], [self.QUESTION, q1, q2])
+        fused = rt.rrf([lists[self.QUESTION], lists[q1], lists[q2]], 60)
+        self.assertEqual(result["ranked"], fused)
+        self.assertEqual(result["ranked"][0][0], 1)                       # in all three lists
+        self.assertEqual(result["signal"]["rrf_top1"], 0.03)              # the original search's score
+        self.assertAlmostEqual(result["signal"]["fused_top1"], fused[0][1])
+        log = result["record"]["rewrite"]
+        self.assertEqual(log["search_queries"], [self.QUESTION, q1, q2])
+        self.assertEqual(set(result["record"]["stages"]) >= {"rewrite1", "rewrite2", "original_hybrid"}, True)
+
+    def test_failed_rewrite_searches_the_original_question(self):
+        original = [(0, 0.03), (1, 0.02)]
+        for mode in ("expand", "multi"):
+            with self.subTest(mode):
+                result, searched = self.run_search({"mode": mode, "max_queries": 3}, self.rewritten([], ok=False),
+                                                   {self.QUESTION: original})
+                self.assertEqual([t for t, _ in searched], [self.QUESTION])
+                self.assertEqual(result["ranked"], original)
+                self.assertEqual(result["signal"]["rrf_top1"], 0.03)
+                log = result["record"]["rewrite"]
+                self.assertEqual((log["used"], log["ok"], log["error"]), (False, False, "TimeoutError"))
+                self.assertEqual(log["tokens"]["input_tokens"], 400)       # spent tokens still reported
+
+    # ------------------------------------------------------------ answer
+
+    def answer_with(self, signal=None, llm=None):
+        parents = [parent("A#p10#01", 10, "용지 걸림"), parent("A#p20#01", 20, "드럼 교체")]
+        result = fake_result(FakeIndex(parents), [(0, 0.05), (1, 0.04)], signal=signal)
+        result["rewrite"] = self.rewritten(["DCP-T730DW 사양 용지 용량"])
+        self.logged = []
+        llm = llm or FakeLLM(error=AssertionError("no answer call expected"))
+        with patch.object(jb, "run_search", return_value=result), \
+                patch.object(jb, "write_log", side_effect=self.logged.append), \
+                patch.object(jb, "GENERATION", True), patch("pipelines.jb.generate.generate", llm):
+            return jb.answer(self.QUESTION)
+
+    def test_usage_adds_rewrite_tokens_and_llm_gets_original_question(self):
+        llm = FakeLLM("최대 150매입니다.", 3000, 80)
+        response = self.answer_with(llm=llm)
+        usage = response["usage"]
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]),
+                         (3400, 140, 3540))
+        user = llm.calls[0][0][-1]["content"]
+        self.assertTrue(user.endswith(f"[질문] {self.QUESTION}"))
+        self.assertNotIn("사양 용지 용량", user)
+
+    def test_score_abstention_still_reports_rewrite_tokens(self):
+        response = self.answer_with(signal=0.0)
+        self.assertTrue(response["abstained"])
+        self.assertEqual((response["usage"]["input_tokens"], response["usage"]["output_tokens"]), (400, 60))
+        self.assertEqual(self.logged[0]["abstain_reason"], "low_score")
+
+
 if __name__ == "__main__":
     unittest.main()
