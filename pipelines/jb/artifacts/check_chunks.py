@@ -288,15 +288,177 @@ def determinism(path, blocks_path, tables_path, max_tokens):
     }
 
 
+# ---------------------------------------------------------------- QSG (Step Q5)
+
+QSG_PARENT_ID = re.compile(r"^(?P<doc>[a-z0-9_]+)#s(?P<step>common|\d+)$")
+QSG_CHILD_ID = re.compile(r"^(?P<parent>[a-z0-9_]+#s(?:common|\d+))-b(?P<n>\d+)$")
+
+
+def qsg_paths(children_path):
+    """chunks_qsg[_sup].jsonl -> (parents, excluded, merged children, merged parents, supplement on)."""
+    path = Path(children_path)
+    sup = path.stem.endswith("_sup")
+    suffix = "_sup" if sup else ""
+    return (path.with_name(f"chunks_qsg_B{suffix}.jsonl"), path.with_name(f"qsg_excluded{suffix}.jsonl"),
+            path.with_name(f"chunks_Dp_qsg{suffix}.jsonl"), path.with_name(f"chunks_B_qsg{suffix}.jsonl"), sup)
+
+
+def body_lines(record):
+    return [line for line in record["text"].split("\n")[2:] if line.strip()]  # skip the 2 header lines
+
+
+def check_qsg(children_path, determinism_run, lines):
+    """Schema, parent agreement, scope and merge checks for one QSG children file. Returns failed."""
+    import hashlib
+
+    from pipelines.jb import qsg
+    from pipelines.jb.models import load_catalog
+
+    parents_path, excluded_path_, merged_children, merged_parents, sup = qsg_paths(children_path)
+    children, parents = read_jsonl(children_path), read_jsonl(parents_path)
+    excluded = read_jsonl(excluded_path_) if excluded_path_.exists() else []
+    in_scope = {code for code, attrs in load_catalog().items() if attrs["in_scope"]}
+    fields = CHUNK_FIELDS + qsg.EXTRA_FIELDS
+    by_parent = {p["chunk_id"]: p for p in parents}
+    errors = {name: [] for name in (
+        "duplicate chunk_id", "missing / extra fields", "chunk_id format", "doc_type != qsg",
+        "tokens field != recount", f"tokens > {qsg.MAX_TOKENS}", "empty applicable_models",
+        "codes outside the in-scope models", "unknown parent", "pages outside parent",
+        "models not in parent", "parent models != union of children", "child line missing in parent",
+        "part_index/part_count mismatch", "parent without child", "supplemented flag",
+        "merged manual part changed", "merged QSG part != chunks file",
+    )}
+    for name, records in (("children", children), ("parents", parents)):
+        for cid, count in Counter(r["chunk_id"] for r in records).items():
+            if count > 1:
+                errors["duplicate chunk_id"].append(f"{name}: {cid} x{count}")
+    for record in children + parents:
+        cid = record.get("chunk_id")
+        if tuple(record) != fields:
+            errors["missing / extra fields"].append(cid)
+        if record.get("doc_type") != "qsg":
+            errors["doc_type != qsg"].append(cid)
+        if record["tokens"] != count_tokens(record["text"]):
+            errors["tokens field != recount"].append(cid)
+        if record["tokens"] > qsg.MAX_TOKENS:
+            errors[f"tokens > {qsg.MAX_TOKENS}"].append(f"{cid}: {record['tokens']}")
+        if not record["applicable_models"]:
+            errors["empty applicable_models"].append(cid)
+        outside = sorted(set(record["applicable_models"]) - in_scope)
+        if outside:
+            errors["codes outside the in-scope models"].append(f"{cid}: {outside}")
+        if record["supplemented"] and not sup:
+            errors["supplemented flag"].append(cid)
+    for p in parents:
+        m = QSG_PARENT_ID.match(p["chunk_id"])
+        if not m or m["doc"] != p["document_id"] or m["step"] != p["step"] or p["parent_chunk_id"] is not None:
+            errors["chunk_id format"].append(p["chunk_id"])
+    kids = {}
+    for c in children:
+        m = QSG_CHILD_ID.match(c["chunk_id"])
+        if not m or m["parent"] != c["parent_chunk_id"]:
+            errors["chunk_id format"].append(c["chunk_id"])
+        parent = by_parent.get(c["parent_chunk_id"])
+        if parent is None:
+            errors["unknown parent"].append(c["chunk_id"])
+            continue
+        kids.setdefault(parent["chunk_id"], []).append(c)
+        if not parent["pdf_page_start"] <= c["pdf_page_start"] <= c["pdf_page_end"] <= parent["pdf_page_end"]:
+            errors["pages outside parent"].append(c["chunk_id"])
+        if not set(c["applicable_models"]) <= set(parent["applicable_models"]):
+            errors["models not in parent"].append(c["chunk_id"])
+        parent_body = "\n".join(body_lines(parent))
+        missing = [line for line in body_lines(c) if line not in parent_body]
+        if missing:
+            errors["child line missing in parent"].append(f"{c['chunk_id']}: {missing[0][:40]!r}")
+        if c["supplemented"] and not parent["supplemented"]:
+            errors["supplemented flag"].append(c["chunk_id"])
+    for p in parents:
+        group = kids.get(p["chunk_id"], [])
+        if not group:
+            errors["parent without child"].append(p["chunk_id"])
+            continue
+        union = {m for c in group for m in c["applicable_models"]}
+        if union != set(p["applicable_models"]):
+            errors["parent models != union of children"].append(p["chunk_id"])
+        if sorted(c["part_index"] for c in group) != list(range(1, len(group) + 1)) and not excluded:
+            errors["part_index/part_count mismatch"].append(p["chunk_id"])
+
+    merge_lines = []
+    for merged, manual, qsg_file in ((merged_children, qsg.MANUAL_CHILDREN, Path(children_path)),
+                                     (merged_parents, qsg.MANUAL_PARENTS, parents_path)):
+        if not merged.exists():
+            merge_lines.append(f"  {rel(merged)}: not written (run with --merge)")
+            continue
+        data, manual_bytes = merged.read_bytes(), manual.read_bytes()
+        same = data[:len(manual_bytes)] == manual_bytes
+        if not same:
+            errors["merged manual part changed"].append(rel(merged))
+        if data[len(manual_bytes):] != qsg_file.read_bytes():
+            errors["merged QSG part != chunks file"].append(rel(merged))
+        merge_lines.append(f"  {rel(merged)}: manual {rel(manual)} sha256 {hashlib.sha256(manual_bytes).hexdigest()[:16]}… "
+                           f"prefix {'same' if same else 'DIFFERENT'}, lines {data.count(b'\n')} "
+                           f"= {manual_bytes.count(b'\n')} manual + {data.count(b'\n') - manual_bytes.count(b'\n')} qsg")
+
+    tokens = [r["tokens"] for r in children]
+    lines.append(f"== QSG {rel(children_path)} (parents {rel(parents_path)}, supplement {'on' if sup else 'off'})")
+    for doc in sorted({r["document_id"] for r in parents}):
+        dc = [r["tokens"] for r in children if r["document_id"] == doc]
+        lines.append(f"  {doc}: parents {sum(r['document_id'] == doc for r in parents)}, children {len(dc)}, "
+                     f"child tokens min/median/max {min(dc)}/{statistics.median(dc):g}/{max(dc)}")
+    lines.append(f"  excluded: {len(excluded)}" + "".join(f"\n    {e['chunk_id']}: {e['reason']}" for e in excluded))
+    over = [f"{r['chunk_id']} {r['tokens']}" for r in children + parents if r["tokens"] > qsg.WARN_TOKENS]
+    lines.append(f"  note: tokens > {qsg.WARN_TOKENS} (kept whole, 4.3 decision): {len(over)}")
+    lines.extend(f"    {item}" for item in over)
+    lines.append(f"  supplemented chunks: children {sum(r['supplemented'] for r in children)}, "
+                 f"parents {sum(r['supplemented'] for r in parents)}")
+    lines.append(f"  tokens (children): {min(tokens)}–{max(tokens)}")
+    lines.append("  merge:")
+    lines.extend(merge_lines)
+    lines.append("  errors:")
+    for name, items in errors.items():
+        lines.append(f"    {name}: {len(items)}" + "".join(f"\n      {item}" for item in items[:LIST_LIMIT]))
+    failed = any(errors.values())
+    if determinism_run:
+        outs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            for run in ("run1", "run2"):
+                command = [sys.executable, "-m", "pipelines.jb.qsg", "--merge", "--out-dir", str(Path(tmp) / run),
+                           "--supplement", "on" if sup else "off"]
+                subprocess.run(command, cwd=ROOT, check=True, capture_output=True)
+                outs.append({p.name: p.read_bytes() for p in sorted((Path(tmp) / run).iterdir())})
+        given = {name: (Path(children_path).parent / name).read_bytes() for name in outs[0]
+                 if (Path(children_path).parent / name).exists()}
+        same_runs, same_file = outs[0] == outs[1], outs[0] == given
+        lines.append(f"  determinism (qsg.py --merge run twice, all {len(outs[0])} files byte-compared): "
+                     f"run1 == run2: {same_runs}, run1 == files: {same_file}")
+        failed |= not (same_runs and same_file)
+    lines.append("")
+    return failed
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("files", nargs="+", help="one or two chunks_*.jsonl files")
+    parser.add_argument("files", nargs="+", help="one or two chunks_*.jsonl files (with --qsg: chunks_qsg*.jsonl files)")
+    parser.add_argument("--qsg", action="store_true",
+                        help="check QSG chunk files from pipelines/jb/qsg.py (parents, excluded and merged files are found by name)")
     parser.add_argument("--blocks", default=str(DEFAULT_BLOCKS))
     parser.add_argument("--tables-from", default=str(DEFAULT_TABLES))
     parser.add_argument("--max-tokens", type=int, default=MAX_TOKENS)
     parser.add_argument("--determinism", action="store_true", help="rebuild each file twice and compare chunk_id + text")
     parser.add_argument("--out", help="also write the report here")
     args = parser.parse_args(argv)
+    if args.qsg:
+        lines = []
+        failed = False
+        for file in args.files:
+            failed |= check_qsg(Path(file), args.determinism, lines)
+        lines.append("RESULT: " + ("FAIL" if failed else "OK (errors 0)"))
+        text = "\n".join(lines) + "\n"
+        sys.stdout.write(text)
+        if args.out:
+            Path(args.out).write_text(text, encoding="utf-8", newline="\n")
+        return 1 if failed else 0
     if len(args.files) > 2:
         parser.error("give one or two files")
 

@@ -22,9 +22,9 @@ import uuid
 from pathlib import Path
 
 from pipelines.jb import MODEL
-from pipelines.jb.parse import DOCUMENTS
+from pipelines.jb import models as catalog
 
-TARGET_MODELS = frozenset(model for cfg in DOCUMENTS.values() for model in cfg["targets"])
+TARGET_MODELS = frozenset(catalog.targets())
 EVIDENCE_K = 5
 MAX_RETRIEVED_IDS = 20
 
@@ -73,9 +73,21 @@ def index_text(chunk):
 # ---------------------------------------------------------------- model filter
 
 def question_models(question):
-    """Return (target_models, other_codes) printed in the question, both as sets."""
-    codes = {code.upper() for code in MODEL.findall(question)}
-    return codes & TARGET_MODELS, codes - TARGET_MODELS
+    """Return (target_models, out_of_scope_models) written in the question, both as sets of catalog codes.
+
+    Exact codes and variant spellings (DCP T830DW, t830dw, T830DW, MFC-L2885) are resolved through
+    the model catalog (models.resolve_codes). Codes the catalog does not know, or variants naming
+    more than one model, are in neither set: they neither filter nor trigger the out-of-scope
+    abstention.
+    """
+    inside, outside, _unknown = catalog.resolve_codes(question)
+    return inside, outside
+
+
+def question_unknown_models(question):
+    """Prefixed model codes (DCP/MFC/HL-...) in the question that the catalog does not know (set).
+    They never filter; the answer step abstains ("unknown_model") when they are the only codes."""
+    return catalog.resolve_codes(question)[2]
 
 
 def model_mask(chunks, models):

@@ -1,6 +1,7 @@
 import json
 import time
 import unittest
+from collections import Counter
 from unittest.mock import patch
 
 from pipelines import jb
@@ -32,13 +33,14 @@ class FakeIndex:
         self.chunks = list(parents)
 
 
-def fake_result(index, ranked, targets=("DCP-T730DW",), others=(), signal=None, fallback=None):
+def fake_result(index, ranked, targets=("DCP-T730DW",), others=(), signal=None, fallback=None, unknown=()):
     """signal: value for jb.ABSTAIN_SIGNAL (default: comfortably above any threshold)."""
     scores = {"vector_top1": 0.8, "rrf_top1": 0.049}
     if signal is not None:
         scores[jb.ABSTAIN_SIGNAL] = signal
     return {"index": index, "record": {"abstain": None, "embedding": {}, "timings_ms": {}},
-            "targets": set(targets), "others": set(others), "ranked": ranked, "fallback": fallback,
+            "targets": set(targets), "others": set(others), "unknown": set(unknown), "ranked": ranked,
+            "fallback": fallback,
             "signal": {"bm25_top1": 9.0} if fallback else scores}
 
 
@@ -118,7 +120,9 @@ class JbAnswerTest(unittest.TestCase):
         self.assert_well_formed(response)
         self.assertEqual(len(llm.calls), 1)                                   # one call per question
         system, user = llm.calls[0][0]
-        self.assertEqual(system["content"], jb.ANSWER_PROMPT)
+        from pipelines.jb import generate as gen
+
+        self.assertEqual(system["content"], gen.answer_prompt(jb.ANSWER_PROMPT, jb.PROMPT_VERSION))   # default v2
         self.assertIn("[NO_ANSWER]", system["content"])
         for part in ("[근거 1] 문서 MAN-INKJET-CVT830", "PDF 10쪽", "[근거 2]", "PDF 20쪽", "DCP-T730DW 용지 걸림 해결"):
             self.assertIn(part, user["content"])
@@ -172,6 +176,16 @@ class JbAnswerTest(unittest.TestCase):
         self.assert_usage(response, 0, 0)
         self.assertIn("TimeoutError", self.logged[0]["generation_error"])
 
+    def test_unknown_model_abstains_without_llm(self):
+        index = FakeIndex([parent("A#p10#01", 10, "드럼")])
+        response = self.run_answer(fake_result(index, [], targets=(), unknown=("MFC-L2750DW",)),
+                                   "MFC-L2750DW 드럼 리셋", generation=True)
+        self.assertTrue(response["abstained"])
+        self.assertIn("MFC-L2750DW", response["answer"])
+        self.assertEqual(response["evidence"], [])
+        self.assert_usage(response, 0, 0)
+        self.assertEqual(self.logged[0]["abstain_reason"], "unknown_model")
+
     def test_no_llm_responses_have_zero_tokens(self):
         index = FakeIndex([parent("A#p10#01", 10, "용지 걸림")])
         low = self.run_answer(fake_result(index, [(0, 0.05)], signal=jb.ABSTAIN_THRESHOLD - 0.01), generation=True)
@@ -220,6 +234,22 @@ class JbAnswerTest(unittest.TestCase):
                                                 {"document_id": "MAN-INKJET-CVT830", "pdf_page": 20}])
         self.assertEqual(response["retrieved_chunk_ids"], ["A#p10#01", "A#p10#02", "A#p20#01"])
 
+    def test_llm_gets_distinct_parents_response_keeps_five_pages(self):
+        # D1-06: two parents on page 10 (different rows); D1-07/D1-30: the answer parent ranked past 5 pages
+        parents = [parent("A#p10#02", 10, "복사 행", text="복사 490 W"),
+                   parent("A#p10#01", 10, "인쇄 행", text="인쇄 470 W")]
+        parents += [parent(f"A#p{p}#01", p, f"절 {p}") for p in (20, 30, 40, 50, 60, 70, 80, 90)]
+        ranked = [(i, 0.05 - i * 0.001) for i in range(len(parents))]
+        llm = FakeLLM("인쇄 시 약 470 W입니다.")
+        with patch.object(jb, "NEIGHBOR", {"enabled": False}):
+            response = self.run_answer(fake_result(FakeIndex(parents), ranked), generation=True, llm=llm)
+        prompt = json.dumps(llm.calls[0][0], ensure_ascii=False)
+        self.assertIn("인쇄 470 W", prompt)          # second parent on page 10 is not dropped
+        self.assertIn("절 70", prompt)               # 8 parents: ranks 1-8
+        self.assertNotIn("절 80", prompt)
+        self.assertEqual(self.logged[0]["generation"]["evidence"], jb.LLM_EVIDENCE_K)
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [10, 20, 30, 40, 50])
+
     def test_evidence_page_follows_best_small_chunk(self):
         big = parent("A#p30#01", 30, "사양", printed=24)
         big["pdf_page_end"] = 32
@@ -258,6 +288,524 @@ class JbAnswerTest(unittest.TestCase):
         self.assertFalse(response["abstained"])
         self.assertTrue(response["answer"].startswith("검색 오류:"))
         self.assertEqual(response["evidence"], [{"document_id": "MAN-INKJET-CVT830", "pdf_page": 10}])
+
+
+class MergePageTablesTest(unittest.TestCase):
+    """parse.py --merge-page-tables: rules for a table continued on the next page."""
+
+    # inkjet p459 -> p460 (사양 > 인쇄 용지 사양), cells as e2 builds them
+    A_HEADER = ["용지 입력", "용지함", "용지 유형 1", "일반 용지"]
+    A_ROWS = [
+        ["", "", "용지 크기", "A4, Letter"],
+        ["", "수동 급지 슬롯 (DCP-T530DW/ DCP-T535DW/ DCP-T536DW/", "용지 유형 1", "일반 용지"],
+        ["", "", "용지 크기", "A4, Letter"],
+    ]
+    B_HEADER = ["용지 입력", "DCP-T730DW/ DCP-T735DW)", "최대 용지용량", "최대 1매"]
+    B_ROWS = [["용지 출력 1", "", "", "최대 50매"]]
+
+    @staticmethod
+    def parse():
+        from pipelines.jb import parse
+        return parse
+
+    def table_line(self, text, page, y0, y1, key, info, markdown="md"):
+        parse = self.parse()
+        return parse.Line(text, page, 50, y0, 500, y1=y1, table=(key, markdown, info))
+
+    def test_reference_case_joins_the_cut_row(self):
+        parse = self.parse()
+        result, reason = parse.merge_grids(self.A_HEADER, self.A_ROWS, self.B_HEADER, self.B_ROWS)
+        self.assertIsNone(reason)
+        header, rows, detail = result
+        self.assertEqual(header, self.A_HEADER)
+        self.assertEqual(rows[:3], self.A_ROWS)  # page p rows untouched
+        self.assertEqual(rows[3], ["", "수동 급지 슬롯 (DCP-T530DW/DCP-T535DW/DCP-T536DW/DCP-T730DW/DCP-T735DW)",
+                                   "최대 용지용량", "최대 1매"])
+        self.assertEqual(rows[4], ["용지 출력 1", "", "", "최대 50매"])
+        self.assertEqual(detail, {"rule": "first_cell", "header_rows_dropped": 0, "rows_joined": 1})
+
+    def test_repeated_header_row_is_dropped(self):
+        parse = self.parse()
+        result, reason = parse.merge_grids(["오류 메시지", "원인", "조치"], [["[덮개 열림]", "a", "b"]],
+                                           ["오류 메시지", "원인", "조치"], [["[용지 걸림]", "c", "d"]])
+        self.assertIsNone(reason)
+        self.assertEqual(result[1], [["[덮개 열림]", "a", "b"], ["[용지 걸림]", "c", "d"]])
+        self.assertEqual(result[2]["header_rows_dropped"], 1)
+        # blank header: A's first row stands for the header (inkjet p158 -> p159 "옵션 | 설명 |")
+        result, reason = parse.merge_grids(["", "", ""], [["옵션", "설명", ""], ["[농도]", "x", ""]],
+                                           ["", "", ""], [["옵션", "설명", ""], ["[배경 제거]", "y", ""]])
+        self.assertIsNone(reason)
+        self.assertEqual(result[1], [["옵션", "설명", ""], ["[농도]", "x", ""], ["[배경 제거]", "y", ""]])
+
+    def test_different_column_count_is_not_merged(self):
+        parse = self.parse()
+        result, reason = parse.merge_grids(self.A_HEADER, self.A_ROWS, self.B_HEADER[:3], [["a", "b", "c"]])
+        self.assertIsNone(result)
+        self.assertEqual(reason, "columns")
+
+    def test_no_repeated_header_or_label_is_not_merged(self):
+        parse = self.parse()
+        result, reason = parse.merge_grids(["옵션", "설명"], [["[품질]", "해상도"]], ["", ""], [["[농도]", "밀도"]])
+        self.assertIsNone(result)
+        self.assertEqual(reason, "no_repeat")
+        # the first cell repeats an older label, not the one carried down to the last row: ambiguous
+        rows = [["용지 입력", "a"], ["용지 출력", "b"]]
+        result, reason = parse.merge_grids(["", ""], rows, ["", ""], [["용지 입력", "c"]])
+        self.assertEqual(reason, "no_repeat")
+
+    def test_open_cell_without_continuation_is_not_merged(self):
+        parse = self.parse()
+        b_rows = [["", "", "최대 용지용량", "최대 1매"]]  # same column of the next row is blank
+        result, reason = parse.merge_grids(self.A_HEADER, self.A_ROWS, ["", "", "", ""],
+                                           [["용지 입력"] + b_rows[0][1:]])
+        self.assertIsNone(result)
+        self.assertEqual(reason, "open_cell_next_blank")
+
+    def test_position_needs_page_edges(self):
+        parse = self.parse()
+        info = parse.TableInfo(10, (40, 600, 550, 800), 842, ["a", "b"], [])
+        footnote = parse.Line("1 웹 기반 관리에서 변경한 후에만", 10, 40, 805, 300, y1=815)
+        self.assertTrue(parse.at_page_bottom(info, []))
+        self.assertFalse(parse.at_page_bottom(info, [footnote]))
+        high = parse.TableInfo(10, (40, 300, 550, 600), 842, ["a", "b"], [])
+        self.assertFalse(parse.at_page_bottom(high, []))
+        top = parse.TableInfo(11, (40, 70, 550, 700), 842, ["a", "b"], [])
+        home = parse.Line("Home > 사양", 11, 40, 30, 300, y1=40)
+        label = parse.Line("[네트워크]", 11, 40, 50, 300, y1=62)
+        self.assertTrue(parse.at_page_top(top, [home]))
+        self.assertFalse(parse.at_page_top(top, [home, label]))
+
+    def test_merged_table_takes_the_first_place_and_keeps_text_order(self):
+        parse = self.parse()
+        a = parse.TableInfo(459, (40, 500, 550, 800), 842, self.A_HEADER, self.A_ROWS)
+        b = parse.TableInfo(460, (40, 60, 550, 300), 842, self.B_HEADER, self.B_ROWS)
+        lines = [
+            parse.Line("인쇄 용지 사양", 459, 40, 470, 200, y1=480),
+            self.table_line("cell a1", 459, 510, 520, (459, 0), a),
+            self.table_line("cell a2", 459, 700, 710, (459, 0), a),
+            self.table_line("cell b1", 460, 70, 80, (460, 0), b),
+            parse.Line("광택지의 경우 번짐 방지", 460, 40, 320, 400, y1=330),
+        ]
+        stats, log = Counter(), []
+        out, merges = parse.tables_markdown_merged(lines, stats, log)
+        self.assertEqual([line.text.split("\n")[0] for line in out],
+                         ["인쇄 용지 사양", "| 용지 입력 | 용지함 | 용지 유형 1 | 일반 용지 |", "광택지의 경우 번짐 방지"])
+        self.assertEqual(out[1].page, 459)
+        self.assertIn("| 용지 출력 1 |  |  | 최대 50매 |", out[1].text)
+        self.assertEqual(merges, [{"pdf_page_start": 459, "pdf_page_end": 460, "tables": 2,
+                                   "header_rows_dropped": 0, "rows_joined": 1}])
+        self.assertEqual(log, [(459, "merged:first_cell+row_joined")])
+        # the same lines without the option: two separate tables, as before
+        plain = parse.tables_markdown(lines)
+        self.assertEqual(len(plain), 4)
+
+
+def bparent(chunk_id, page, text, title="사양", end=None):
+    return {**parent(chunk_id, page, title, text=text), "pdf_page_end": end or page}
+
+
+class NeighborTest(unittest.TestCase):
+    PREV_TABLE = ("사양 > 인쇄 용지 사양\n| 용지 입력 | 용지함 | 용지 유형 | 일반 용지 |\n| --- | --- | --- | --- |\n"
+                  "|  | 다용도 용지함 (DCP-T530DW/ | 용지 크기 | A4 |")
+
+    def test_table_continuations(self):
+        prev = bparent("D#p459#02", 459, self.PREV_TABLE)
+        cases = {
+            "table_blank_first_cell": "사양 > 인쇄 용지 사양\n|  | 계속 | 용지 크기 | A5 |\n| --- | --- | --- | --- |",
+            "table_header_repeat": "사양 > 인쇄 용지 사양\n| 용지 입력 | 용지함 | 용지 유형 | 일반 용지 |\n| --- | --- | --- | --- |",
+            "table_first_cell_repeat": "사양 > 인쇄 용지 사양\n| 용지 입력 | 다른 칸 | 최대 | 1매 |\n| --- | --- | --- | --- |",
+            "table_model_list_close": "사양 > 인쇄 용지 사양\n| 출력 | DCP-T730DW/ DCP-T735DW) | 최대 | 1매 |",
+        }
+        for reason, text in cases.items():
+            with self.subTest(reason=reason):
+                self.assertEqual(jb.continuation_reason(prev, bparent("D#p460#01", 460, text)), reason)
+        # a new table with its own header and a non-blank first cell is not a continuation
+        new = bparent("D#p460#02", 460, "사양 > 팩스 사양\n| 호환성 | ITU-T 그룹 3 |\n| --- | --- |")
+        self.assertIsNone(jb.continuation_reason(prev, new))
+        # an all-blank header row is skipped: the first real row decides
+        blank_head = bparent("D#p460#03", 460, "사양 > 문서\n|  |  |\n| --- | --- |\n| 해상도 | 1200dpi |")
+        self.assertIsNone(jb.continuation_reason(prev, blank_head))
+
+    def test_paragraph_continuation(self):
+        cut = bparent("D#p10#01", 10, "용지 걸림\n걸린 용지를 천천히 당겨서", title="용지 걸림")
+        done = bparent("D#p10#01", 10, "용지 걸림\n걸린 용지를 천천히 당겨 꺼냅니다.", title="용지 걸림")
+        rest = bparent("D#p11#01", 11, "용지 걸림\n제품 밖으로 꺼냅니다.", title="용지 걸림")
+        step = bparent("D#p11#01", 11, "용지 걸림\n2. 덮개를 닫습니다.", title="용지 걸림")
+        self.assertEqual(jb.continuation_reason(cut, rest), "paragraph_continues")
+        self.assertIsNone(jb.continuation_reason(done, rest))   # sentence ended
+        self.assertIsNone(jb.continuation_reason(cut, step))    # next starts a new list item
+
+    def neighbor_index(self, parents, sha="abc"):
+        index = FakeIndex(parents)
+        index.meta = {"parents_sha256": sha}
+        order = {p["chunk_id"]: (parents[i - 1]["chunk_id"] if i else None) for i, p in enumerate(parents)}
+        records = {p["chunk_id"]: p for p in parents}
+        return index, patch.object(jb, "parent_order", return_value=(sha, order, records))
+
+    def test_attach_puts_previous_parent_right_before(self):
+        prev = bparent("D#p459#02", 459, self.PREV_TABLE)
+        cont = bparent("D#p460#01", 460, "사양 > 인쇄 용지 사양\n| 용지 입력 | DCP-T730DW/ DCP-T735DW) | 최대 | 1매 |")
+        index, order = self.neighbor_index([prev, cont])
+        evidence = [{"chunk_id": "c1", "parent_chunk_id": "D#p460#01", "document_id": cont["document_id"],
+                     "pdf_page": 460}]
+        with order:
+            llm_evidence, added, info = jb.attach_neighbors(evidence, index, 2)
+        self.assertEqual([e["parent_chunk_id"] for e in llm_evidence], ["D#p459#02", "D#p460#01"])
+        self.assertEqual(info["added"], [{"parent_chunk_id": "D#p459#02", "before": "D#p460#01",
+                                          "reason": "table_first_cell_repeat", "pdf_page": 459}])
+        # previous parent on the same page: the continuation does not start at a page top -> nothing added
+        same_page = {**prev, "pdf_page_start": 460, "pdf_page_end": 460}
+        index, order = self.neighbor_index([same_page, cont])
+        with order:
+            self.assertEqual(jb.attach_neighbors(evidence, index, 2)[1], [])
+        # index built from another chunks_B.jsonl: skipped, logged
+        index, order = self.neighbor_index([prev, cont])
+        index.meta["parents_sha256"] = "other"
+        with order:
+            _, added, info = jb.attach_neighbors(evidence, index, 2)
+        self.assertEqual((added, info["skipped"]), ([], "parents_file_differs_from_index"))
+
+    def test_evidence_keeps_five_and_ranked_parents_first(self):
+        ranked = [{"document_id": "D", "pdf_page": p, "parent_chunk_id": f"D#{p}"} for p in (10, 20, 30, 40, 50)]
+        added = [{"document_id": "D", "pdf_page": 9, "parent_chunk_id": "D#9", "_record": {}}]
+        merged = jb.merge_evidence(ranked, added)
+        self.assertEqual(len(merged), 5)
+        self.assertEqual([e["pdf_page"] for e in merged], [10, 20, 30, 40, 50])   # no ranked parent pushed out
+        merged = jb.merge_evidence(ranked[:3], added + [{"document_id": "D", "pdf_page": 20, "parent_chunk_id": "x"}])
+        self.assertEqual([e["pdf_page"] for e in merged], [10, 20, 30, 9])         # fills free slots, page dedup
+        self.assertNotIn("_record", merged[-1])
+
+    def test_answer_with_neighbor_logs_and_feeds_llm(self):
+        prev = bparent("D#p459#02", 459, self.PREV_TABLE)
+        cont = bparent("D#p460#01", 460, "사양 > 인쇄 용지 사양\n|  | DCP-T730DW/ DCP-T735DW) | 최대 | 1매 |")
+        index, order = self.neighbor_index([prev, cont])
+        result = fake_result(index, [(1, 0.05)])
+        llm, logged = FakeLLM(), []
+        with order, patch.object(jb, "NEIGHBOR", {"enabled": True, "max_added": 2}), \
+                patch.object(jb, "PROMPT_VERSION", "v2"), patch.object(jb, "run_search", return_value=result), \
+                patch.object(jb, "write_log", side_effect=logged.append), patch.object(jb, "GENERATION", True), \
+                patch("pipelines.jb.generate.generate", llm):
+            response = jb.answer("DCP-T730DW 다용도 용지함 용량")
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [460, 459])
+        self.assertEqual(logged[0]["neighbor"]["added"][0]["reason"], "table_blank_first_cell")
+        system, user = (m["content"] for m in llm.calls[0][0])
+        self.assertLess(user.index("PDF 459쪽"), user.index("PDF 460쪽"))
+        self.assertIn("9. ", system)
+        self.assertEqual(logged[0]["generation"]["prompt_version"], "v2")
+
+    def test_prompt_versions(self):
+        from pipelines.jb import generate as gen
+
+        self.assertEqual(gen.answer_prompt(jb.ANSWER_PROMPT, "v1"), jb.ANSWER_PROMPT)
+        v2 = gen.answer_prompt(jb.ANSWER_PROMPT, "v2")
+        self.assertTrue(v2.startswith(jb.ANSWER_PROMPT))
+        self.assertEqual([n for n in range(1, 10) if f"\n{n}. " in "\n" + v2], list(range(1, 10)))
+        with self.assertRaises(ValueError):
+            gen.answer_prompt(jb.ANSWER_PROMPT, "v3")
+        self.assertEqual(jb.DEFAULTS["neighbor"], {"enabled": True, "max_added": 2})
+        self.assertEqual(jb.DEFAULTS["prompt_version"], "v2")
+
+
+# parse.DOCUMENTS targets / out_of_scope before the model catalog (Step Q1); order matters.
+OLD_DOCUMENT_MODELS = {
+    "MAN-INKJET-CVT830": (
+        ("DCP-T530DW", "DCP-T730DW", "DCP-T830DW", "DCP-T835DW", "MFC-T930DW"),
+        ("DCP-T535DW", "DCP-T536DW", "DCP-T735DW", "MFC-T935DW"),
+    ),
+    "MAN-LASER-CVL2508": (
+        ("HL-L2464DW", "DCP-L2605DW", "DCP-L2640DW", "MFC-L2805DW", "MFC-L2885DW"),
+        ("HL-L2480DW", "DCP-L2680DW", "MFC-L2800DW", "MFC-L2820DW", "MFC-L2880DW", "MFC-L2880DWXL",
+         "MFC-L2920DW"),
+    ),
+}
+
+
+class ModelCatalogTest(unittest.TestCase):
+    def test_targets_and_out_of_scope_match_old_documents(self):
+        from pipelines.jb import models, parse, retrieve
+
+        for doc_id, (old_targets, old_out) in OLD_DOCUMENT_MODELS.items():
+            self.assertEqual(models.targets(doc_id), old_targets)
+            self.assertEqual(models.out_of_scope(doc_id), old_out)
+            self.assertEqual(parse.DOCUMENTS[doc_id]["targets"], old_targets)
+            self.assertEqual(parse.DOCUMENTS[doc_id]["out_of_scope"], old_out)
+        self.assertEqual(list(parse.DOCUMENTS), list(OLD_DOCUMENT_MODELS))
+        self.assertEqual(retrieve.TARGET_MODELS, frozenset(m for t, _ in OLD_DOCUMENT_MODELS.values() for m in t))
+
+    def test_catalog_contents(self):
+        from pipelines.jb import models
+
+        catalog = models.load_catalog()
+        self.assertEqual(len(catalog), 26)
+        for code, attrs in catalog.items():
+            self.assertEqual(attrs["fax"], code.startswith("MFC-"), code)
+            self.assertEqual(attrs["family"], "inkjet" if "-T" in code else "laser", code)
+            if attrs["manual"] is not None:  # Step Q3: every manual model has all three values
+                for key in ("display", "wired_lan", "wireless"):
+                    self.assertIsNotNone(attrs[key], (code, key))
+                    self.assertEqual(attrs["source"][key]["document_id"], attrs["manual"])
+        qsg_only = ("DCP-L2600D", "DCP-L2625DW", "MFC-L2806DW", "MFC-L2861DW", "MFC-L2886DW")
+        for code in qsg_only:
+            self.assertFalse(catalog[code]["in_scope"])
+            self.assertIsNone(catalog[code]["manual"])
+            self.assertTrue(catalog[code]["note"].startswith("QSG에만 표기"))
+            for key in ("display", "wired_lan", "wireless"):
+                self.assertIsNone(catalog[code][key], code)
+        # spot checks against the spec pages (laser p622/p627, inkjet p456/p462)
+        self.assertEqual(catalog["MFC-L2885DW"]["display"], "touch")
+        self.assertEqual(catalog["HL-L2464DW"]["display"], "lcd")
+        self.assertFalse(catalog["HL-L2464DW"]["wired_lan"])
+        self.assertFalse(catalog["DCP-T730DW"]["wired_lan"])
+        self.assertTrue(catalog["DCP-T830DW"]["wired_lan"])
+        self.assertEqual(catalog["MFC-T930DW"]["display"], "lcd")
+        with self.assertRaises(NotImplementedError):
+            models.hint_signals("잉크")
+
+    def test_check_catalog_rejects_bad_entries(self):
+        from pipelines.jb import models
+
+        good = {"family": "laser", "in_scope": True, "manual": "M", "fax": True, "display": None,
+                "wired_lan": None, "wireless": None}
+        models.check_catalog({"MFC-L2885DW": good})
+        ref = {"document_id": "M", "pdf_page": 622}
+        sourced = {**good, "display": "none", "wired_lan": False, "wireless": True,
+                   "source": {"display": ref, "wired_lan": ref, "wireless": ref}}
+        models.check_catalog({"MFC-L2885DW": sourced})
+        for bad in ({**good, "family": "toner"}, {**good, "display": "big"}, {**good, "extra": 1},
+                    {k: v for k, v in good.items() if k != "fax"}, {**good, "manual": None},
+                    {**good, "fax": False}, {**good, "wired_lan": "yes"}, {**good, "note": 1},
+                    {**good, "display": "touch"},  # value without a source page
+                    {**good, "source": {"display": ref}},  # source for a null value
+                    {**sourced, "source": {**sourced["source"], "fax": ref}},
+                    {**sourced, "source": {**sourced["source"], "display": {"document_id": "X", "pdf_page": 1}}},
+                    {**sourced, "source": {**sourced["source"], "display": {"document_id": "M", "pdf_page": 0}}},
+                    {**sourced, "source": {**sourced["source"], "display": {"document_id": "M"}}}):
+            with self.assertRaises(models.CatalogError):
+                models.check_catalog({"MFC-L2885DW": bad})
+        with self.assertRaises(models.CatalogError):
+            models.check_catalog({"DCP-L2605DW": good})  # fax true on a DCP model
+        with self.assertRaises(models.CatalogError):
+            models._no_duplicates([("A", 1), ("A", 2)])
+
+
+LASER_MODELS = OLD_DOCUMENT_MODELS["MAN-LASER-CVL2508"][0] + OLD_DOCUMENT_MODELS["MAN-LASER-CVL2508"][1]
+
+
+class ModelsForConditionTest(unittest.TestCase):
+    def test_laser_class_wordings(self):
+        from pipelines.jb import models
+
+        expected = {
+            "터치스크린 모델의 경우:": ("MFC-L2885DW", "HL-L2480DW", "DCP-L2680DW", "MFC-L2820DW",
+                                 "MFC-L2880DW", "MFC-L2880DWXL", "MFC-L2920DW"),
+            "LCD 모델의 경우:": ("HL-L2464DW", "DCP-L2605DW", "DCP-L2640DW", "MFC-L2805DW", "MFC-L2800DW"),
+            "• LCD DCP 모델의 경우:": ("DCP-L2605DW", "DCP-L2640DW"),
+            "전화선 연결 (MFC 모델의 경우)": ("MFC-L2805DW", "MFC-L2885DW", "MFC-L2800DW", "MFC-L2820DW",
+                                      "MFC-L2880DW", "MFC-L2880DWXL", "MFC-L2920DW"),
+            "수동 무선 설정 (무선 모델)": LASER_MODELS,
+            "네트워크 케이블 (유선 네트워크 모델만 해당)": tuple(m for m in LASER_MODELS if m != "HL-L2464DW"),
+        }
+        for text, models_ in expected.items():
+            self.assertEqual(models.models_for_condition(text, LASER_MODELS), models_, text)
+        # out-of-scope models are kept, order follows doc_models
+        self.assertEqual(models.models_for_condition("터치스크린 모델", ("HL-L2480DW", "MFC-L2885DW")),
+                         ("HL-L2480DW", "MFC-L2885DW"))
+        self.assertEqual(models.models_for_condition("MFC 모델의 경우", ()), ())
+
+    def test_errors(self):
+        from pipelines.jb import models
+
+        for text in ("컬러 모델의 경우", "", None, "터치스크린 모델 및 LCD 모델", "비무선 모델"):
+            with self.assertRaises(models.ConditionError, msg=text):
+                models.models_for_condition(text, LASER_MODELS)
+        with self.assertRaises(models.ConditionError):
+            models.models_for_condition("MFC 모델", ("MFC-X1",))
+        # QSG-only models have null display/network values -> cannot decide
+        for text in ("터치스크린 모델", "LCD DCP 모델", "무선 모델", "유선 네트워크 모델"):
+            with self.assertRaises(models.ConditionError, msg=text):
+                models.models_for_condition(text, ("DCP-L2605DW", "DCP-L2625DW"))
+        # fax is known for every model, so the MFC wording still works for them
+        self.assertEqual(models.models_for_condition("MFC 모델", ("DCP-L2625DW", "MFC-L2806DW")),
+                         ("MFC-L2806DW",))
+
+
+class QuestionModelsTest(unittest.TestCase):
+    def resolve(self, question):
+        from pipelines.jb import retrieve
+
+        targets, others = retrieve.question_models(question)
+        result = {"targets": targets, "others": others, "unknown": retrieve.question_unknown_models(question),
+                  "ranked": [(0, 1.0)],
+                  "signal": {jb.ABSTAIN_SIGNAL: 1.0}}
+        return targets, others, jb.abstain_reason(result)
+
+    def test_questions(self):
+        cases = [
+            ("DCP-T830DW 잉크 채우기", {"DCP-T830DW"}, set(), None),
+            ("DCP T830DW 잉크", {"DCP-T830DW"}, set(), None),
+            ("DCPT830DW 잉크", {"DCP-T830DW"}, set(), None),
+            ("dcp-t830dw 잉크", {"DCP-T830DW"}, set(), None),
+            ("T830DW 잉크", {"DCP-T830DW"}, set(), None),
+            ("T830 잉크", {"DCP-T830DW"}, set(), None),
+            ("L2885DW 무선", {"MFC-L2885DW"}, set(), None),
+            ("MFC-L2885 무선 설정", {"MFC-L2885DW"}, set(), None),
+            ("HL-L2480DW 토너 설치", set(), {"HL-L2480DW"}, "out_of_scope"),
+            ("DCP-L2600D 토너", set(), {"DCP-L2600D"}, "out_of_scope"),
+            ("MFC-L2880DWXL 토너", set(), {"MFC-L2880DWXL"}, "out_of_scope"),
+            ("MFC-L2880 토너", set(), {"MFC-L2880DW"}, "out_of_scope"),
+            ("MFC-J1010DW 잉크", set(), set(), "unknown_model"),
+            ("MFC-L2750DW 드럼 카운터 리셋", set(), set(), "unknown_model"),
+            ("DCP-L2885DW 무선", set(), set(), "unknown_model"),  # wrong prefix: unknown, not MFC-L2885DW
+            ("MFC-J1010DW와 DCP-T830DW 비교", {"DCP-T830DW"}, set(), None),  # in-scope model wins
+            ("MFC-J1010DW와 HL-L2480DW", set(), {"HL-L2480DW"}, "out_of_scope"),
+            ("A4 용지 2000장 인쇄", set(), set(), None),  # prefix-less tokens are not model codes
+            ("DCP-T830DW와 MFC-T930DW 차이", {"DCP-T830DW", "MFC-T930DW"}, set(), None),
+            ("DCP-T830DW/T835DW 잉크", {"DCP-T830DW", "DCP-T835DW"}, set(), None),
+            ("DCP-T830DW와 DCP-T835DW와 DCP-T735DW", {"DCP-T830DW", "DCP-T835DW"}, {"DCP-T735DW"}, None),
+            ("용지 걸림 해결 방법", set(), set(), None),
+        ]
+        for question, targets, others, reason in cases:
+            with self.subTest(question=question):
+                self.assertEqual(self.resolve(question), (targets, others, reason))
+
+    def test_unknown_codes_turn_the_filter_off(self):
+        from pipelines.jb import models, retrieve
+
+        self.assertEqual(models.resolve_codes("MFC-J1010DW 잉크"), (set(), set(), {"MFC-J1010DW"}))
+        targets, _ = retrieve.question_models("MFC-J1010DW 잉크")
+        self.assertIsNone(retrieve.model_mask([{"applicable_models": ["DCP-T830DW"]}], targets))
+        self.assertEqual(retrieve.question_unknown_models("MFC-J1010DW 잉크"), {"MFC-J1010DW"})
+
+    def test_ambiguous_variant_is_unknown(self):
+        from pipelines.jb import models
+
+        with patch.object(models, "_variant_maps",
+                          return_value=({"DCPT830": {"DCP-T830DW", "DCP-T830D"}}, {})):
+            self.assertIsNone(models.resolve_code("DCP", "T830"))
+        self.assertEqual(models.resolve_codes("DCP T830 잉크")[0], {"DCP-T830DW"})
+
+
+class QsgTest(unittest.TestCase):
+    """Step Q5 adapter. Steps are kept whole (400 tokens is a warning); the real-PDF tests lift the
+    hard stop qsg.MAX_TOKENS so that they do not depend on it."""
+
+    def test_over_max_tokens_stops_the_build(self):
+        from pipelines.jb import qsg
+
+        with patch.object(qsg, "MAX_TOKENS", 100), self.assertRaisesRegex(qsg.QSGError, "tokens > 100"):
+            qsg.build(qsg.load_spec())
+
+    LETTERS = {c: str(i) for i, c in enumerate("abcdefghijklm", start=1)}
+
+    @staticmethod
+    def doc(steps, ignore=()):
+        return {"document_id": "test_qsg", "ignore": list(ignore), "steps": steps}
+
+    @staticmethod
+    def block(page, bbox, text, bno=0):
+        return {"page": page, "bno": bno, "bbox": bbox, "text": text}
+
+    def test_block_straddling_two_regions_raises(self):
+        from pipelines.jb import qsg
+
+        doc = self.doc([
+            {"step": "1", "title": "a", "regions": [{"page": 1, "bbox": [0, 0, 100, 100]}], "branches": []},
+            {"step": "2", "title": "b", "regions": [{"page": 1, "bbox": [0, 100, 100, 200]}], "branches": []},
+        ])
+        with self.assertRaisesRegex(qsg.QSGError, "straddles"):
+            qsg.assign(doc, [self.block(1, (10, 90, 50, 110), "걸친 블록")])
+
+    def test_block_in_no_region_or_two_steps_raises(self):
+        from pipelines.jb import qsg
+
+        doc = self.doc([
+            {"step": "1", "title": "a", "regions": [{"page": 1, "bbox": [0, 0, 100, 100]}], "branches": []},
+            {"step": "2", "title": "b", "regions": [{"page": 1, "bbox": [0, 0, 100, 100]}], "branches": []},
+        ], ignore=[{"id": "pn", "pattern": "[0-9]"}])
+        with self.assertRaisesRegex(qsg.QSGError, "no region"):
+            qsg.assign(doc, [self.block(2, (10, 10, 20, 20), "다른 쪽")])
+        with self.assertRaisesRegex(qsg.QSGError, "several steps"):
+            qsg.assign(doc, [self.block(1, (10, 10, 20, 20), "겹친 영역")])
+        self.assertEqual(qsg.assign(doc, [self.block(2, (10, 10, 20, 20), "7")]), {"1": [], "2": []})
+
+    def test_block_straddling_two_branches_raises(self):
+        from pipelines.jb import qsg
+
+        doc = self.doc([{"step": "1", "title": "a", "regions": [{"page": 1, "bbox": [0, 0, 100, 200]}],
+                         "branches": [{"branch": "A", "regions": [{"page": 1, "bbox": [0, 0, 100, 100]}]},
+                                      {"branch": "B", "regions": [{"page": 1, "bbox": [0, 100, 100, 200]}]}]}])
+        with self.assertRaisesRegex(qsg.QSGError, "branches"):
+            qsg.assign(doc, [self.block(1, (10, 90, 50, 110), "걸친 블록")])
+
+    def test_inkjet_letters_to_circled_numbers(self):
+        from pipelines.jb import qsg
+
+        for letter, number in self.LETTERS.items():
+            text, refs = qsg.convert_letters(f"{letter} 제목", self.LETTERS, step_head=letter)
+            self.assertEqual(text, chr(0x2460 + int(number) - 1) + " 제목")
+            self.assertEqual(refs, 0)
+        self.assertEqual(qsg.convert_letters("f 단계로 이동합니다.", self.LETTERS), ("⑥단계로 이동합니다.", 1))
+        self.assertEqual(qsg.convert_letters("l 단계로 이동하여", self.LETTERS), ("⑫단계로 이동하여", 1))
+        # a letter that is not a step head (or not before 단계로) stays
+        self.assertEqual(qsg.convert_letters("a 제품", self.LETTERS)[0], "a 제품")
+        self.assertEqual(qsg.convert_letters("Wi-Fi 단계", self.LETTERS)[0], "Wi-Fi 단계")
+
+    def test_supplement_inserts_only_the_icon_and_keeps_original_spaces(self):
+        from pipelines.jb import qsg
+
+        text = "[Set up?]가 표시되면 을 누르 십시오. 2. 또는 을 눌러 [Set up]을 선택"
+        once = qsg.apply_supplement(text, "[Set up?]가 표시되면 을 누르십시오.", "[▼]을 누르십시오")
+        self.assertEqual(once, "[Set up?]가 표시되면 [▼]을 누르 십시오. 2. 또는 을 눌러 [Set up]을 선택")
+        twice = qsg.apply_supplement(once, "2. 또는 을 눌러 [Set up]을", "[▲] 또는 [▼]을 눌러")
+        self.assertIn("2. [▲] 또는 [▼]을 눌러 [Set up]", twice)
+        self.assertEqual(qsg.apply_supplement("> [Wi-Fi 찾기]를", "> [Wi-Fi 찾기]를", "[Wi-Fi] > [Wi-Fi 찾기]"),
+                         "[Wi-Fi] > [Wi-Fi 찾기]를")
+        self.assertIsNone(qsg.apply_supplement("다른 문장", "없는 문장", "[▲]"))
+
+    def test_real_build_letters_and_scope(self):
+        from pipelines.jb import models, qsg
+
+        with patch.object(qsg, "MAX_TOKENS", 10 ** 6):
+            children, parents, _ = qsg.build(qsg.load_spec())
+        inkjet = [c for c in parents if c["document_id"] == "cv_dcpt830dw_kor_qsg_a"]
+        texts = "\n".join(c["text"] for c in inkjet)
+        self.assertIn("⑥단계로", texts)
+        self.assertIn("⑫단계로", texts)
+        self.assertNotRegex(texts, r"(?<![0-9A-Za-z])[a-m] ?단계로")
+        heads = {c["step"]: c["text"].split("\n")[2] for c in inkjet}
+        self.assertTrue(heads["1"].startswith("① "))
+        in_scope = {code for code, attrs in models.load_catalog().items() if attrs["in_scope"]}
+        for record in children + parents:
+            self.assertTrue(record["applicable_models"], record["chunk_id"])
+            self.assertLessEqual(set(record["applicable_models"]), in_scope, record["chunk_id"])
+        # every child points at an existing parent
+        parent_ids = {p["chunk_id"] for p in parents}
+        self.assertTrue(all(c["parent_chunk_id"] in parent_ids for c in children))
+
+    def test_build_twice_is_byte_identical_and_merge_keeps_manual_bytes(self):
+        import hashlib
+        import tempfile
+        from pathlib import Path
+
+        from pipelines.jb import qsg
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(qsg, "MAX_TOKENS", 10 ** 6):
+            tmp = Path(tmp)
+            manual = tmp / "manual.jsonl"
+            manual.write_bytes('{"chunk_id": "MAN#p1#01", "text": "본문"}\n'.encode("utf-8"))
+            outs = []
+            for run in ("r1", "r2"):
+                qsg.main(["--supplement", "on", "--merge", "--out-dir", str(tmp / run),
+                          "--manual-children", str(manual), "--manual-parents", str(manual)])
+                outs.append({p.name: p.read_bytes() for p in sorted((tmp / run).iterdir())})
+            self.assertEqual(outs[0], outs[1])
+            self.assertIn("chunks_Dp_qsg_sup.jsonl", outs[0])
+            want = hashlib.sha256(manual.read_bytes()).hexdigest()
+            for name in ("chunks_Dp_qsg_sup.jsonl", "chunks_B_qsg_sup.jsonl"):
+                merged = outs[0][name]
+                self.assertEqual(hashlib.sha256(merged[:len(manual.read_bytes())]).hexdigest(), want)
+            self.assertEqual(outs[0]["chunks_Dp_qsg_sup.jsonl"][len(manual.read_bytes()):],
+                             outs[0]["chunks_qsg_sup.jsonl"])
 
 
 if __name__ == "__main__":

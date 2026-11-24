@@ -10,8 +10,10 @@ generate(messages, timeout_s, max_output_tokens) -> (text, usage, latency_ms)
     IncompleteOutput (the API answered, but without a completed text) carries the SDK usage as .usage,
     so the caller can still report the tokens of a call that was made.
 
-The answer prompt, the [NO_ANSWER] abstention marker and the usage field live in pipelines/jb/__init__.py
-(ANSWER_PROMPT, llm_answer, make_usage); this module only talks to the API.
+The base answer prompt, the [NO_ANSWER] abstention marker and the usage field live in
+pipelines/jb/__init__.py (ANSWER_PROMPT, llm_answer, make_usage). answer_prompt() below adds the
+versioned rules (PROMPT_VERSIONS; picked by jb.DEFAULTS["prompt_version"]); otherwise this module only
+talks to the API.
 
 Connection check (prints no key value):
     python -m pipelines.jb.generate --check
@@ -38,6 +40,28 @@ TIMEOUT_S = 30             # total budget per generate() call, retry included
 MIN_RETRY_S = 5            # no retry when less than this is left of the budget
 MAX_OUTPUT_TOKENS = 2000
 REASONING_EFFORT = "low"
+
+
+# Step 4 prompt rules (D1 baseline review): appended to the base prompt for "v2". "v1" = base prompt only.
+PROMPT_VERSIONS = ("v1", "v2")
+PROMPT_RULES_V2 = (
+    "질문이 묻는 장치·기능이 근거상 [질문 모델]에 없으면, 없다고 답하고 근거에 나온 그 모델의 대체 장치·방법을 "
+    "근거대로 안내하세요.",
+    "표의 각주·주석(숫자 표시, '*', 표 아래 설명)이 어느 항목에 붙은 것인지 확인하세요. 다른 항목의 각주를 "
+    "질문 항목의 설명으로 옮겨 쓰지 마세요.",
+    "표 행의 값이 괄호 안 모델 목록(예: '(DCP-T730DW/DCP-T735DW)')에만 해당하면, 그 목록에 [질문 모델]이 있는지 "
+    "확인한 뒤에만 그 행의 값을 쓰세요.",
+)
+
+
+def answer_prompt(base, version="v1"):
+    """System prompt for the answer call: `base` for v1, base + numbered PROMPT_RULES_V2 for v2."""
+    if version not in PROMPT_VERSIONS:
+        raise ValueError(f"prompt version {version!r} not in {PROMPT_VERSIONS}")
+    if version == "v1":
+        return base
+    count = len(re.findall(r"^\d+\. ", base, re.M))
+    return base + "".join(f"\n{count + i}. {rule}" for i, rule in enumerate(PROMPT_RULES_V2, 1))
 
 
 class IncompleteOutput(ValueError):
