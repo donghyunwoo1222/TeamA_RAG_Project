@@ -794,7 +794,7 @@ def cite_mode():
 # the last sentence on the same line ("... 270 W입니다. 근거: [1]").
 _CITE_LABEL = r"[*_]*(?:근거|출처)\s*(?:번호)?[\s*_]*[:：][\s*_]*"
 _CITE_NUMBERS = r"(?:\[\s*\d+(?:\s*[,，、]\s*\d+)*\s*\][\s,，、]*)+"
-CITE_TAIL = re.compile(rf"(?:^|(?<=\s))[>\s]*{_CITE_LABEL}(?P<body>{_CITE_NUMBERS})[\s*_.]*$")
+CITE_TAIL = re.compile(rf"(?:^|(?<=[\s.!?。]))[>\s]*{_CITE_LABEL}(?P<body>{_CITE_NUMBERS})[\s*_.]*$")
 CITE_LINE = re.compile(rf"^[\s*_>]*{_CITE_LABEL}(?P<body>.*?)[\s*_.]*$")   # own line, any body (malformed check)
 
 

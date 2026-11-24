@@ -404,6 +404,7 @@ class JbAnswerTest(unittest.TestCase):
             f"{answer}\n근거: [2][9][0]": ("ok", [2], [9, 0]),                 # out of range dropped
             f"{answer}\n근거: [9]": ("out_of_range", [], [9]),
             f"{answer} 근거: [2]": ("ok", [2], []),                            # after the last sentence
+            f"{answer}근거: [1]": ("ok", [1], []),                             # E06: no space after "."
             f"1. 메뉴를 누릅니다.\n2. **[OK]**를 누릅니다. 근거: [4][1]": ("ok", [4, 1], []),
             f"{answer}\n근거: 2번, 7번": ("malformed", [], []),
             f"{answer}\n근거: 없음": ("malformed", [], []),
