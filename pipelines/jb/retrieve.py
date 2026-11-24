@@ -608,6 +608,66 @@ def catalog_boost(ranked, chunks, sources, mask=None, k_rrf=HYBRID_K_RRF, weight
     return sorted(scores.items(), key=lambda item: (-item[1], item[0]))
 
 
+# ---------------------------------------------------------------- post-ranking experiments (off by default)
+# Retrieval miss analysis (qsg/followup/misses_base.md): error-message tables crowd the top 5,
+# everyday words miss manual terms, one procedure split over several small chunks.
+
+# (3) error / maintenance message tables are demoted unless the question is about an error.
+ERROR_SECTIONS = ("오류 및 유지보수 메시지",)
+ERROR_CUES = ("오류", "에러", "메시지", "경고", "걸림", "걸렸", "깜박", "떠요", "뜹니다", "뜨는", "뜨고", "표시되",
+              "안 돼", "안돼", "안 되", "안되")
+SECTION_DEMOTE = 0.5
+
+
+def asks_error(question):
+    return any(cue in question for cue in ERROR_CUES)
+
+
+def demote_error_sections(ranked, chunks, question, factor=SECTION_DEMOTE):
+    """Scores of chunks under ERROR_SECTIONS x factor when the question has no ERROR_CUES; re-sorted."""
+    if asks_error(question):
+        return ranked
+    out = []
+    for i, s in ranked:
+        path = " > ".join(chunks[i].get("section_path") or [])
+        out.append((i, s * factor if any(sec in path for sec in ERROR_SECTIONS) else s))
+    return sorted(out, key=lambda item: (-item[1], item[0]))
+
+
+# (2) chunks of the same parent help each other: score + alpha x (best `siblings` other scores).
+SECTION_FUSION_ALPHA = 0.5
+SECTION_FUSION_SIBLINGS = 2
+
+
+def section_fusion(ranked, chunks, parents, alpha=SECTION_FUSION_ALPHA, siblings=SECTION_FUSION_SIBLINGS):
+    groups = {}
+    for i, s in ranked:
+        groups.setdefault(parent_of(chunks[i], parents)["chunk_id"], []).append(s)
+    for scores in groups.values():
+        scores.sort(reverse=True)
+    out = []
+    for i, s in ranked:
+        scores = groups[parent_of(chunks[i], parents)["chunk_id"]]
+        others = list(scores)
+        others.remove(s)
+        out.append((i, s + alpha * sum(others[:siblings])))
+    return sorted(out, key=lambda item: (-item[1], item[0]))
+
+
+# (4) BM25 query expansion with manual terms for everyday words (vector query unchanged).
+QUERY_SYNONYMS = {
+    "넣": "적재 급지", "종이": "용지", "랜선": "유선 LAN 네트워크 케이블", "와이파이": "Wi-Fi 무선 LAN",
+    "공유기": "무선 액세스 포인트 라우터", "원고": "원본 문서", "USB 메모리": "USB 플래시 드라이브",
+    "화면": "LCD 디스플레이", "뽑": "인쇄", "출력": "인쇄",
+}
+
+
+def expand_query(question):
+    """question + the manual terms of every QUERY_SYNONYMS key it contains (BM25 side only)."""
+    extra = [terms for word, terms in QUERY_SYNONYMS.items() if word in question]
+    return question + (" " + " ".join(extra) if extra else "")
+
+
 def timed(fn, *args, **kwargs):
     """Return (result, seconds)."""
     start = time.perf_counter()

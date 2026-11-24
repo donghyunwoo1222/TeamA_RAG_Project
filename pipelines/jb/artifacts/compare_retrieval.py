@@ -131,7 +131,10 @@ def hybrid_suffix(k_rrf, candidates, weights, multi_model):
 # ---------------------------------------------------------------- evaluation
 
 def evaluate(retriever, chunks, parents, questions, use_filter, meta, log, qcache=None, multi_model="per_model",
-             catalog_boost=False):
+             catalog_boost=False, post=()):
+    """post: post-ranking experiments for hybrid, applied in this order:
+    "expand" (BM25 query expansion, before the search), "demote" (error tables), "fusion" (same-parent
+    chunks); catalog_boost runs last."""
     rows = []
     hybrid = isinstance(retriever, (rt.HybridRetriever, rt.RerankRetriever))
     for q in questions:
@@ -142,8 +145,13 @@ def evaluate(retriever, chunks, parents, questions, use_filter, meta, log, qcach
         if hybrid:
             qvec, embed_seconds = qcache.get(q["question"])
             detail = {}
-            ranked, seconds = rt.timed(rt.search_question, retriever, q["question"], chunks, parents,
+            query = rt.expand_query(q["question"]) if "expand" in post else q["question"]
+            ranked, seconds = rt.timed(rt.search_question, retriever, query, chunks, parents,
                                        targets if use_filter else None, CANDIDATES, qvec, multi_model, detail)
+            if "demote" in post:
+                ranked = rt.demote_error_sections(ranked, chunks, q["question"])
+            if "fusion" in post:
+                ranked = rt.section_fusion(ranked, chunks, parents)
             if catalog_boost:
                 sources = rt.attribute_sources(q["question"], targets)
                 ranked = rt.catalog_boost(ranked, chunks, sources, mask)[:CANDIDATES]
@@ -501,6 +509,10 @@ def parse_args(argv=None):
     parser.add_argument("--catalog-boost", action="store_true",
                         help="hybrid only: spec questions (retrieve.attribute_sources) add the catalog source "
                              "pages as one more RRF list (retrieve.catalog_boost). Off by default; label gets ' +catalog'")
+    parser.add_argument("--post", nargs="*", choices=("expand", "demote", "fusion"), default=[],
+                        help="hybrid only, off by default: expand = BM25 query expansion (retrieve.expand_query), "
+                             "demote = error-table sections x0.5 for non-error questions, fusion = same-parent "
+                             "chunks add 0.5 x their best 2 sibling scores. Label gets ' +<name>'")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--log", type=Path, help="per-question JSONL log")
     parser.add_argument("--quiet", action="store_true", help="do not echo the report to stdout")
@@ -581,6 +593,7 @@ def main(argv=None):
                 for key, vector in vectors.items():
                     for k_rrf, cand, weights, mm in grid:
                         label = (f"hybrid-{key}{suffix}" + hybrid_suffix(k_rrf, cand, weights, mm)
+                                 + "".join(f" +{p}" for p in args.post)
                                  + (" +catalog" if args.catalog_boost else ""))
                         retriever = rt.HybridRetriever(bm25, vector, k_rrf=k_rrf, candidates=cand, weights=weights)
                         indexes.append((chunks_path.stem, label, chunks, parents, retriever, qcaches[key], mm))
@@ -614,7 +627,8 @@ def main(argv=None):
                 for mode in filters:
                     meta = {"question_set": qpath.name, "name": name, "retriever": rname, "filter": mode}
                     rows = evaluate(retriever, chunks, parents, questions, mode == "on", meta, log, qcache,
-                                    mm or "per_model", args.catalog_boost and rname.startswith("hybrid-"))
+                                    mm or "per_model", args.catalog_boost and rname.startswith("hybrid-"),
+                                    tuple(args.post) if rname.startswith("hybrid-") else ())
                     variants.append({"name": name, "retriever": rname, "filter": mode, "units": len(chunks),
                                      "rows": rows, "summary": summarize(rows)})
             sets.append((qpath.name, questions, variants))
