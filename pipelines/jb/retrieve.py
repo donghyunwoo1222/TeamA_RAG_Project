@@ -555,6 +555,59 @@ def add_hybrid_detail(record, detail, chunks, keep=None):
     return record
 
 
+# ---------------------------------------------------------------- catalog attribute evidence (experiment, off by default)
+
+# Attribute words and the "does it support / which model" cue that together mark a spec question.
+# Both must appear: "무선 설정 방법" (a procedure) has the attribute word but no support cue.
+ATTRIBUTE_TERMS = {
+    "wired_lan": ("유선 lan", "유선lan", "이더넷", "유선 네트워크", "유선 연결", "lan 케이블"),
+    "wireless": ("무선 lan", "무선lan", "wi-fi 지원", "와이파이 지원", "무선 네트워크 지원"),
+    "display": ("터치스크린", "터치 스크린", "lcd", "디스플레이", "화면 종류"),
+}
+SUPPORT_CUES = ("지원", "탑재", "명시", "어떤 모델", "어느 모델", "있나요", "있습니까", "되나요", "됩니까")
+CATALOG_BOOST_WEIGHT = 1.0
+
+
+def attribute_sources(question, models):
+    """{(document_id, pdf_page)} of the catalog source pages for the attributes a spec question asks
+    about, over `models` (the question's in-scope models). Empty when the question is not a spec
+    question (no attribute word, or no support cue) or names no model."""
+    text = question.lower()
+    if not models or not any(cue in text for cue in SUPPORT_CUES):
+        return set()
+    attrs = [a for a, words in ATTRIBUTE_TERMS.items() if any(w in text for w in words)]
+    entries = catalog.load_catalog()
+    out = set()
+    for code in models:
+        sources = (entries.get(code) or {}).get("source") or {}
+        for attr in attrs:
+            src = sources.get(attr)
+            if src:
+                out.add((src["document_id"], src["pdf_page"]))
+    return out
+
+
+def catalog_boost(ranked, chunks, sources, mask=None, k_rrf=HYBRID_K_RRF, weight=CATALOG_BOOST_WEIGHT):
+    """Add the catalog as one more RRF list: every chunk whose page range holds a source page gets
+    weight / (k_rrf + 1) on top of its fused score (chunks outside `ranked` enter with that score
+    alone). `mask` (model filter) is respected. Returns a new ranked list; `ranked` unchanged when
+    `sources` is empty."""
+    if not sources:
+        return ranked
+    bonus = weight / (k_rrf + 1)
+    scores = dict(ranked)
+    for i, chunk in enumerate(chunks):
+        if mask is not None and not mask[i]:
+            continue
+        start = chunk.get("pdf_page_start")
+        end = chunk.get("pdf_page_end") or start
+        if start is None:
+            continue
+        if any(doc == chunk["document_id"] and start <= page <= end for doc, page in sources):
+            scores[i] = scores.get(i, 0.0) + bonus
+    return sorted(scores.items(), key=lambda item: (-item[1], item[0]))
+
+
 def timed(fn, *args, **kwargs):
     """Return (result, seconds)."""
     start = time.perf_counter()

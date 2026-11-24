@@ -130,7 +130,8 @@ def hybrid_suffix(k_rrf, candidates, weights, multi_model):
 
 # ---------------------------------------------------------------- evaluation
 
-def evaluate(retriever, chunks, parents, questions, use_filter, meta, log, qcache=None, multi_model="per_model"):
+def evaluate(retriever, chunks, parents, questions, use_filter, meta, log, qcache=None, multi_model="per_model",
+             catalog_boost=False):
     rows = []
     hybrid = isinstance(retriever, (rt.HybridRetriever, rt.RerankRetriever))
     for q in questions:
@@ -143,6 +144,9 @@ def evaluate(retriever, chunks, parents, questions, use_filter, meta, log, qcach
             detail = {}
             ranked, seconds = rt.timed(rt.search_question, retriever, q["question"], chunks, parents,
                                        targets if use_filter else None, CANDIDATES, qvec, multi_model, detail)
+            if catalog_boost:
+                sources = rt.attribute_sources(q["question"], targets)
+                ranked = rt.catalog_boost(ranked, chunks, sources, mask)[:CANDIDATES]
         elif qcache is not None:
             qvec, embed_seconds = qcache.get(q["question"])
             ranked, seconds = rt.timed(retriever.search, q["question"], mask, CANDIDATES, query_vector=qvec)
@@ -227,6 +231,12 @@ def answerable(q):
     return q.get("answerable", bool(q.get("gold")))
 
 
+def short_doc(document_id):
+    """MAN-LASER-CVL2508 -> LASER; ids without a hyphen (QSG, e.g. cv_dcpt830dw_kor_qsg_a) as is."""
+    parts = document_id.split("-")
+    return parts[1] if len(parts) > 1 else document_id
+
+
 def report_set(name, questions, variants):
     out = [f"## 질문셋 `{name}` ({len(questions)}개, 답 있음 {sum(answerable(q) for q in questions)}개)", ""]
     out += ["### 요약", ""]
@@ -273,7 +283,7 @@ def report_set(name, questions, variants):
     header = ["질문", "유형", "정답 쪽"] + [f"{v['name']} {v['retriever']} {v['filter']}" for v in variants]
     rows = []
     for i, q in enumerate(questions):
-        gold = ", ".join(f"{g['document_id'].split('-')[1]} p{g['pdf_page']}" for g in q.get("gold") or []) or "없음"
+        gold = ", ".join(f"{short_doc(g['document_id'])} p{g['pdf_page']}" for g in q.get("gold") or []) or "없음"
         cells = []
         for v in variants:
             r = v["rows"][i]
@@ -488,6 +498,9 @@ def parse_args(argv=None):
                         "table (default: the first rerank variant)")
     parser.add_argument("--only-multi", action="store_true", help="only questions with 2+ target models")
     parser.add_argument("--model-filter", nargs="+", choices=("on", "off"), default=["on", "off"])
+    parser.add_argument("--catalog-boost", action="store_true",
+                        help="hybrid only: spec questions (retrieve.attribute_sources) add the catalog source "
+                             "pages as one more RRF list (retrieve.catalog_boost). Off by default; label gets ' +catalog'")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--log", type=Path, help="per-question JSONL log")
     parser.add_argument("--quiet", action="store_true", help="do not echo the report to stdout")
@@ -567,7 +580,8 @@ def main(argv=None):
             elif name == "hybrid":
                 for key, vector in vectors.items():
                     for k_rrf, cand, weights, mm in grid:
-                        label = f"hybrid-{key}{suffix}" + hybrid_suffix(k_rrf, cand, weights, mm)
+                        label = (f"hybrid-{key}{suffix}" + hybrid_suffix(k_rrf, cand, weights, mm)
+                                 + (" +catalog" if args.catalog_boost else ""))
                         retriever = rt.HybridRetriever(bm25, vector, k_rrf=k_rrf, candidates=cand, weights=weights)
                         indexes.append((chunks_path.stem, label, chunks, parents, retriever, qcaches[key], mm))
             else:
@@ -600,7 +614,7 @@ def main(argv=None):
                 for mode in filters:
                     meta = {"question_set": qpath.name, "name": name, "retriever": rname, "filter": mode}
                     rows = evaluate(retriever, chunks, parents, questions, mode == "on", meta, log, qcache,
-                                    mm or "per_model")
+                                    mm or "per_model", args.catalog_boost and rname.startswith("hybrid-"))
                     variants.append({"name": name, "retriever": rname, "filter": mode, "units": len(chunks),
                                      "rows": rows, "summary": summarize(rows)})
             sets.append((qpath.name, questions, variants))

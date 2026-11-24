@@ -629,6 +629,41 @@ class ModelsForConditionTest(unittest.TestCase):
                          ("MFC-L2806DW",))
 
 
+class CatalogBoostTest(unittest.TestCase):
+    """retrieve.attribute_sources / catalog_boost (Q7 follow-up experiment, off by default)."""
+
+    def test_attribute_sources(self):
+        from pipelines.jb import retrieve
+
+        def sources(question):
+            return retrieve.attribute_sources(question, retrieve.question_models(question)[0])
+
+        self.assertEqual(sources("HL-L2464DW와 MFC-L2805DW 중 유선 LAN(이더넷)을 지원하는 모델은 무엇입니까?"),
+                         {("MAN-LASER-CVL2508", 627)})
+        self.assertEqual(sources("MFC-L2885DW는 터치스크린 디스플레이를 지원하나요?"), {("MAN-LASER-CVL2508", 622)})
+        # procedure questions (attribute word, no support cue) and questions without a model: nothing
+        self.assertEqual(sources("MFC-T930DW 무선 LAN 수동 설정 방법"), set())
+        self.assertEqual(sources("유선 LAN을 지원하는 모델은?"), set())
+
+    def test_catalog_boost(self):
+        from pipelines.jb import retrieve
+
+        chunks = [
+            {"document_id": "D", "pdf_page_start": 1, "pdf_page_end": 1},
+            {"document_id": "D", "pdf_page_start": 9, "pdf_page_end": 10},
+            {"document_id": "D", "pdf_page_start": 10, "pdf_page_end": None},
+        ]
+        ranked = [(0, 0.03), (1, 0.02)]
+        self.assertIs(retrieve.catalog_boost(ranked, chunks, set()), ranked)
+        boosted = retrieve.catalog_boost(ranked, chunks, {("D", 10)}, k_rrf=60)
+        # page range 9-10 holds page 10 (0.02 + 1/61 -> first); chunk 2 enters with 1/61 alone (below 0.03)
+        self.assertEqual([i for i, _ in boosted], [1, 0, 2])
+        self.assertAlmostEqual(dict(boosted)[1], 0.02 + 1 / 61)
+        masked = retrieve.catalog_boost(ranked, chunks, {("D", 10)}, mask=[True, True, False])
+        self.assertEqual([i for i, _ in masked], [1, 0])
+        self.assertEqual(ranked, [(0, 0.03), (1, 0.02)])  # input not changed
+
+
 class QuestionModelsTest(unittest.TestCase):
     def resolve(self, question):
         from pipelines.jb import retrieve
