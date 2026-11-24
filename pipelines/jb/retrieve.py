@@ -639,7 +639,9 @@ SECTION_FUSION_ALPHA = 0.5
 SECTION_FUSION_SIBLINGS = 2
 
 
-def section_fusion(ranked, chunks, parents, alpha=SECTION_FUSION_ALPHA, siblings=SECTION_FUSION_SIBLINGS):
+def section_fusion(ranked, chunks, parents, alpha=None, siblings=None):
+    alpha = SECTION_FUSION_ALPHA if alpha is None else alpha
+    siblings = SECTION_FUSION_SIBLINGS if siblings is None else siblings
     groups = {}
     for i, s in ranked:
         groups.setdefault(parent_of(chunks[i], parents)["chunk_id"], []).append(s)
