@@ -555,6 +555,121 @@ def add_hybrid_detail(record, detail, chunks, keep=None):
     return record
 
 
+# ---------------------------------------------------------------- catalog attribute evidence (experiment, off by default)
+
+# Attribute words and the "does it support / which model" cue that together mark a spec question.
+# Both must appear: "무선 설정 방법" (a procedure) has the attribute word but no support cue.
+ATTRIBUTE_TERMS = {
+    "wired_lan": ("유선 lan", "유선lan", "이더넷", "유선 네트워크", "유선 연결", "lan 케이블"),
+    "wireless": ("무선 lan", "무선lan", "wi-fi 지원", "와이파이 지원", "무선 네트워크 지원"),
+    "display": ("터치스크린", "터치 스크린", "lcd", "디스플레이", "화면 종류"),
+}
+SUPPORT_CUES = ("지원", "탑재", "명시", "어떤 모델", "어느 모델", "있나요", "있습니까", "되나요", "됩니까")
+CATALOG_BOOST_WEIGHT = 1.0
+
+
+def attribute_sources(question, models):
+    """{(document_id, pdf_page)} of the catalog source pages for the attributes a spec question asks
+    about, over `models` (the question's in-scope models). Empty when the question is not a spec
+    question (no attribute word, or no support cue) or names no model."""
+    text = question.lower()
+    if not models or not any(cue in text for cue in SUPPORT_CUES):
+        return set()
+    attrs = [a for a, words in ATTRIBUTE_TERMS.items() if any(w in text for w in words)]
+    entries = catalog.load_catalog()
+    out = set()
+    for code in models:
+        sources = (entries.get(code) or {}).get("source") or {}
+        for attr in attrs:
+            src = sources.get(attr)
+            if src:
+                out.add((src["document_id"], src["pdf_page"]))
+    return out
+
+
+def catalog_boost(ranked, chunks, sources, mask=None, k_rrf=HYBRID_K_RRF, weight=CATALOG_BOOST_WEIGHT):
+    """Add the catalog as one more RRF list: every chunk whose page range holds a source page gets
+    weight / (k_rrf + 1) on top of its fused score (chunks outside `ranked` enter with that score
+    alone). `mask` (model filter) is respected. Returns a new ranked list; `ranked` unchanged when
+    `sources` is empty."""
+    if not sources:
+        return ranked
+    bonus = weight / (k_rrf + 1)
+    scores = dict(ranked)
+    for i, chunk in enumerate(chunks):
+        if mask is not None and not mask[i]:
+            continue
+        start = chunk.get("pdf_page_start")
+        end = chunk.get("pdf_page_end") or start
+        if start is None:
+            continue
+        if any(doc == chunk["document_id"] and start <= page <= end for doc, page in sources):
+            scores[i] = scores.get(i, 0.0) + bonus
+    return sorted(scores.items(), key=lambda item: (-item[1], item[0]))
+
+
+# ---------------------------------------------------------------- post-ranking experiments (off by default)
+# Retrieval miss analysis (qsg/followup/misses_base.md): error-message tables crowd the top 5,
+# everyday words miss manual terms, one procedure split over several small chunks.
+
+# (3) error / maintenance message tables are demoted unless the question is about an error.
+ERROR_SECTIONS = ("오류 및 유지보수 메시지",)
+ERROR_CUES = ("오류", "에러", "메시지", "경고", "걸림", "걸렸", "깜박", "떠요", "뜹니다", "뜨는", "뜨고", "표시되",
+              "안 돼", "안돼", "안 되", "안되")
+SECTION_DEMOTE = 0.5
+
+
+def asks_error(question):
+    return any(cue in question for cue in ERROR_CUES)
+
+
+def demote_error_sections(ranked, chunks, question, factor=SECTION_DEMOTE):
+    """Scores of chunks under ERROR_SECTIONS x factor when the question has no ERROR_CUES; re-sorted."""
+    if asks_error(question):
+        return ranked
+    out = []
+    for i, s in ranked:
+        path = " > ".join(chunks[i].get("section_path") or [])
+        out.append((i, s * factor if any(sec in path for sec in ERROR_SECTIONS) else s))
+    return sorted(out, key=lambda item: (-item[1], item[0]))
+
+
+# (2) chunks of the same parent help each other: score + alpha x (best `siblings` other scores).
+SECTION_FUSION_ALPHA = 0.5
+SECTION_FUSION_SIBLINGS = 2
+
+
+def section_fusion(ranked, chunks, parents, alpha=None, siblings=None):
+    alpha = SECTION_FUSION_ALPHA if alpha is None else alpha
+    siblings = SECTION_FUSION_SIBLINGS if siblings is None else siblings
+    groups = {}
+    for i, s in ranked:
+        groups.setdefault(parent_of(chunks[i], parents)["chunk_id"], []).append(s)
+    for scores in groups.values():
+        scores.sort(reverse=True)
+    out = []
+    for i, s in ranked:
+        scores = groups[parent_of(chunks[i], parents)["chunk_id"]]
+        others = list(scores)
+        others.remove(s)
+        out.append((i, s + alpha * sum(others[:siblings])))
+    return sorted(out, key=lambda item: (-item[1], item[0]))
+
+
+# (4) BM25 query expansion with manual terms for everyday words (vector query unchanged).
+QUERY_SYNONYMS = {
+    "넣": "적재 급지", "종이": "용지", "랜선": "유선 LAN 네트워크 케이블", "와이파이": "Wi-Fi 무선 LAN",
+    "공유기": "무선 액세스 포인트 라우터", "원고": "원본 문서", "USB 메모리": "USB 플래시 드라이브",
+    "화면": "LCD 디스플레이", "뽑": "인쇄", "출력": "인쇄",
+}
+
+
+def expand_query(question):
+    """question + the manual terms of every QUERY_SYNONYMS key it contains (BM25 side only)."""
+    extra = [terms for word, terms in QUERY_SYNONYMS.items() if word in question]
+    return question + (" " + " ".join(extra) if extra else "")
+
+
 def timed(fn, *args, **kwargs):
     """Return (result, seconds)."""
     start = time.perf_counter()
