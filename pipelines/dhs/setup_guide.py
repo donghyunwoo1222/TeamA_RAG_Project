@@ -105,6 +105,26 @@ def phone_scope_answer(question, pages):
     return {"answer": answer, "abstained": False, "evidence": [{"document_id": INK, "pdf_page": 2}]}
 
 
+NEXT_STEP_DETAIL = re.compile(
+    r"(?:다음|그다음|그 단계|넘어간 단계|이동한 단계)[^?？]{0,35}"
+    r"(?:무엇|뭘|뭐|어떤|해야|작업|내용|어떻게|하나요)"
+)
+STEP_DESTINATION = re.compile(r"\b(\d+)\s*단계(?:로|으로)\s*(?:이동|넘어)")
+
+
+def referenced_step(question, seed, steps):
+    """Return a direct transition's destination when the question asks what to do there."""
+    if "step" not in seed or not NEXT_STEP_DETAIL.search(question):
+        return ()
+    mentioned = set(re.findall(r"\b(\d+)\s*단계", question))
+    if mentioned and seed["step"] not in mentioned:
+        return ()
+    destinations = set(STEP_DESTINATION.findall(seed["text"])) - {seed["step"]}
+    if len(destinations) != 1:
+        return ()
+    return steps.get((seed["document_id"], destinations.pop()), ())
+
+
 def guide_chunks(document):
     for step, page, scope, text in SECTIONS[document]:
         models = (scope or MODELS[document]).split()

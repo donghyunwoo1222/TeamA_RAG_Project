@@ -27,15 +27,16 @@ class SpecificationAnswersTest(unittest.TestCase):
         self.assertTrue(result["abstained"])
         self.assertEqual(result["evidence"], [])
 
-    def test_cable_and_print_settings_questions_use_ordinary_routing(self):
+    def test_connection_guide_and_settings_questions_keep_their_scope(self):
         for question in (
-            "DCP-L2605DW 유선 LAN 케이블은 무엇을 쓰나요?",
+            "빠른 설정 가이드에서 DCP-L2605DW 유선 LAN 케이블은 무엇을 쓰나요?",
             "DCP-L2605DW 무선 및 유선 LAN을 지원하나요?",
             "DCP-L2605DW 인쇄 설정을 어떻게 변경하나요?",
         ):
             with self.subTest(question=question):
                 self.assertIsNone(specification_kind(question))
         self.assertEqual(specification_kind("DCP-L2605DW의 인쇄 기술은 무엇인가요?"), "print_technology")
+        self.assertEqual(specification_kind("DCP-L2605DW 유선 LAN 케이블 규격은?"), "wired_cable")
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from .official import ABSTENTION, EMBEDDING_MODEL, embed, generate, openai_client
-from .setup_guide import INK, LASER, PAGE_COUNTS, guide_chunks, include_phone_scope, phone_scope_answer
+from .setup_guide import INK, LASER, PAGE_COUNTS, guide_chunks, include_phone_scope, phone_scope_answer, referenced_step
 
 
 DATA_DIR = Path(__file__).resolve().parents[2] / "data"
@@ -183,7 +183,7 @@ def read_index(official=False, mode=None):
 
 
 def row_index_path(data_dir=DATA_DIR):
-    return index_path(data_dir, mode="steps").with_name("brother-v2.manual-rows.v3.json.gz")
+    return index_path(data_dir, mode="steps").with_name("brother-v2.manual-rows.v4.json.gz")
 
 
 def read_row_index():
@@ -250,6 +250,7 @@ def citation_pages(chunks, question, selected, extra_fragment=None):
     pages = {}
     fragment_only = extra_fragment is not None and not PROCEDURE_SCOPE.search(question)
     positions = selected if extra_fragment is None else [*selected, extra_fragment]
+    linked = False
     for position in positions:
         selected_chunk = chunks[position]
         key = selected_chunk["document_id"], selected_chunk.get("step")
@@ -257,6 +258,9 @@ def citation_pages(chunks, question, selected, extra_fragment=None):
             fragments = (selected_chunk,)
         else:
             fragments = steps.get(key, (selected_chunk,))
+        if not linked and (destination := referenced_step(question, selected_chunk, steps)):
+            fragments = [*fragments, *destination]
+            linked = True
         for chunk in fragments:
             source = chunk["document_id"], chunk["pdf_page"]
             excerpts = pages.setdefault(source, {})
@@ -634,13 +638,13 @@ def answer(question):
         if manual_table_mode() == "rows":
             from .manual_rows import generation_grounding
 
-            from .manual_rows import missing_item, specification_answer, verify_values
+            from .manual_rows import capacity_answer, missing_item, specification_answer, verify_values
 
             grounding = generation_grounding(question, results, read_row_index())
             result = generate(client, question, results, draft, embedding_model, grounding=grounding)
             if phone := phone_scope_answer(question, results):
                 return {**result, **phone}
-            if spec := specification_answer(question, grounding):
+            if spec := capacity_answer(question, grounding) or specification_answer(question, grounding):
                 return {**result, **spec}
             if missing_item(question, read_row_index()):
                 return {**result, "answer": ABSTENTION, "evidence": [], "abstained": True, "verification": "item_absent"}

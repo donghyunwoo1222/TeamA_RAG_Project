@@ -18,10 +18,30 @@ PRINT_TECHNOLOGY = re.compile(
     r"|프린터\s*(?:유형|종류)|어떤\s*방식의\s*프린터",
 )
 WIRED_LAN = re.compile(r"유선\s*(?:LAN|랜|네트워크)|이더넷|Ethernet", re.I)
+FAX_CAPACITY = {
+    "fax_address_book": "주소록",
+    "fax_groups": "그룹",
+    "fax_broadcast": "동보 전송",
+}
+
+
+def fax_capacity_kinds(question):
+    if not re.search(r"최대|몇|용량|한도", question) or re.search(
+        r"어떻게|설정 방법|삭제|변경|절차|그룹\s*(?:당|내|안)", question,
+    ):
+        return set()
+    kinds = {kind for kind, label in FAX_CAPACITY.items() if re.search(label.replace(" ", r"\s*"), question)}
+    if not re.search(r"동보\s*전송(?!\s*그룹)", question):
+        kinds.discard("fax_broadcast")
+    return kinds
 
 
 def specification_kind(question):
-    if re.search(r"설정|드라이버|케이블|어떻게|연결하는\s*(?:법|방법)|절차|그리고|또한|[?？]\s*\S", question):
+    if re.search(r"설정|드라이버|어떻게|연결하는\s*(?:법|방법)|절차|그리고|또한|[?？]\s*\S", question):
+        return None
+    if "케이블" in question:
+        if WIRED_LAN.search(question) and not re.search(r"가이드|USB|무선", question, re.I):
+            return "wired_cable"
         return None
     if (WIRED_LAN.search(question) and re.search(r"지원|가능|되는|되나요|있나요|있습니까", question)
             and not re.search(r"무선|Wi-Fi|USB", question, re.I)):
@@ -68,12 +88,14 @@ def restore_rows(chunks, manual_ids):
             continue
         all_models = set(MODEL.findall(tables["일반 사양"].text))
 
-        def add(title, kind, label, item, model, value, marks=(), items=()):
+        def add(title, kind, label, item, model, value, marks=(), items=(), applicability=None):
             table = tables[title]
             sourced_notes = {mark: table.notes([mark]) for mark in marks}
             if any(not lines for lines in sourced_notes.values()):
                 return
-            models = set(MODEL.findall(" ".join(line for _, line in model))) if model else all_models
+            models = applicability if applicability is not None else (
+                set(MODEL.findall(" ".join(line for _, line in model))) if model else all_models
+            )
             if not models or not models <= all_models:
                 return
             key = f"{kind}-{sum(row['document_id'] == document and row['kind'] == kind for row in rows) + 1}"
@@ -183,6 +205,34 @@ def restore_rows(chunks, manual_ids):
             r"^(?P<value>인쇄 폭 1 \d+mm\n여백 없이 인쇄 2: \d+mm)$",
             ("1", "2"),
         )
+        if fax := tables.get("팩스 사양"):
+            scope = fax.match(r"^이 기능은 (?P<models>[A-Z0-9/-]+|MFC 모델)에서 사용할 수 있습니다\.$")
+            if scope:
+                fax_models = set(MODEL.findall(scope["models"]))
+                fax_models = fax_models or {model for model in all_models if model.startswith("MFC-")}
+                for kind, label in FAX_CAPACITY.items():
+                    if match := fax.match(rf"^(?P<item>{label}) (?P<value>\d+개 번호|최대 \d+|\d+\([^\n]+\))$"):
+                        add("팩스 사양", kind, label, fax.extract(match, "item"), fax.extract(scope),
+                            fax.extract(match, "value"), applicability=fax_models)
+
+            match_row(
+                "팩스 사양", "fax_address_book", "주소록",
+                r"^(?P<item>주소록) (?P<scope>\([A-Z0-9/\n-]+\))\n(?P<value>\d+ 위치)$",
+            )
+            broadcast = fax.match(r"^동보 전송(?= •)")
+            if broadcast:
+                cursor = broadcast.end() + 1
+                pattern = re.compile(rf"(?P<scope>{GROUP})\n(?P<value>\d+ 위치)(?=\n|$)")
+                while match := pattern.match(fax.text, cursor):
+                    add("팩스 사양", "fax_broadcast", "동보 전송", fax.extract(broadcast), fax.extract(match, "scope"),
+                        fax.extract(match, "value"))
+                    cursor = match.end() + 1
+
+        match_row(
+            "인터페이스 사양", "wired_cable", "유선 LAN 케이블",
+            r"^(?P<item>LAN)\n(?P<scope>\([A-Z0-9/\n-]+\))\n"
+            r"(?P<value>이더넷 UTP 케이블 [^\n]+)$",
+        )
         match_row(
             "일반 사양", "print_technology", "인쇄 방식",
             r"^(?:인쇄 방법 전자사진 레이저 프린터|프린터 유형 잉크젯)$",
@@ -193,6 +243,14 @@ def restore_rows(chunks, manual_ids):
             r"^(?P<item>LAN) (?P<scope>\([A-Z0-9/\n-]+\))\n"
             r"(?P<value>10Base-T/100Base-TX)(?: (?P<marks>[1-9]))?$",
         )
+        if interface := tables.get("인터페이스 사양"):
+            match = interface.match(
+                r"^(?P<item>LAN) (?P<scope>\([A-Z0-9/\n-]+\))\n10Base-T/100Base-TX (?P<note>[1-9])$",
+            )
+            if match and (notes := interface.notes([match["note"]])) and "케이블" in notes[0][1]:
+                value = [(notes[0][0], re.sub(r"^\d ", "", notes[0][1])), *notes[1:]]
+                add("인터페이스 사양", "wired_cable", "유선 LAN 케이블", interface.extract(match, "item"),
+                    interface.extract(match, "scope"), value, (match["note"],))
         match_row(
             "인터페이스 사양", "usb", "USB 인터페이스",
             r"^(?P<value>USB 유형: [^\n]+\n버전: USB 2\.0 고속 (?P<marks>1 2)\n길이가 [^\n]+)$",
@@ -216,6 +274,7 @@ def add_row_evidence(context, question, index, ranked):
     """Keep page retrieval intact and add matching row fragments by source page."""
     requested = set(MODEL.findall(question.upper()))
     kinds = {kind for kind, pattern in INTENTS.items() if re.search(pattern, question, re.I)}
+    kinds.update(fax_capacity_kinds(question))
     if spec_kind := specification_kind(question):
         kinds.add(spec_kind)
     if re.search(r"저소음|정숙|피크", question):
@@ -320,6 +379,30 @@ def generation_grounding(question, pages, row_index):
     }
 
 
+def capacity_answer(question, grounding):
+    kinds = fax_capacity_kinds(question)
+    if not kinds or (len(kinds) > 1 and not (
+        "각각" in question or len(re.findall(r"최대\s*몇|최대|몇|용량|한도", question)) >= len(kinds)
+    )):
+        return None
+    requested = grounding["requested_models"]
+    if len(requested) != 1 or grounding["unknown_models"]:
+        return None
+    rows = [row for row in grounding["rows"].values() if row["kind"] in kinds and row["models"] == requested]
+    if {row["kind"] for row in rows} != kinds or len(rows) != len(kinds):
+        return None
+    lines = [f"{FAX_CAPACITY[kind]}: {next(row['display'] for row in rows if row['kind'] == kind)}"
+             for kind in FAX_CAPACITY if kind in kinds]
+    pages = dict.fromkeys(key for row in rows for key in row["core"])
+    return {"answer": f"{requested[0]}의 팩스 사양은 다음과 같습니다. " + " · ".join(lines) + ".",
+            "evidence": [page_reference(key) for key in pages], "abstained": False}
+
+
+def page_reference(key):
+    document, page = key.split("#p")
+    return {"document_id": document, "pdf_page": int(page)}
+
+
 def specification_answer(question, grounding):
     kind = specification_kind(question)
     rows = [row for row in grounding["rows"].values() if row["kind"] == kind]
@@ -327,6 +410,10 @@ def specification_answer(question, grounding):
     if len(rows) != 1 or not requested or grounding["unknown_models"]:
         return None
     row = rows[0]
+    if kind == "wired_cable":
+        if set(requested) != set(row["models"]):
+            return None
+        return {"answer": row["display"], "evidence": [page_reference(key) for key in row["core"]], "abstained": False}
     if len(row["core"]) != 1:
         return None
     key = row["core"][0]
@@ -345,8 +432,7 @@ def specification_answer(question, grounding):
         outside = set(requested) - set(supported)
         if outside:
             answer += f" {', '.join(sorted(outside))}는 설명서의 해당 유선 LAN 적용 모델 목록에 없습니다."
-    document, page = key.split("#p")
-    return {"answer": answer, "evidence": [{"document_id": document, "pdf_page": int(page)}], "abstained": False}
+    return {"answer": answer, "evidence": [page_reference(key)], "abstained": False}
 
 
 UNIT = re.compile(r"(\d+(?:\.\d+)?)\s*(kg|W|dB|mm|매)")

@@ -14,7 +14,7 @@ python main.py --pipeline dhs --build
 python main.py --pipeline dhs --serve --host 0.0.0.0 --port 8001
 ```
 
-빌드는 PDF의 SHA-256을 확인합니다. 인덱스는 데이터 디렉터리의 `.indexes/dhs/`에 생성합니다. 공식 페이지 벡터가 없으면 빌드할 때 API 호출이 필요합니다. 서버는 `GET /health`와 `POST /agent/invoke`를 제공합니다. 이 버전은 `brother-v2.manual-rows.v3.json.gz`를 읽으므로 기존 설치는 인덱스를 다시 빌드합니다.
+빌드는 PDF의 SHA-256을 확인합니다. 인덱스는 데이터 디렉터리의 `.indexes/dhs/`에 생성합니다. 공식 페이지 벡터가 없으면 빌드할 때 API 호출이 필요합니다. 서버는 `GET /health`와 `POST /agent/invoke`를 제공합니다. 이 버전은 `brother-v2.manual-rows.v4.json.gz`를 읽으므로 기존 설치는 인덱스를 다시 빌드합니다.
 
 ## 평가 범위
 
