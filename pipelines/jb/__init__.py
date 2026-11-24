@@ -15,7 +15,9 @@ answer(question); responses follow the Team Agent API (docs/project-plan.md sect
                 line per question in data/.logs/jb/retrieval.jsonl (abstain_reason, generation seconds,
                 tokens, prompt length, generation_error); DEFAULTS["evidence_order"] = "cited_first" puts the
                 pages of the parents the LLM cited ("근거: [2][7]", parse_cited) first in the evidence;
-                DEFAULTS["rewrite"] searches with gpt-6-luna rewritten queries (rewrite.py, log "rewrite")
+                DEFAULTS["rewrite"] searches with gpt-6-luna rewritten queries (rewrite.py, log "rewrite");
+                DEFAULTS["rerank"] re-orders the top Hybrid parents with gpt-6-luna (search C′, rerank.py,
+                log "rerank")
 """
 
 import gzip
@@ -74,7 +76,15 @@ DEFAULTS = {
     "chunking": "Dp_qsg",      # D′ manual chunks + QSG step chunks; QSG supplement remains off per Q7.
     "embedder": "openai",
     "hybrid": {"k_rrf": 60, "candidates": 50, "weights": [1, 1], "multi_model": "union"},
-    "rerank": None,               # e.g. {"model": retrieve.RERANK_MODEL, "top_n": 20, "input": "text"} to re-test C
+    # LLM re-ranking, search C′ (stage-4 Step 6, pipelines/jb/rerank.py). None = off (Hybrid order, search B).
+    # {"model": "gpt-6-luna", "top_n": 20, "input": "parent_head" | "child"}: the top_n distinct parents of
+    # the final Hybrid ranking (after the rewrite) go to one gpt-6-luna call (first 400 characters of the
+    # parent text / of its best small chunk, JSON {"order": [...]}, 8 s); listed parents first, the rest in
+    # Hybrid order. Failure / timeout -> Hybrid order. Tokens added to usage. Skipped on a low-score
+    # abstention and on the BM25 fallback. The abstain signal stays the Hybrid one. Read at call time.
+    # The local bge-reranker of search C (stage 3) is not allowed by the official model rule.
+    # Comparison: artifacts/stage4_llm_rerank.md.
+    "rerank": None,
     # threshold: extended + dev sets, 0 false rejections. text_rule (stage-4 Step 2): an LLM answer made only
     # of refusal sentences ("확인되지 않습니다" ..., is_refusal) -> abstained=true. True keeps the behaviour of
     # 59bb9e2 (always on); False = marker-only abstention. Read at answer time; is_refusal() is logged either
@@ -132,7 +142,7 @@ RETRIEVER = DEFAULTS["retriever"]               # "vector" (search A) or "hybrid
 CHUNKING = DEFAULTS["chunking"]               # embedding cache slug: data/.indexes/jb/emb_{model}_{CHUNKING}.npy
 EMBEDDER = DEFAULTS["embedder"]                 # embed.make_embedder key: text-embedding-3-small, 1,536 dims
 HYBRID = DEFAULTS["hybrid"]                     # = retrieve.STEP4_HYBRID
-RERANK = DEFAULTS["rerank"]                     # None: answer() uses Hybrid order (search B)
+RERANK = DEFAULTS["rerank"]                     # None: Hybrid order (search B); run_search reads DEFAULTS
 NEIGHBOR = DEFAULTS["neighbor"]                 # {"enabled", "max_added"}; read at answer time
 PROMPT_VERSION = DEFAULTS["prompt_version"]     # generate.PROMPT_VERSIONS
 LLM_EVIDENCE_K = DEFAULTS["llm_evidence"]["k"]  # distinct parents sent to the answer LLM
@@ -215,8 +225,10 @@ def check_defaults():
         problems.append(f"chunk.DEFAULT_STRATEGY {chunk.DEFAULT_STRATEGY!r} != manual chunking {manual_chunking!r}")
     if {**rt.STEP4_HYBRID, "weights": list(rt.STEP4_HYBRID["weights"])} != HYBRID:
         problems.append(f"retrieve.STEP4_HYBRID {rt.STEP4_HYBRID} != HYBRID {HYBRID}")
-    if RERANK is not None:
-        problems.append("RERANK is set but answer() has no re-ranking step yet (search C not adopted)")
+    from pipelines.jb import rerank as rr
+
+    # Search C′ (stage-4 Step 6): run_search re-ranks with gpt-6-luna when DEFAULTS["rerank"] is set.
+    problems += rr.check_config(DEFAULTS.get("rerank"))
     from pipelines.jb import generate as gen
 
     if PROMPT_VERSION not in gen.PROMPT_VERSIONS:
@@ -570,6 +582,15 @@ def run_search(question, request_id=None):
     if vector is not None and (result.get("rewrite") or {}).get("queries"):
         ranked, result["signal"] = rewrite_search(index, question, targets, ranked, result["signal"],
                                                   result["rewrite"]["queries"], config["mode"], record)
+    rerank_config = DEFAULTS.get("rerank")
+    if rerank_config and ranked:
+        signal = result["signal"] or {}
+        if result["fallback"]:
+            record["rerank"] = {"skipped": "embedding_fallback"}
+        elif ABSTAIN_THRESHOLD is not None and signal.get(ABSTAIN_SIGNAL, 1.0) < ABSTAIN_THRESHOLD:
+            record["rerank"] = {"skipped": "low_score"}     # abstains anyway: no call, no tokens
+        else:
+            ranked, result["rerank"] = llm_rerank(index, question, targets, ranked, rerank_config, record)
     result["ranked"] = ranked
     record["signal"] = {k: round(float(v), 6) for k, v in result["signal"].items()}
     record["timings_ms"]["total"] = round((time.perf_counter() - started) * 1000, 3)
@@ -655,6 +676,75 @@ def rewrite_search(index, question, targets, ranked, signal, queries, mode, reco
     record["timings_ms"]["rewrite_rrf"] = round(seconds * 1000, 3)
     info.update(used=True, search_queries=used)
     return fused, {**signal, "fused_top1": fused[0][1] if fused else 0.0}
+
+
+@lru_cache(maxsize=1)
+def chunk_texts(path, _modified_ns):
+    """(sha256, {chunk_id: text}) of the small chunks file; the index payload keeps no chunk text."""
+    texts = {}
+    with Path(path).open(encoding="utf-8") as stream:
+        for line in stream:
+            if line.strip():
+                item = json.loads(line)
+                texts[item["chunk_id"]] = item.get("text") or ""
+    return sha256_file(path), texts
+
+
+def child_texts(index):
+    """{chunk_id: text} when CHUNKS_FILE is the file the index was built from, else None."""
+    if not CHUNKS_FILE.is_file():
+        return None
+    sha, texts = chunk_texts(CHUNKS_FILE, CHUNKS_FILE.stat().st_mtime_ns)
+    return texts if sha == index.meta.get("chunks_sha256") else None
+
+
+def llm_rerank(index, question, targets, ranked, config, record):
+    """(new ranking, rerank info) - search C′ (DEFAULTS["rerank"], rerank.py). The first config["top_n"]
+    distinct parents of `ranked` are re-ordered by one gpt-6-luna call; a failed call keeps `ranked`.
+    The log gets record["rerank"] (call outcome, candidate parents, new parent order) and
+    stages["rerank"] (the new chunk ranking); stages["hybrid"] keeps the order before re-ranking."""
+    from pipelines.jb import rerank as rr
+    from pipelines.jb import retrieve as rt
+
+    chunks, parents = index.chunks, index.parents
+    top_n, mode = int(config["top_n"]), config["input"]
+    groups, pids = [], []
+    by_parent = {}
+    for pos, (i, _score) in enumerate(ranked):
+        pid = rt.parent_of(chunks[i], parents)["chunk_id"]
+        if pid not in by_parent:
+            if len(pids) == top_n:
+                continue
+            by_parent[pid] = len(pids)
+            pids.append(pid)
+            groups.append([])
+        groups[by_parent[pid]].append(pos)
+    texts = child_texts(index) if mode == "child" else None
+    candidates, text_source = [], mode
+    for pid, group in zip(pids, groups):
+        parent = parents[pid]
+        best = chunks[ranked[group[0]][0]]
+        if mode == "child" and texts is not None and best["chunk_id"] in texts:
+            body = texts[best["chunk_id"]]
+        else:
+            body = parent.get("text") or ""
+            if mode == "child":
+                text_source = "parent_head (chunks file differs from the index)"
+        page = best.get("pdf_page_start") if EVIDENCE_PAGE == "chunk_start" else parent.get("pdf_page_start")
+        candidates.append({"document_id": parent["document_id"], "pdf_page": page,
+                           "section": section_label(parent), "text": rr.head(body),
+                           "models": ", ".join(parent.get("applicable_models") or [])})
+    info = rr.rerank(question, candidates, targets)
+    new_ranked = rr.reorder(ranked, groups, info["order"], top_n) if info["ok"] else ranked
+    record["rerank"] = {"model": config.get("model"), "top_n": top_n, "input": mode, "text_source": text_source,
+                        "candidates": len(candidates), "ok": info["ok"], "listed": info["listed"],
+                        "dropped": info["dropped"], "seconds": info["seconds"], "tokens": info["tokens"],
+                        "error": info["error"], "parents_before": pids,
+                        "parents_after": [pids[p] for p in info["order"]] if info["ok"] else pids}
+    record["timings_ms"]["rerank"] = round(info["seconds"] * 1000, 3)
+    if info["ok"]:
+        record["stages"]["rerank"] = _stage_list(new_ranked, chunks)
+    return new_ranked, info
 
 
 def search(question):
@@ -1312,10 +1402,14 @@ def _answer(question, request_id, started, state):
     state["embedding_model"] = embedding_model
     # Query-rewrite call (DEFAULTS["rewrite"]): its tokens are part of every response's usage, abstentions
     # included (official rule: usage sums all LLM calls made for the question).
-    spent = (result.get("rewrite") or {}).get("tokens") or {}
-    rw_in, rw_out = int(spent.get("input_tokens", 0)), int(spent.get("output_tokens", 0))
+    # The LLM re-ranking call (DEFAULTS["rerank"], search C′) is added the same way.
+    rw_in = rw_out = 0
+    for step in ("rewrite", "rerank"):
+        spent = (result.get(step) or {}).get("tokens") or {}
+        rw_in += int(spent.get("input_tokens", 0))
+        rw_out += int(spent.get("output_tokens", 0))
     state["tokens"] = (rw_in, rw_out)
-    usage = make_usage(rw_in, rw_out, embedding_model)   # responses without an answer call: rewrite tokens only
+    usage = make_usage(rw_in, rw_out, embedding_model)   # responses without an answer call: rewrite + rerank only
 
     if reason in ("out_of_scope", "unknown_model"):
         kind = "abstain"

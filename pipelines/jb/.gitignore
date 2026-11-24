@@ -23,6 +23,7 @@
 !/artifacts/stage4_cited_evidence.py
 !/artifacts/stage4_cache.py
 !/artifacts/stage4_rewrite.py
+!/artifacts/stage4_llm_rerank.py
 !/artifacts/stage4_*.md
 /.venv/
 __pycache__/

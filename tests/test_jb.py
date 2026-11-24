@@ -1488,5 +1488,238 @@ class RewriteTest(unittest.TestCase):
         self.assertEqual(self.logged[0]["abstain_reason"], "low_score")
 
 
+class RerankTest(unittest.TestCase):
+    """LLM re-ranking, search C′ (stage-4 Step 6): config check, output parsing, the call's failure paths,
+    the search path (parent dedup, top_n, grouping, input modes, skips) and the usage sum. No real API."""
+
+    QUESTION = "DCP-T730DW 용지함 용량은?"
+    CONFIG = {"model": "gpt-6-luna", "top_n": 20, "input": "parent_head"}
+
+    def setUp(self):
+        from pipelines.jb import rerank as rr
+
+        self.rr = rr
+
+    # ------------------------------------------------------------ config / parsing
+
+    def test_default_off_and_config_check(self):
+        self.assertIsNone(jb.DEFAULTS["rerank"])
+        check = self.rr.check_config
+        self.assertEqual(check(None), [])
+        self.assertEqual(check(self.CONFIG), [])
+        self.assertEqual(check({**self.CONFIG, "top_n": 10, "input": "child"}), [])
+        self.assertTrue(check({**self.CONFIG, "model": "BAAI/bge-reranker-v2-m3"}))   # search C: not allowed
+        self.assertTrue(check({**self.CONFIG, "top_n": 1}))
+        self.assertTrue(check({**self.CONFIG, "top_n": 51}))
+        self.assertTrue(check({**self.CONFIG, "top_n": True}))
+        self.assertTrue(check({**self.CONFIG, "input": "text"}))
+        self.assertTrue(check("gpt-6-luna"))
+        with patch.dict(jb.DEFAULTS, {"rerank": self.CONFIG}):
+            jb.check_defaults()                  # a valid C′ config passes (the old "no re-ranking step" check is gone)
+        with patch.dict(jb.DEFAULTS, {"rerank": {**self.CONFIG, "model": "BAAI/bge-reranker-v2-m3"}}), \
+                self.assertRaisesRegex(ValueError, "rerank.model"):
+            jb.check_defaults()
+
+    def test_parse_order_and_order_parents(self):
+        self.assertEqual(self.rr.parse_order('{"order": [3, 1]}', 4), ([3, 1], []))
+        self.assertEqual(self.rr.parse_order('{"order": [2, 2, 9, 0, 1]}', 4), ([2, 1], [2, 9, 0]))
+        for bad in ("not json", '{"order": "3,1"}', '{"order": [1.5]}', '[1, 2]', '{"order": [true]}'):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                self.rr.parse_order(bad, 4)
+        self.assertEqual(self.rr.order_parents(5, [4, 2]), [3, 1, 0, 2, 4])   # unlisted keep Hybrid order
+        self.assertEqual(self.rr.order_parents(3, []), [0, 1, 2])
+        self.assertEqual(self.rr.head("가" * 500), "가" * 400)
+        self.assertEqual(self.rr.head("a   b\n\n\nc"), "a b\nc")
+
+    # ------------------------------------------------------------ the call
+
+    def candidates(self, n=4):
+        return [{"document_id": "MAN-INKJET-CVT830", "pdf_page": 10 + k, "section": f"절{k}", "models": "DCP-T730DW",
+                 "text": f"본문{k}"} for k in range(n)]
+
+    def fake_call(self, text='{"order": [3, 1]}', status="completed", usage=None, error=None, sleep=0.0):
+        usage = {"input_tokens": 2500, "output_tokens": 40} if usage is None else usage
+
+        def call(messages, **options):
+            self.calls.append((messages, options))
+            if sleep:
+                time.sleep(sleep)
+            if error is not None:
+                raise error
+            return {"text": text, "usage": usage, "status": status}
+        self.calls = []
+        return patch("pipelines.jb.generate.call", call)
+
+    def test_rerank_ok_call_options_and_prompt(self):
+        with self.fake_call():
+            out = self.rr.rerank(self.QUESTION, self.candidates(), {"DCP-T730DW"})
+        self.assertEqual((out["ok"], out["listed"], out["order"], out["error"]), (True, [3, 1], [2, 0, 1, 3], None))
+        self.assertEqual(out["tokens"], {"input_tokens": 2500, "output_tokens": 40})
+        messages, options = self.calls[0]
+        self.assertEqual(options["reasoning_effort"], "low")
+        self.assertLessEqual(options["timeout_s"], 8)
+        self.assertEqual(options["schema"][0], "rerank_order")
+        user = messages[-1]["content"]
+        self.assertIn("[1] 문서 MAN-INKJET-CVT830, PDF 10쪽, 절: 절0", user)
+        self.assertIn("[4] 문서", user)
+        self.assertIn("[질문 모델] DCP-T730DW", user)
+        self.assertTrue(user.endswith(f"[질문] {self.QUESTION}"))
+        self.assertIn("4개", messages[0]["content"])
+
+    def test_rerank_failures_keep_hybrid_order_and_spent_tokens(self):
+        from pipelines.jb import generate as gen
+
+        cases = [
+            ({"error": RuntimeError("network")}, {"input_tokens": 0, "output_tokens": 0}),
+            ({"error": gen.IncompleteOutput("cut", {"input_tokens": 2400, "output_tokens": 1000})},
+             {"input_tokens": 2400, "output_tokens": 1000}),
+            ({"status": "incomplete", "text": ""}, {"input_tokens": 2500, "output_tokens": 40}),
+            ({"text": "not json"}, {"input_tokens": 2500, "output_tokens": 40}),
+            ({"text": '{"order": [7, 9]}'}, {"input_tokens": 2500, "output_tokens": 40}),   # nothing in range
+        ]
+        for i, (kwargs, tokens) in enumerate(cases):
+            with self.subTest(i), self.fake_call(**kwargs):
+                out = self.rr.rerank(self.QUESTION, self.candidates(), set())
+                self.assertEqual((out["ok"], out["order"], out["tokens"]), (False, [0, 1, 2, 3], tokens))
+                self.assertTrue(out["error"])
+        with self.fake_call(error=AssertionError("one candidate: no call")):
+            out = self.rr.rerank(self.QUESTION, self.candidates(1), set())
+        self.assertEqual((out["ok"], out["order"], self.calls), (False, [0], []))
+
+    def test_rerank_timeout(self):
+        with self.fake_call(sleep=1.0):
+            started = time.perf_counter()
+            out = self.rr.rerank(self.QUESTION, self.candidates(), set(), timeout_s=0.1)
+        self.assertLess(time.perf_counter() - started, 0.9)
+        self.assertEqual((out["ok"], out["order"]), (False, [0, 1, 2, 3]))
+        self.assertIn("TimeoutError", out["error"])
+
+    # ------------------------------------------------------------ search path
+
+    def search_index(self):
+        import types
+
+        # chunks c0..c5; parents P0 (c0, c3), P1 (c1), P2 (c2, c4), P3 (c5)
+        owner = {0: "P0", 1: "P1", 2: "P2", 3: "P0", 4: "P2", 5: "P3"}
+        chunks = [{"chunk_id": f"c{i}", "document_id": "MAN-INKJET-CVT830", "parent_chunk_id": owner[i],
+                   "pdf_page_start": 100 + i, "pdf_page_end": 100 + i, "title": "t",
+                   "applicable_models": ["DCP-T730DW"]} for i in range(6)]
+        parents = {f"P{k}": {"chunk_id": f"P{k}", "document_id": "MAN-INKJET-CVT830", "title": f"부모{k}",
+                             "section_path": ["장", f"부모{k}"], "pdf_page_start": 100 + k, "pdf_page_end": 100 + k,
+                             "applicable_models": ["DCP-T730DW"], "text": f"부모 본문 {k} " + "가" * 600}
+                   for k in range(4)}
+        return types.SimpleNamespace(
+            chunks=chunks, parents=parents, retriever="hybrid", hybrid=types.SimpleNamespace(k_rrf=60),
+            multi_model="union",
+            meta={"index_run_id": "run-a", "chunks_sha256": "sha-a",
+                  "config": {"hybrid": {}, "embedding": {"model": "m", "key": "openai"}}})
+
+    RANKED = [(0, 0.033), (1, 0.032), (3, 0.031), (2, 0.030), (5, 0.029), (4, 0.028)]
+
+    def run_search(self, config, rerank_out=None, ranked=None, texts=None, embed_ok=True):
+        """run_search with a fake index / embedding / search; rerank_out: what rerank.rerank returns."""
+        import numpy as np
+
+        ranked = list(self.RANKED if ranked is None else ranked)
+        self.rerank_calls = []
+
+        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail):
+            detail.update({"stages": {"bm25": ranked, "vector": ranked, "hybrid": ranked}, "timings": {},
+                           "components": {}})
+            return ranked
+
+        def rerank(question, candidates, models):
+            self.rerank_calls.append((question, candidates, set(models)))
+            return rerank_out
+        embedded = (np.array([1.0]), 0.01, None) if embed_ok else (None, 0.01, "APIError")
+        index = self.search_index()
+        index.bm25 = type("B", (), {"search": staticmethod(lambda *a, **k: ranked)})()   # embedding fallback
+        with patch.dict(jb.DEFAULTS, {"rerank": config, "rewrite": None}), \
+                patch.object(jb, "current_index", return_value=index), \
+                patch.object(jb, "embed_question", return_value=embedded), \
+                patch.object(jb, "child_texts", return_value=texts), \
+                patch("pipelines.jb.retrieve.search_question", search_question), \
+                patch.object(self.rr, "rerank", rerank):
+            return jb.run_search(self.QUESTION)
+
+    def reranked(self, order, ok=True, listed=None):
+        return {"ok": ok, "order": order, "listed": listed if listed is not None else [p + 1 for p in order[:1]],
+                "dropped": [], "seconds": 1.5, "tokens": {"input_tokens": 2500, "output_tokens": 40},
+                "error": None if ok else "TimeoutError"}
+
+    def test_off_never_calls_rerank(self):
+        result = self.run_search(None)
+        self.assertEqual(result["ranked"], self.RANKED)
+        self.assertEqual(self.rerank_calls, [])
+        self.assertNotIn("rerank", result["record"])
+        self.assertNotIn("rerank", result)
+
+    def test_parents_deduped_and_regrouped_in_new_order(self):
+        # parents in Hybrid order: P0 (c0, c3), P1 (c1), P2 (c2, c4), P3 (c5); the model puts P2 first, then P3
+        result = self.run_search(self.CONFIG, self.reranked([2, 3, 0, 1], listed=[3, 4]))
+        _question, candidates, models = self.rerank_calls[0]
+        self.assertEqual([c["section"] for c in candidates], ["장 > 부모0", "장 > 부모1", "장 > 부모2", "장 > 부모3"])
+        self.assertEqual(models, {"DCP-T730DW"})
+        self.assertTrue(candidates[0]["text"].startswith("부모 본문 0"))       # parent_head
+        self.assertEqual(len(candidates[0]["text"]), 400)
+        self.assertEqual([c["pdf_page"] for c in candidates], [100, 101, 102, 105])   # best chunk's page
+        self.assertEqual([i for i, _ in result["ranked"]], [2, 4, 5, 0, 3, 1])
+        self.assertEqual(result["ranked"][0], (2, 0.030))                   # Hybrid scores kept
+        self.assertEqual(result["signal"]["rrf_top1"], 0.033)               # abstain signal = Hybrid top 1
+        log = result["record"]["rerank"]
+        self.assertEqual((log["ok"], log["candidates"], log["listed"], log["input"]), (True, 4, [3, 4], "parent_head"))
+        self.assertEqual(log["parents_after"], ["P2", "P3", "P0", "P1"])
+        self.assertEqual(log["tokens"], {"input_tokens": 2500, "output_tokens": 40})
+        self.assertEqual(result["record"]["stages"]["rerank"][0]["chunk_id"], "c2")
+        self.assertEqual(result["record"]["stages"]["hybrid"][0]["chunk_id"], "c0")   # before re-ranking
+        self.assertIn("rerank", result["record"]["timings_ms"])
+
+    def test_top_n_limits_candidates(self):
+        result = self.run_search({**self.CONFIG, "top_n": 2}, self.reranked([1, 0]))
+        self.assertEqual(len(self.rerank_calls[0][1]), 2)
+        # P1 (c1) then P0 (c0, c3), then the chunks of P2 / P3 in Hybrid order
+        self.assertEqual([i for i, _ in result["ranked"]], [1, 0, 3, 2, 5, 4])
+
+    def test_child_input_uses_best_small_chunk(self):
+        texts = {f"c{i}": f"작은 청크 {i}" for i in range(6)}
+        self.run_search({**self.CONFIG, "input": "child"}, self.reranked([0, 1, 2, 3]), texts=texts)
+        self.assertEqual([c["text"] for c in self.rerank_calls[0][1]], ["작은 청크 0", "작은 청크 1", "작은 청크 2", "작은 청크 5"])
+        # chunks file differs from the index: falls back to the parent text and says so in the log
+        result = self.run_search({**self.CONFIG, "input": "child"}, self.reranked([0, 1, 2, 3]), texts=None)
+        self.assertTrue(self.rerank_calls[0][1][0]["text"].startswith("부모 본문 0"))
+        self.assertIn("differs", result["record"]["rerank"]["text_source"])
+
+    def test_failed_rerank_keeps_hybrid_order(self):
+        result = self.run_search(self.CONFIG, self.reranked([0, 1, 2, 3], ok=False, listed=[]))
+        self.assertEqual(result["ranked"], self.RANKED)
+        log = result["record"]["rerank"]
+        self.assertEqual((log["ok"], log["error"], log["parents_after"]), (False, "TimeoutError", ["P0", "P1", "P2", "P3"]))
+        self.assertNotIn("rerank", result["record"]["stages"])
+        self.assertEqual(result["rerank"]["tokens"]["input_tokens"], 2500)   # spent tokens still reported
+
+    def test_low_score_and_fallback_skip_the_call(self):
+        low = [(i, s / 10) for i, s in self.RANKED]                         # rrf_top1 0.0033 < threshold
+        result = self.run_search(self.CONFIG, self.reranked([1, 0]), ranked=low)
+        self.assertEqual((self.rerank_calls, result["record"]["rerank"]), ([], {"skipped": "low_score"}))
+        result = self.run_search(self.CONFIG, self.reranked([1, 0]), embed_ok=False)
+        self.assertEqual((self.rerank_calls, result["record"]["rerank"]), ([], {"skipped": "embedding_fallback"}))
+
+    # ------------------------------------------------------------ answer
+
+    def test_usage_adds_rerank_and_rewrite_tokens(self):
+        parents = [parent("A#p10#01", 10, "용지 걸림"), parent("A#p20#01", 20, "드럼 교체")]
+        result = fake_result(FakeIndex(parents), [(1, 0.05), (0, 0.04)])
+        result["rerank"] = self.reranked([1, 0])
+        result["rewrite"] = {"tokens": {"input_tokens": 400, "output_tokens": 60}}
+        llm = FakeLLM("최대 150매입니다.", 3000, 80)
+        with patch.object(jb, "run_search", return_value=result), patch.object(jb, "write_log"), \
+                patch.object(jb, "GENERATION", True), patch("pipelines.jb.generate.generate", llm):
+            response = jb.answer(self.QUESTION)
+        usage = response["usage"]
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]),
+                         (5900, 180, 6080))
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [20, 10])   # evidence follows the new order
+
+
 if __name__ == "__main__":
     unittest.main()
