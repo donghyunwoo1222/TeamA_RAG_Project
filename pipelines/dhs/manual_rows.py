@@ -345,11 +345,14 @@ def add_row_evidence(context, question, index, ranked):
     return list(pages.values())
 
 
-def generation_grounding(question, pages, row_index):
-    from .setup_guide import MODELS
+def generation_grounding(question, pages, row_index, *, include_manual_catalog=False):
+    from .setup_guide import INK, LASER, MODELS
 
     requested = set(MODEL.findall(question.upper()))
     catalog = {doc: set(models.split()) for doc, models in MODELS.items()}
+    if include_manual_catalog:
+        catalog["MAN-INKJET-CVT830"] = catalog[INK].copy()
+        catalog["MAN-LASER-CVL2508"] = catalog[LASER].copy()
     for row in row_index["chunks"]:
         catalog.setdefault(row["document_id"], set()).update(row["models"])
     known = set().union(*catalog.values())

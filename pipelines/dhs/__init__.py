@@ -9,7 +9,8 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
 
-from .official import ABSTENTION, EMBEDDING_MODEL, embed, generate, openai_client
+from .compound import identify_items
+from .official import ABSTENTION, EMBEDDING_MODEL, embed, generate, generate_compound, openai_client, record_evaluation_event
 from .setup_guide import INK, LASER, PAGE_COUNTS, guide_chunks, include_phone_scope, phone_scope_answer, referenced_step
 
 
@@ -358,6 +359,19 @@ UNSUPPORTED_CUES = "지원되지 않습니다 지원하지 않습니다 사용�
 ALIASES = {"프로그레시브": "Progressive", "와이파이": "Wi-Fi"}
 
 
+FAX_RECEIVE_PHRASE = "수신한 팩스를 컴퓨터로 전송"
+FAX_RECEIVE_REQUEST = re.compile(
+    r"(?:받은|받았던|들어온|수신(?:한|된)?)\s*팩스(?:를|는|가|도|만)?"
+    r"(?P<between>[^.!?！？\n,;]{0,60}?)"
+    r"(?:\bPC\b|컴퓨터)\s*(?:으?로|에(?:다)?|쪽으로)\s*"
+    r"(?:(?:자동으로|나중에)\s*)?"
+    r"(?:넘기|넘겨|보내|보낼|보냅|전송|옮기|옮겨|옮길|받)",
+    re.I | re.ASCII,
+)
+OTHER_FAX_DESTINATION = re.compile(r"말고|대신|스캔|다른\s*(?:팩스|제품|번호)|착신\s*번호|이메일|FTP", re.I)
+DECLINED_FAX_DESTINATION = re.compile(r"\s*(?:(?:하)?(?:지\s*말고|는\s*대신|기\s*대신)|말고|대신)")
+
+
 def extra_queries(question):
     """Extra lexical queries: aliases, 'is it unsupported?' cues, and one query per asked item."""
     models = " ".join(dict.fromkeys(MODEL.findall(question.upper())))
@@ -423,7 +437,159 @@ def extra_candidates(index, question, pages, cap=8):
     return extra[:cap]
 
 
-def hybrid_search(question, client):
+def compound_items(question):
+    return identify_items(question, MODEL)
+
+
+def compound_contexts(index, question, items, original_candidates, *, official=False):
+    """Build each item context independently and retain the original retrieval."""
+    from .setup_guide import MODELS
+
+    chunks = index["chunks"]
+    catalog = {
+        **MODELS,
+        "MAN-INKJET-CVT830": MODELS[INK],
+        "MAN-LASER-CVL2508": MODELS[LASER],
+    }
+    result = []
+    for item in items:
+        models = set(MODEL.findall(item.upper()) or MODEL.findall(question.upper()))
+        available = {doc for doc, scope in catalog.items() if not models or models.intersection(scope.split())}
+
+        # Catalog filtering keeps model identifiers from crowding out short
+        # manual pages that apply to the whole series.
+        topical_query = MODEL.sub("", item)
+        ranked = lexical_ranking(index, topical_query, len(chunks), distinct_steps=False)
+        topical = [pos for pos in ranked if chunks[pos]["document_id"] in available
+                   and applicable_chunk(chunks[pos], models)]
+        primary = [pos for pos in lexical_ranking(index, item, len(chunks))
+                   if chunks[pos]["document_id"] in available][:5]
+        additions = [
+            pos for pos in extra_candidates(index, item, primary)
+            if chunks[pos]["document_id"] in available
+        ][:3]
+        manual_positions = [pos for pos in topical if chunks[pos]["document_id"] in MANUALS]
+        linked = navigation_candidates(chunks, primary, topical, topical_query)
+        selected = list(dict.fromkeys([*primary, *additions, *linked, *manual_positions[:15]]))
+        positions = list(dict.fromkeys([*selected, *original_candidates]))
+        pages = search_context(index, item, positions, official=official)
+        result.append((positions, pages))
+    return result
+
+
+def navigation_candidates(chunks, selected, topical, query):
+    """Follow same-document section headings discovered in the retrieved pages."""
+    headings = defaultdict(list)
+    for pos in topical:
+        chunk = chunks[pos]
+        if chunk["document_id"] in MANUALS:
+            lines = chunk["text"].splitlines()
+            if lines[0].startswith("Home >") and len(lines) > 1:
+                headings[chunk["document_id"], " ".join(lines[1].split())].append(pos)
+    linked = set()
+    for pos in selected:
+        chunk = chunks[pos]
+        for line in chunk["text"].splitlines():
+            if line.lstrip().startswith(("•", "uu ")):
+                title = " ".join(re.sub(r"^\s*(?:•|uu)\s*", "", line).split())
+                targets = headings.get((chunk["document_id"], title), ())
+                if len(targets) == 1:
+                    linked.add(targets[0])
+    query_terms = terms(query)
+    order = {pos: i for i, pos in enumerate(topical)}
+
+    def relevance(pos):
+        lines = chunks[pos]["text"].splitlines()
+        # Prefer section links whose text and opening paragraph contain the
+        # same query terms. Repetition in a long procedure cannot dominate.
+        opening = terms(" ".join(lines[1:8]))
+        return sum(query_terms[t] for t in opening if t in query_terms), -order[pos]
+
+    return sorted(linked.difference(selected), key=relevance, reverse=True)[:8]
+
+
+def received_fax_candidates(index, question, pages):
+    """Use the extra lexical search to recover directly applicable PC-FAX instructions."""
+    request = FAX_RECEIVE_REQUEST.search(question)
+    if (
+        not request
+        or OTHER_FAX_DESTINATION.search(request["between"])
+        or DECLINED_FAX_DESTINATION.match(question, request.end())
+    ):
+        return []
+
+    from .manual_rows import RELATED_MODELS
+
+    models = set(MODEL.findall(question.upper()))
+    chunks = index["chunks"]
+    seen = {(chunks[pos]["document_id"], chunks[pos]["pdf_page"]) for pos in pages}
+    results = []
+    query = f"{question} {FAX_RECEIVE_PHRASE}"
+    for position in lexical_ranking(index, query, 8):
+        chunk = chunks[position]
+        source = chunk["document_id"], chunk["pdf_page"]
+        if source in seen or chunk["document_id"] not in MANUALS:
+            continue
+        text = chunk["text"]
+        title = " ".join(text.splitlines()[:2]).rsplit(">", 1)[-1].strip()
+        if not title.startswith(f"PC-FAX 수신 기능을 사용하여 {FAX_RECEIVE_PHRASE}"):
+            continue
+        scope = RELATED_MODELS.search(text)
+        if not scope or (models and models.isdisjoint(MODEL.findall(scope[1]))):
+            continue
+        results.append(position)
+        seen.add(source)
+    return results
+
+
+FORWARDING_TITLE = "수신 팩스를 다른 제품으로 발송"
+RECEIVED_FAX = re.compile(r"(?:받은|들어온|수신(?:한|된)?)\s*팩스")
+FAX_FORWARD_DESTINATION = re.compile(r"다른\s*(?:팩스(?:\s*번호)?|번호|제품)\s*(?:으?로|에)")
+FAX_FORWARD_ACTION = re.compile(r"전달|발송|넘기|보내")
+FAX_MODEL_SECTION = re.compile(
+    r"^(?:DCP|MFC|HL)-[A-Z0-9]+(?:/(?:DCP|MFC|HL)-[A-Z0-9]+)*[ \t]*$", re.M
+)
+FORWARD_ADDRESS_BOOK = re.compile(r"\[주소록\].{0,140}대상\s*팩스\s*번호를\s*표시", re.S)
+
+
+def forwarded_fax_candidates(index, question, pages):
+    """Recover instructions for choosing an address-book destination for forwarding."""
+    if not ("주소록" in question and RECEIVED_FAX.search(question)
+            and FAX_FORWARD_DESTINATION.search(question) and FAX_FORWARD_ACTION.search(question)):
+        return []
+
+    from .manual_rows import RELATED_MODELS
+
+    models = set(MODEL.findall(question.upper()))
+    if not models:
+        return []
+    chunks = index["chunks"]
+    seen = {(chunks[pos]["document_id"], chunks[pos]["pdf_page"]) for pos in pages}
+    results = []
+    query = f"{question} {FORWARDING_TITLE} 팩스 전달 주소록"
+    for position in lexical_ranking(index, query, 8):
+        chunk = chunks[position]
+        source = chunk["document_id"], chunk["pdf_page"]
+        if source in seen or chunk["document_id"] not in MANUALS:
+            continue
+        text = chunk["text"]
+        heading = text.splitlines()[0].rsplit(">", 1)[-1].strip()
+        scope = RELATED_MODELS.search(text)
+        if heading != FORWARDING_TITLE or not scope or not models <= set(MODEL.findall(scope[1])):
+            continue
+        sections = list(FAX_MODEL_SECTION.finditer(text, scope.end()))
+        covered = set()
+        for section, following in zip(sections, [*sections[1:], None]):
+            end = following.start() if following else len(text)
+            if FORWARD_ADDRESS_BOOK.search(text[section.end():end]):
+                covered.update(MODEL.findall(section[0]))
+        if models <= covered:
+            results.append(position)
+            seen.add(source)
+    return results
+
+
+def hybrid_search(question, client, *, items=()):
     supplement_mode = os.getenv("DH_SEARCH_SUPPLEMENT", "off")
     if supplement_mode not in {"off", "on"}:
         raise ValueError("DH_SEARCH_SUPPLEMENT must be off or on")
@@ -448,6 +614,10 @@ def hybrid_search(question, client):
         from .search_supplement import supplement_pages
 
         pages = supplement_pages(index, question, pages, lexical)
+    if items:
+        return compound_contexts(index, question, items, pages, official=True), model
+    pages.extend(received_fax_candidates(index, question, pages))
+    pages.extend(forwarded_fax_candidates(index, question, pages))
     return search_context(index, question, pages, official=True), model
 
 
@@ -633,6 +803,18 @@ def extracted_answer(question, results):
 def answer(question):
     if official_mode():
         client = openai_client()
+        items = compound_items(question)
+        if items:
+            from .manual_rows import generation_grounding
+
+            contexts, embedding_model = hybrid_search(question, client, items=items)
+            row_index = read_row_index() if manual_table_mode() == "rows" else {"chunks": []}
+            requests = [
+                (item, pages, extracted_answer(item, pages),
+                 generation_grounding(item, pages, row_index, include_manual_catalog=True))
+                for item, (_, pages) in zip(items, contexts, strict=True)
+            ]
+            return generate_compound(client, question, requests, embedding_model)
         results, embedding_model = hybrid_search(question, client)
         draft = extracted_answer(question, results)
         if manual_table_mode() == "rows":
@@ -643,12 +825,18 @@ def answer(question):
             grounding = generation_grounding(question, results, read_row_index())
             result = generate(client, question, results, draft, embedding_model, grounding=grounding)
             if phone := phone_scope_answer(question, results):
+                if phone["abstained"]:
+                    record_evaluation_event("setup_guide_phone_scope")
                 return {**result, **phone}
             if spec := capacity_answer(question, grounding) or specification_answer(question, grounding):
                 return {**result, **spec}
             if missing_item(question, read_row_index()):
+                record_evaluation_event("item_absent")
                 return {**result, "answer": ABSTENTION, "evidence": [], "abstained": True, "verification": "item_absent"}
-            return verify_values(result, question, grounding, read_row_index())
+            verified = verify_values(result, question, grounding, read_row_index())
+            if verified.get("verification") == "withheld":
+                record_evaluation_event("numeric_value_withheld")
+            return verified
         return generate(client, question, results, draft, embedding_model)
 
     pages = search(question)
