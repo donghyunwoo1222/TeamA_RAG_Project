@@ -836,7 +836,8 @@ def answer(question):
                 repair_manual_feed_jam, scoped_feature, wlan_icon_status,
             )
             from .manual_rows import (
-                address_book_length_answer, capacity_answer, fax_group_table_answer, missing_item,
+                address_book_length_answer, capacity_answer, fax_group_menu_and_count_answer,
+                fax_group_table_answer, missing_item,
                 specification_answer, verify_values,
             )
 
@@ -856,6 +857,9 @@ def answer(question):
                 record_evaluation_event("manual_feed_jam_citation_rechecked")
                 return {**result, "answer": answer_text or ABSTENTION, "evidence": evidence,
                         "abstained": not evidence}
+            if group_setup := fax_group_menu_and_count_answer(question, results, grounding):
+                record_evaluation_event("fax_group_menu_and_count")
+                return {**result, **group_setup}
             if group_limit := fax_group_table_answer(question, results, grounding):
                 record_evaluation_event("fax_group_table_missing" if group_limit["abstained"] else "fax_group_table_verified")
                 return {**result, **group_limit}

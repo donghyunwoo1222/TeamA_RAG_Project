@@ -519,6 +519,59 @@ def fax_group_table_answer(question, pages, grounding):
     return {"answer": ABSTENTION, "evidence": [], "abstained": True}
 
 
+FAX_GROUP_SETUP_STEPS = re.compile(
+    r"^1\.\s*\(팩스\)를 누릅니다\.\s*"
+    r"2\.\s*a를 세 번 누릅니다\.\s*"
+    r"3\.\s*a 또는 b를 눌러 \[그룹 설정\] 옵션을 표시한 다음 OK를 누릅니다\.",
+)
+FAX_GROUP_MENU_COUNT = re.compile(
+    r"그룹(?:은|을|이)?\s*(?:최대\s*)?몇\s*개|최대\s*몇\s*개의?\s*그룹",
+)
+
+
+def fax_group_menu_and_count_answer(question, pages, grounding):
+    """Keep the setup steps and group count grounded independently."""
+    if not (re.search(r"동보\s*전송\s*그룹", question)
+            and re.search(r"메뉴|어떻게|설정\s*방법", question)
+            and (FAX_GROUP_MENU_COUNT.search(question) or FAX_GROUP_COUNT.search(question))):
+        return None
+    if re.search(r"릴레이|도메인", question) or FAX_GROUP_MEMBERS.search(question):
+        return None
+
+    from . import FAX_MODEL_SECTION
+
+    requested = grounding["requested_models"]
+    if len(requested) != 1 or grounding["unknown_models"]:
+        return None
+    model = requested[0]
+    procedure = None
+    count = None
+    for page in pages:
+        key = f"{page['document_id']}#p{page['pdf_page']}"
+        text = page["text"]
+        if (grounding["source_models"].get(key) != requested
+                or not re.search(r"^동보 전송 그룹 설정$", text, re.M)):
+            continue
+        if model in (values := fax_group_table_values(text)) and count is None:
+            count = (f"그룹은 최대 {values[model][0]}개까지 만들 수 있습니다.", [page_reference(key)])
+        sections = list(FAX_MODEL_SECTION.finditer(text))
+        for section, following in zip(sections, [*sections[1:], None]):
+            body = text[section.end():following.start() if following else len(text)].lstrip()
+            if model in MODEL.findall(section[0]) and FAX_GROUP_SETUP_STEPS.match(body):
+                procedure = ("[팩스]를 누른 뒤 a를 세 번 누르고, a 또는 b로 [그룹 설정]을 선택한 다음 OK를 누릅니다.",
+                             [page_reference(key)])
+                break
+    if count is None and fax_capacity_kinds(question) == {"fax_groups"}:
+        if capacity := capacity_answer(question, grounding):
+            count = capacity["answer"], capacity["evidence"]
+    if not (procedure or count):
+        return {"answer": ABSTENTION, "evidence": [], "abstained": True}
+    menu, menu_refs = procedure or ("그룹 설정 메뉴 경로는 설명서에서 확인하지 못했습니다.", [])
+    limit, limit_refs = count or ("최대 그룹 수는 설명서에서 확인하지 못했습니다.", [])
+    evidence = {(ref["document_id"], ref["pdf_page"]): ref for ref in [*menu_refs, *limit_refs]}
+    return {"answer": f"{menu} {limit}", "evidence": list(evidence.values()), "abstained": False}
+
+
 def page_reference(key):
     document, page = key.split("#p")
     return {"document_id": document, "pdf_page": int(page)}
