@@ -70,7 +70,7 @@ DERIVED = {
 # Read from the index meta at answer time: overriding them here would change nothing (rebuild instead).
 INDEX_KEYS = {"retriever", "chunking", "embedder", "hybrid"}
 # Read from jb.DEFAULTS by answer() at call time (no derived constant).
-CALL_TIME_KEYS = {"evidence_order"}
+CALL_TIME_KEYS = {"evidence_order", "rewrite", "cache", "rerank"}
 
 # ---------------------------------------------------------------- judge prompt
 JUDGE_PROMPT_VERSION = "j3"   # j2 -> j3: page references in the key are locations, not values (D1-15)
@@ -280,6 +280,12 @@ def run_once(jb, questions, config, run_no, out_path):
         row["answer_kind"] = record.get("answer_kind")
         row["abstain_signal"] = record.get("abstain")   # signal / threshold / value (rrf_top1) / reason
         row["index_run_id"] = record.get("index_run_id")
+        if record.get("rewrite") is not None:     # stage-4 Step 5 (query rewrite)
+            row["rewrite"] = record["rewrite"]
+            row["signal"] = record.get("signal")
+        if record.get("rerank") is not None:      # stage-4 Step 6 (LLM re-ranking, search C′)
+            row["rerank"] = {k: v for k, v in record["rerank"].items() if k not in ("parents_before",)}
+            row["signal"] = record.get("signal")
     write_jsonl(out_path, rows)
     part.unlink(missing_ok=True)
     missing = sum(not r["log_found"] for r in rows)

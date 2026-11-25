@@ -71,6 +71,51 @@ $ragPython = '.\.venv\Scripts\python.exe'
 - 질문별 검색 로그: `data/.logs/jb/retrieval.jsonl`(단계별 후보·점수·ms, 거절 신호)
 - 비교·요약: `artifacts/compare_retrieval*.md`(+ 같은 이름 `.jsonl`), `artifacts/stage3_step3~5_summary.md`, `artifacts/stage3_summary.md`, 재현 확인 `artifacts/stage3_step7_repro.txt`
 
+## 4단계: 답변 생성·거절·최적화 (기본 구성 고정, 근거 `artifacts/stage4_summary.md`)
+
+3단계 검색 위에 답변 쪽 구성을 얹었습니다. 모든 값은 `__init__.py`의 `DEFAULTS`에 있고, 결정 근거는 `DEFAULTS` 위 주석("Stage 4 Step 7")에 적혀 있습니다. 세 질문셋(dev 10, jb_eval 51, day1 30) × 3회 비교에서 채택 규칙(대회 점수 추정이 기준선보다 높음, 부당 거절 증가 없음, P95 ≤ 30초, 형식 오류 0, 반복 편차보다 큰 차이)을 통과한 구성 중 점수가 가장 높은 것입니다.
+
+| 단계 | 키 | 기본값 | 하는 일 | 근거 |
+| --- | --- | --- | --- | --- |
+| 쿼리 리라이트 | `rewrite` | `{"mode": "multi", "max_queries": 3}` | `gpt-6-luna` 1회(5초 제한)로 설명서 용어 질의 2개를 만들고, 원 질문과 각각 Hybrid 검색한 뒤 RRF로 합침. 모델 필터·거절 신호는 원 질문 기준. 실패하면 원 질문만 검색 | `stage4_rewrite.md` |
+| LLM 리랭킹(검색 C′) | `rerank` | `{"model": "gpt-6-luna", "top_n": 20, "input": "child"}` | 상위 부모 20개를 걸린 작은 청크 앞 400자로 보여 주고 `gpt-6-luna` 1회(8초 제한)로 다시 정렬. 실패하면 Hybrid 순서 | `stage4_llm_rerank.md` |
+| 답변 생성 | `prompt_version`, `llm_evidence` | `"v3"`, `{"k": 8}` | 서로 다른 부모 8개를 `[1]`~`[8]`로 붙여 `gpt-6-luna` 1회 | `stage4_baseline.md` |
+| 거절 | `abstain` | `threshold 0.0261`, `text_rule: True` | `[NO_ANSWER]` 표식, 거절 문장으로만 된 답, 점수 거절(안전망), 범위 밖 모델 → `abstained: true`, `evidence: []` | `stage4_abstain.md` |
+| 근거 순서 | `evidence_order` | `"cited_first"` | 답 끝의 `근거: [2][7]` 줄(응답 answer에서는 지움)로 인용한 부모의 쪽을 evidence 앞에 둠 | `stage4_cited_evidence.md` |
+| 같은 질문 캐시 | `cache` | 둘 다 `False` | 공식 평가는 한 질문을 한 번만 물어 효과가 없으므로 끔. 데모·재시도에서만 켬 | `stage4_cache.md` |
+
+- 질문당 LLM 호출은 최대 3번(리라이트, 리랭킹, 답변)이고 모두 `gpt-6-luna`입니다. `usage`의 토큰은 세 호출의 SDK 값을 합칩니다. 임베딩은 `text-embedding-3-small`만 씁니다.
+- 3회 평균: 대회 점수 추정 93.7(기준선 85.8), 질문당 약 9.7k 토큰, 약 $0.0011, P95 약 8.5초(로컬 Preflight 10문항 P95 16.9초).
+- 이전 동작으로 돌리려면 `rewrite`·`rerank`를 `None`, `evidence_order`를 `"retrieval"`로 바꿉니다. 색인은 다시 만들 필요가 없습니다(답변 쪽 설정이라 `index_run_id`가 바뀌지 않음).
+
+### 평가 하네스 `stage4_eval.py` (평가 전용)
+
+```powershell
+& $ragPython pipelines/jb/artifacts/stage4_eval.py --config NAME --repeat 3                       # 현재 DEFAULTS로 세 질문셋 × 3회 + 자동 채점
+& $ragPython pipelines/jb/artifacts/stage4_eval.py --config NAME --repeat 3 --override '{"rerank": null}'   # DEFAULTS 일부를 바꿔 실행(끝나면 되돌림)
+& $ragPython pipelines/jb/artifacts/stage4_eval.py --compare A B                                  # 문항별 판정 변화
+& $ragPython pipelines/jb/artifacts/stage4_final.py --configs s7_base s7_cited_nr s7_multi s7_rerank  # Step 7 최종 비교·채택 규칙·형식 검사
+```
+
+- 서버 없이 `jb.answer()`를 직접 부르고, 결과는 `data/.eval/stage4/<구성>/run<N>.jsonl`, `summary.md`에 씁니다(Git 무시). 같은 구성 이름으로 다시 돌리면 run 번호를 이어 붙이며, 덮어쓴 옵션이 다르면 실행을 거부합니다.
+- `--override`에는 기본값과 다른 부분만 넣으면 됩니다. 다만 비교 실행 중에 `__init__.py`의 `DEFAULTS`가 바뀌면 새로 시작하는 구성에 그 값이 섞입니다(Step 7의 `s7_cited`가 그랬음). 비교할 키는 override에 모두 적고, 실행 중에는 `DEFAULTS`를 고치지 않습니다.
+- 자동 채점은 `gpt-6-luna`에 질문·참조 답(`answer_hint`)·답변만 주고 correct/partial/wrong을 받습니다(사람 판정 30/30 일치, `stage4_baseline.md`). 판정 캐시는 `data/.eval/stage4/judge_cache.jsonl`입니다.
+- **자동 채점은 평가용입니다.** `answer()`와 `main.py --serve`(제출 경로)는 `stage4_eval.py`를 import하거나 부르지 않으며, 채점 토큰은 응답 `usage`에 들어가지 않습니다.
+- 구성 비교와 반복 편차 측정에는 캐시를 끈 상태로 돌립니다(기본값). 캐시가 켜져 있으면 두 번째 실행이 같은 답을 돌려줘 편차가 0으로 나옵니다.
+- 실행 중 PC가 절전에 들어가면 그 문항의 시간이 크게 찍히고 실행이 멈춥니다. 남은 `run<N>.jsonl.part`를 지우고 같은 명령을 다시 실행하면 다음 run부터 이어서 돕니다.
+
+### 캐시 위치와 지우는 방법
+
+| 무엇 | 위치 | 지우기 |
+| --- | --- | --- |
+| 같은 질문 캐시(답변·질문 임베딩, `DEFAULTS["cache"]`를 켰을 때만 씀) | `data/.cache/jb/answer/`, `data/.cache/jb/query_embedding/` | `Remove-Item -Recurse -Force data/.cache/jb` |
+| 캐시 측정용(`stage4_cache.py`) | `data/.cache/jb/stage4_measure/` | 위와 같음 |
+| 자동 채점 판정 | `data/.eval/stage4/judge_cache.jsonl` | 파일 삭제(다음 실행에서 다시 채점, 비용 발생) |
+
+- 캐시 키에는 `index_run_id`, 프롬프트 해시, `DEFAULTS` 해시가 들어 있어 색인·프롬프트·설정이 바뀌면 옛 항목은 저절로 쓰이지 않습니다. 지우는 것은 공간 정리용입니다.
+- 제출 전에 캐시를 켰다면 `data/.cache/jb/`를 비울지 정합니다(같은 문항이 이전 답 그대로 나감). 기본값은 꺼져 있습니다.
+- 캐시는 제출 색인 폴더 `data/.indexes/jb/`에 쓰지 않으므로, 캐시를 지워도 색인은 그대로입니다.
+
 ## 공식 제출 실행
 
 규칙은 [공식 제출·평가 규칙](../../docs/official-submission.md), 절차는 [사전 테스트·첫 공식 제출 준비](../../docs/jb-preflight-tasks.md) 4절, 기록은 [제출 기록](../../docs/submissions.md)에 둡니다. 서버 PC에서 저장소 루트 기준으로 실행합니다.

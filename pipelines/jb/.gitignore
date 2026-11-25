@@ -21,6 +21,12 @@
 !/artifacts/stage4_eval.py
 !/artifacts/stage4_abstain.py
 !/artifacts/stage4_cited_evidence.py
+!/artifacts/stage4_cache.py
+!/artifacts/stage4_rewrite.py
+!/artifacts/stage4_llm_rerank.py
+!/artifacts/stage4_final.py
 !/artifacts/stage4_*.md
+!/artifacts/compound_decompose.py
+!/artifacts/compound_decompose.md
 /.venv/
 __pycache__/

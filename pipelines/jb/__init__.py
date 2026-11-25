@@ -14,7 +14,10 @@ answer(question); responses follow the Team Agent API (docs/project-plan.md sect
                 Team Agent API v2 usage in every response (docs/official-submission.md section 5); one log
                 line per question in data/.logs/jb/retrieval.jsonl (abstain_reason, generation seconds,
                 tokens, prompt length, generation_error); DEFAULTS["evidence_order"] = "cited_first" puts the
-                pages of the parents the LLM cited ("근거: [2][7]", parse_cited) first in the evidence
+                pages of the parents the LLM cited ("근거: [2][7]", parse_cited) first in the evidence;
+                DEFAULTS["rewrite"] searches with gpt-6-luna rewritten queries (rewrite.py, log "rewrite");
+                DEFAULTS["rerank"] re-orders the top Hybrid parents with gpt-6-luna (search C′, rerank.py,
+                log "rerank")
 """
 
 import gzip
@@ -61,9 +64,21 @@ QUIET_MODE = re.compile(r"인쇄\s*소음|(?:정숙|저소음)\s*모드|quiet\s*
 #              -> B (Gemini Step 7 chose A 0.788 vs B 0.755)                                 Preflight step 1
 #   hybrid     RRF k 60, 50 candidates per side, BM25:Vector 1:1 (1:2 0.638 / 2:1 0.633 within 0.02 -> plain
 #              1:1), multi-model union                                                       Preflight step 1
-#   rerank     off (search C not adopted with Gemini: best MRR 0.746 < B 0.755, needs +0.02)  Step 6
+#   rerank     search C (local bge-reranker) not adopted (MRR 0.746 < B 0.755; also not an official
+#              model); stage 4 turns on search C′ (gpt-6-luna), see the Stage 4 Step 7 block below  Step 6
 #   abstain    re-set for text-embedding-3-small (Gemini 0.736 no longer applies), see ABSTAIN_* below
 #   Evidence: artifacts/compare_retrieval_openai.md, artifacts/preflight_step1_summary.md
+# Stage 4 Step 7 (answer side, decided 11/25 from 3 question sets x 3 runs, artifacts/stage4_summary.md;
+# runs data/.eval/stage4/s7_*, table data/.eval/stage4/final_compare.md by artifacts/stage4_final.py):
+#   prompt v3 + abstain text_rule on   stage4_abstain.md (no-answer refusals 10/10; base s7_base 85.8)
+#   evidence_order "cited_first"       stage4_cited_evidence.md (Evidence@5 +0.05; alone 87.1 but more
+#                                      unjust refusals, so only adopted together with the rewrite)
+#   rewrite multi (max_queries 3)      stage4_rewrite.md (s7_multi 91.7, worst run 90.9 > base best 86.8)
+#   rerank gpt-6-luna top_n 20 child   stage4_llm_rerank.md (s7_rerank 93.7, worst run 92.8 > multi best
+#                                      92.1; unjust refusals 0.3/run, P95 8.5 s <= 30 s, format errors 0,
+#                                      cost ~$0.0011/question, about 2x multi)
+#   cache off                          stage4_cache.md (the official run asks each question once)
+#   llm_evidence k 8                   stage4_baseline.md (k 5: -5.0)
 # build_index records retriever / chunking / embedding / hybrid in the index meta, so the index_run_id changes
 # with them; answer() reads them back from the index, not from here. BM25 stays in the index for the
 # embedding-failure fallback.
@@ -73,11 +88,19 @@ DEFAULTS = {
     "chunking": "Dp_qsg",      # D′ manual chunks + QSG step chunks; QSG supplement remains off per Q7.
     "embedder": "openai",
     "hybrid": {"k_rrf": 60, "candidates": 50, "weights": [1, 1], "multi_model": "union"},
-    "rerank": None,               # e.g. {"model": retrieve.RERANK_MODEL, "top_n": 20, "input": "text"} to re-test C
+    # LLM re-ranking, search C′ (stage-4 Step 6, pipelines/jb/rerank.py). None = off (Hybrid order, search B).
+    # {"model": "gpt-6-luna", "top_n": 20, "input": "parent_head" | "child"}: the top_n distinct parents of
+    # the final Hybrid ranking (after the rewrite) go to one gpt-6-luna call (first 400 characters of the
+    # parent text / of its best small chunk, JSON {"order": [...]}, 8 s); listed parents first, the rest in
+    # Hybrid order. Failure / timeout -> Hybrid order. Tokens added to usage. Skipped on a low-score
+    # abstention and on the BM25 fallback. The abstain signal stays the Hybrid one. Read at call time.
+    # The local bge-reranker of search C (stage 3) is not allowed by the official model rule.
+    # Comparison: artifacts/stage4_llm_rerank.md. Default on since stage-4 Step 7 (artifacts/stage4_summary.md).
+    "rerank": {"model": "gpt-6-luna", "top_n": 20, "input": "child"},
     # threshold: extended + dev sets, 0 false rejections. text_rule (stage-4 Step 2): an LLM answer made only
     # of refusal sentences ("확인되지 않습니다" ..., is_refusal) -> abstained=true. True keeps the behaviour of
     # 59bb9e2 (always on); False = marker-only abstention. Read at answer time; is_refusal() is logged either
-    # way (generation.natural_abstention). Comparison: artifacts/stage4_abstain.md; default decided in Step 7.
+    # way (generation.natural_abstention). Comparison: artifacts/stage4_abstain.md; kept True in Step 7.
     "abstain": {"signal": "rrf_top1", "threshold": 0.0261, "text_rule": True},
     # Step 3 (page-continuation safety net, answer side): when one of the top LLM_EVIDENCE_K parents is a
     # continuation that starts at the top of a page, the previous parent of the same block goes to the LLM
@@ -105,7 +128,25 @@ DEFAULTS = {
     # the answer, logged as generation.cited); the cited parents' pages go first in citation order, the free
     # slots are filled in retrieval order (page dedup, EVIDENCE_K cap). No / malformed line, LLM or score
     # abstention -> retrieval order. Read at answer time. Comparison: artifacts/stage4_cited_evidence.md.
-    "evidence_order": "retrieval",
+    # Default "cited_first" since stage-4 Step 7 (artifacts/stage4_summary.md).
+    "evidence_order": "cited_first",
+    # Same-question cache (stage-4 Step 4, pipelines/jb/cache.py; data/.cache/jb/, never data/.indexes/jb/).
+    # query_embedding: key (normalised question, embedding model, index_run_id). answer: key (normalised
+    # question, index_run_id, prompt version + hash, config hash) -> whole response; a hit sends tokens 0 and
+    # usage.cache_hit=true (official rule, cache.HIT_USAGE), a miss usage.cache_hit=false; the log keeps the
+    # original call's usage. Read at call time. Measurement: artifacts/stage4_cache.md.
+    "cache": {"answer": False, "query_embedding": False},
+    # Query rewrite (stage-4 Step 5, pipelines/jb/rewrite.py): one gpt-6-luna call (reasoning low, JSON, 5 s)
+    # turns the question into search queries in manual terms; the model filter, scope checks and the answer
+    # LLM keep the original question. None = off. {"mode": "expand", ...}: one search over "question +
+    # rewritten query" (its rrf_top1 is the abstain signal). {"mode": "multi", "max_queries": 3}: original +
+    # up to 2 rewritten queries searched one by one and fused with RRF (abstain signal stays the original
+    # search's rrf_top1, whose scale the threshold was set on). The call's tokens are added to usage; a
+    # failed / timed-out call searches the original question. Read at call time. artifacts/stage4_rewrite.md.
+    # Default multi since stage-4 Step 7 (expand: 88.3 with 12 flipping questions, not adopted).
+    # {"mode": "decompose"} (compound Step 2): the same call returns sub-question parts ({ask, query, models},
+    # up to 3), logged as rewrite.n_parts / parts / dropped; the search is not changed yet (whole question).
+    "rewrite": {"mode": "multi", "max_queries": 3},
 }
 EVIDENCE_ORDERS = ("retrieval", "cited_first")
 MANUAL_CHUNKS_FILE = ARTIFACTS / "chunks.jsonl"
@@ -117,7 +158,7 @@ RETRIEVER = DEFAULTS["retriever"]               # "vector" (search A) or "hybrid
 CHUNKING = DEFAULTS["chunking"]               # embedding cache slug: data/.indexes/jb/emb_{model}_{CHUNKING}.npy
 EMBEDDER = DEFAULTS["embedder"]                 # embed.make_embedder key: text-embedding-3-small, 1,536 dims
 HYBRID = DEFAULTS["hybrid"]                     # = retrieve.STEP4_HYBRID
-RERANK = DEFAULTS["rerank"]                     # None: answer() uses Hybrid order (search B)
+RERANK = DEFAULTS["rerank"]                     # None: Hybrid order (search B); run_search reads DEFAULTS
 NEIGHBOR = DEFAULTS["neighbor"]                 # {"enabled", "max_added"}; read at answer time
 PROMPT_VERSION = DEFAULTS["prompt_version"]     # generate.PROMPT_VERSIONS
 LLM_EVIDENCE_K = DEFAULTS["llm_evidence"]["k"]  # distinct parents sent to the answer LLM
@@ -200,14 +241,19 @@ def check_defaults():
         problems.append(f"chunk.DEFAULT_STRATEGY {chunk.DEFAULT_STRATEGY!r} != manual chunking {manual_chunking!r}")
     if {**rt.STEP4_HYBRID, "weights": list(rt.STEP4_HYBRID["weights"])} != HYBRID:
         problems.append(f"retrieve.STEP4_HYBRID {rt.STEP4_HYBRID} != HYBRID {HYBRID}")
-    if RERANK is not None:
-        problems.append("RERANK is set but answer() has no re-ranking step yet (search C not adopted)")
+    from pipelines.jb import rerank as rr
+
+    # Search C′ (stage-4 Step 6): run_search re-ranks with gpt-6-luna when DEFAULTS["rerank"] is set.
+    problems += rr.check_config(DEFAULTS.get("rerank"))
     from pipelines.jb import generate as gen
 
     if PROMPT_VERSION not in gen.PROMPT_VERSIONS:
         problems.append(f"PROMPT_VERSION {PROMPT_VERSION!r} not in {gen.PROMPT_VERSIONS}")
     if DEFAULTS.get("evidence_order", "retrieval") not in EVIDENCE_ORDERS:
         problems.append(f"evidence_order {DEFAULTS.get('evidence_order')!r} not in {EVIDENCE_ORDERS}")
+    from pipelines.jb import rewrite as rw
+
+    problems += rw.check_config(DEFAULTS.get("rewrite"))
     if problems:
         raise ValueError("jb defaults disagree: " + "; ".join(problems))
 
@@ -442,11 +488,25 @@ def _query_embedder(key):
     return embedder
 
 
-def embed_question(index, question):
-    """Return (vector or None, seconds, error text or None). Errors never carry key values."""
+def embed_question(index, question, info=None):
+    """Return (vector or None, seconds, error text or None). Errors never carry key values.
+    With DEFAULTS["cache"]["query_embedding"] the vector of the same normalised question (same embedding
+    model and index_run_id) is read from / written to the cache; info["cache_hit"] tells which."""
+    from pipelines.jb import cache
+
     start = time.perf_counter()
+    use_cache = cache.enabled(DEFAULTS, "query_embedding")
+    model, run_id = index.meta["config"]["embedding"].get("model"), index.meta.get("index_run_id")
+    if use_cache:
+        vector = cache.get_embedding(question, model, run_id)
+        if info is not None:
+            info["cache_hit"] = vector is not None
+        if vector is not None:
+            return vector, time.perf_counter() - start, None
     try:
         vector = _query_embedder(index.meta["config"]["embedding"]["key"]).embed_query(question)
+        if use_cache:
+            cache.put_embedding(question, model, run_id, vector)
         return vector, time.perf_counter() - start, None
     except Exception as error:  # noqa: BLE001  API / network / missing key: fall back to BM25
         code = getattr(error, "code", None) or getattr(error, "status_code", None)
@@ -489,8 +549,33 @@ def run_search(question, request_id=None):
         record["timings_ms"]["total"] = round((time.perf_counter() - started) * 1000, 3)
         return result
 
-    vector, seconds, error = embed_question(index, question)
+    config = DEFAULTS.get("rewrite")
+    pending = None
+    if config:
+        # The rewrite call runs while the original question is embedded (it is bounded by rewrite.TIMEOUT_S).
+        from concurrent.futures import ThreadPoolExecutor
+
+        from pipelines.jb import rewrite as rw
+
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jb-rewrite")
+        pending = pool.submit(rw.rewrite, question, config["mode"], config.get("max_queries", 3))
+        pool.shutdown(wait=False)
+    embed_info = {}
+    vector, seconds, error = embed_question(index, question, embed_info)
     record["timings_ms"]["embed_query"] = round(seconds * 1000, 3)
+    if "cache_hit" in embed_info:
+        record["embedding"]["cache_hit"] = embed_info["cache_hit"]
+    if pending is not None:
+        info = pending.result()
+        result["rewrite"] = info
+        record["rewrite"] = {"mode": config["mode"], "max_queries": config.get("max_queries", 3),
+                             **{k: info[k] for k in ("ok", "queries", "dropped", "seconds", "tokens", "error")},
+                             "used": False, "search_queries": [question]}
+        if config["mode"] == "decompose":   # compound Step 2: parts are logged only; the search is unchanged
+            parts = info.get("parts") or []
+            record["rewrite"].update(n_parts=len(parts), parts=[
+                {k: p.get(k) for k in ("ask", "query", "models")} for p in parts])
+        record["timings_ms"]["rewrite"] = round(info["seconds"] * 1000, 3)
     detail = {}
     if vector is not None and index.retriever == "vector":
         # Search A: one Vector search with the model filter (union mask for multi-model questions).
@@ -514,10 +599,172 @@ def run_search(question, request_id=None):
         ranked, seconds = rt.timed(index.bm25.search, question, rt.model_mask(chunks, targets), SEARCH_K)
         rt.add_stage(record, "bm25", ranked, chunks, seconds)
         result["signal"] = {"bm25_top1": ranked[0][1] if ranked else 0.0}
+    if vector is not None and (result.get("rewrite") or {}).get("queries"):
+        ranked, result["signal"] = rewrite_search(index, question, targets, ranked, result["signal"],
+                                                  result["rewrite"]["queries"], config["mode"], record)
+    rerank_config = DEFAULTS.get("rerank")
+    if rerank_config and ranked:
+        signal = result["signal"] or {}
+        if result["fallback"]:
+            record["rerank"] = {"skipped": "embedding_fallback"}
+        elif ABSTAIN_THRESHOLD is not None and signal.get(ABSTAIN_SIGNAL, 1.0) < ABSTAIN_THRESHOLD:
+            record["rerank"] = {"skipped": "low_score"}     # abstains anyway: no call, no tokens
+        else:
+            ranked, result["rerank"] = llm_rerank(index, question, targets, ranked, rerank_config, record)
     result["ranked"] = ranked
     record["signal"] = {k: round(float(v), 6) for k, v in result["signal"].items()}
     record["timings_ms"]["total"] = round((time.perf_counter() - started) * 1000, 3)
     return result
+
+
+def search_one(index, text, vector, targets):
+    """(ranked, detail, signal) of one search text with the index retriever and the question's model filter."""
+    from pipelines.jb import retrieve as rt
+
+    chunks, parents = index.chunks, index.parents
+    if index.retriever == "vector":
+        ranked, seconds = rt.timed(index.vector.search, text, rt.model_mask(chunks, targets), SEARCH_K,
+                                   query_vector=vector)
+        return ranked, {"stages": {"vector": ranked}, "timings": {"vector": seconds}}, {
+            "vector_top1": ranked[0][1] if ranked else 0.0}
+    detail = {}
+    ranked = rt.search_question(index.hybrid, text, chunks, parents, targets, SEARCH_K, vector,
+                                index.multi_model, detail)
+    vector_hits = detail.get("stages", {}).get("vector") or []
+    return ranked, detail, {"vector_top1": vector_hits[0][1] if vector_hits else 0.0,
+                            "rrf_top1": ranked[0][1] if ranked else 0.0}
+
+
+def _stage_list(ranked, chunks):
+    return [{"rank": r, "chunk_id": chunks[i]["chunk_id"], "score": round(float(s), 6)}
+            for r, (i, s) in enumerate(ranked[:SEARCH_K], 1)]
+
+
+def rewrite_search(index, question, targets, ranked, signal, queries, mode, record):
+    """Ranking and abstain signal after the query rewrite (DEFAULTS["rewrite"]); `ranked` / `signal` are
+    those of the original question. A rewritten text whose embedding fails is skipped (original kept).
+    expand: one search over rewrite.expand_text(question, queries); its signal replaces the original.
+    multi:  the original ranking and one search per rewritten query fused with rt.rrf (same k_rrf); the
+            signal stays the original search's (the threshold scale), plus "fused_top1".
+    The log keeps the original ranking as stages.original_<stage> and the final one under the usual name."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from pipelines.jb import retrieve as rt
+    from pipelines.jb import rewrite as rw
+
+    chunks = index.chunks
+    info = record["rewrite"]
+    info["original_signal"] = {k: round(float(v), 6) for k, v in signal.items()}
+    texts = [rw.expand_text(question, queries)] if mode == "expand" else list(queries)
+    started = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=len(texts), thread_name_prefix="jb-rewrite-embed") as pool:
+        embedded = list(pool.map(lambda text: embed_question(index, text), texts))
+    record["timings_ms"]["embed_rewrite"] = round((time.perf_counter() - started) * 1000, 3)
+    errors = [error for vector, _s, error in embedded if vector is None]
+    if errors:
+        info["embed_errors"] = errors
+    final = "vector" if index.retriever == "vector" else "hybrid"
+    if mode == "expand":
+        vector = embedded[0][0]
+        if vector is None:
+            return ranked, signal
+        new_ranked, detail, new_signal = search_one(index, texts[0], vector, targets)
+        for stage in list(record["stages"]):
+            record["stages"][f"original_{stage}"] = record["stages"].pop(stage)
+        if index.retriever == "vector":
+            rt.add_stage(record, "vector", new_ranked, chunks, detail["timings"]["vector"])
+        else:
+            rt.add_hybrid_detail(record, detail, chunks, keep=SEARCH_K)
+        info.update(used=True, search_queries=texts)
+        return new_ranked, new_signal
+    lists, used = [ranked], [question]
+    for n, (text, (vector, _s, _e)) in enumerate(zip(texts, embedded), 1):
+        if vector is None:
+            continue
+        extra, _detail, extra_signal = search_one(index, text, vector, targets)
+        record["stages"][f"rewrite{n}"] = _stage_list(extra, chunks)
+        info.setdefault("rewrite_signals", []).append({k: round(float(v), 6) for k, v in extra_signal.items()})
+        lists.append(extra)
+        used.append(text)
+    if len(lists) == 1:
+        return ranked, signal
+    k_rrf = getattr(index.hybrid, "k_rrf", rt.HYBRID_K_RRF)
+    fused, seconds = rt.timed(rt.rrf, lists, k_rrf)
+    fused = fused[:SEARCH_K]
+    record["stages"][f"original_{final}"] = record["stages"].get(final)
+    record["stages"][final] = _stage_list(fused, chunks)
+    record["timings_ms"]["rewrite_rrf"] = round(seconds * 1000, 3)
+    info.update(used=True, search_queries=used)
+    return fused, {**signal, "fused_top1": fused[0][1] if fused else 0.0}
+
+
+@lru_cache(maxsize=1)
+def chunk_texts(path, _modified_ns):
+    """(sha256, {chunk_id: text}) of the small chunks file; the index payload keeps no chunk text."""
+    texts = {}
+    with Path(path).open(encoding="utf-8") as stream:
+        for line in stream:
+            if line.strip():
+                item = json.loads(line)
+                texts[item["chunk_id"]] = item.get("text") or ""
+    return sha256_file(path), texts
+
+
+def child_texts(index):
+    """{chunk_id: text} when CHUNKS_FILE is the file the index was built from, else None."""
+    if not CHUNKS_FILE.is_file():
+        return None
+    sha, texts = chunk_texts(CHUNKS_FILE, CHUNKS_FILE.stat().st_mtime_ns)
+    return texts if sha == index.meta.get("chunks_sha256") else None
+
+
+def llm_rerank(index, question, targets, ranked, config, record):
+    """(new ranking, rerank info) - search C′ (DEFAULTS["rerank"], rerank.py). The first config["top_n"]
+    distinct parents of `ranked` are re-ordered by one gpt-6-luna call; a failed call keeps `ranked`.
+    The log gets record["rerank"] (call outcome, candidate parents, new parent order) and
+    stages["rerank"] (the new chunk ranking); stages["hybrid"] keeps the order before re-ranking."""
+    from pipelines.jb import rerank as rr
+    from pipelines.jb import retrieve as rt
+
+    chunks, parents = index.chunks, index.parents
+    top_n, mode = int(config["top_n"]), config["input"]
+    groups, pids = [], []
+    by_parent = {}
+    for pos, (i, _score) in enumerate(ranked):
+        pid = rt.parent_of(chunks[i], parents)["chunk_id"]
+        if pid not in by_parent:
+            if len(pids) == top_n:
+                continue
+            by_parent[pid] = len(pids)
+            pids.append(pid)
+            groups.append([])
+        groups[by_parent[pid]].append(pos)
+    texts = child_texts(index) if mode == "child" else None
+    candidates, text_source = [], mode
+    for pid, group in zip(pids, groups):
+        parent = parents[pid]
+        best = chunks[ranked[group[0]][0]]
+        if mode == "child" and texts is not None and best["chunk_id"] in texts:
+            body = texts[best["chunk_id"]]
+        else:
+            body = parent.get("text") or ""
+            if mode == "child":
+                text_source = "parent_head (chunks file differs from the index)"
+        page = best.get("pdf_page_start") if EVIDENCE_PAGE == "chunk_start" else parent.get("pdf_page_start")
+        candidates.append({"document_id": parent["document_id"], "pdf_page": page,
+                           "section": section_label(parent), "text": rr.head(body),
+                           "models": ", ".join(parent.get("applicable_models") or [])})
+    info = rr.rerank(question, candidates, targets)
+    new_ranked = rr.reorder(ranked, groups, info["order"], top_n) if info["ok"] else ranked
+    record["rerank"] = {"model": config.get("model"), "top_n": top_n, "input": mode, "text_source": text_source,
+                        "candidates": len(candidates), "ok": info["ok"], "listed": info["listed"],
+                        "dropped": info["dropped"], "seconds": info["seconds"], "tokens": info["tokens"],
+                        "error": info["error"], "parents_before": pids,
+                        "parents_after": [pids[p] for p in info["order"]] if info["ok"] else pids}
+    record["timings_ms"]["rerank"] = round(info["seconds"] * 1000, 3)
+    if info["ok"]:
+        record["stages"]["rerank"] = _stage_list(new_ranked, chunks)
+    return new_ranked, info
 
 
 def search(question):
@@ -794,7 +1041,7 @@ def cite_mode():
 # the last sentence on the same line ("... 270 W입니다. 근거: [1]").
 _CITE_LABEL = r"[*_]*(?:근거|출처)\s*(?:번호)?[\s*_]*[:：][\s*_]*"
 _CITE_NUMBERS = r"(?:\[\s*\d+(?:\s*[,，、]\s*\d+)*\s*\][\s,，、]*)+"
-CITE_TAIL = re.compile(rf"(?:^|(?<=\s))[>\s]*{_CITE_LABEL}(?P<body>{_CITE_NUMBERS})[\s*_.]*$")
+CITE_TAIL = re.compile(rf"(?:^|(?<=[\s.!?。]))[>\s]*{_CITE_LABEL}(?P<body>{_CITE_NUMBERS})[\s*_.]*$")
 CITE_LINE = re.compile(rf"^[\s*_>]*{_CITE_LABEL}(?P<body>.*?)[\s*_.]*$")   # own line, any body (malformed check)
 
 
@@ -1038,7 +1285,8 @@ def llm_answer(question, evidence, parents, targets, record, started):
 
 def make_usage(input_tokens=0, output_tokens=0, embedding_model=None):
     """Team Agent API v2 usage: official model IDs, SDK token counts, total = input + output. No cache_hit
-    (no answer cache), no key / header / request data."""
+    here (answer() adds it when the answer cache is on, see cached_answer / store_answer), no key / header /
+    request data."""
     from pipelines.jb import generate as gen
 
     input_tokens, output_tokens = max(0, int(input_tokens)), max(0, int(output_tokens))
@@ -1056,8 +1304,13 @@ def answer(question, request_id=None):
     (abstained, evidence [], tokens already spent); a missing index raises FileNotFoundError so that
     main.py --serve answers 503 ("build first") as before."""
     started = time.perf_counter()
-    state = {"record": None, "tokens": (0, 0), "embedding_model": None}
+    state = {"record": None, "tokens": (0, 0), "embedding_model": None, "answer_key": None}
     try:
+        if cache_mod().enabled(DEFAULTS, "answer"):
+            state["answer_key"] = answer_cache_key(question, current_index())
+            hit = cached_answer(question, request_id, started, state["answer_key"])
+            if hit is not None:
+                return hit
         return _answer(question, request_id, started, state)
     except FileNotFoundError:
         raise
@@ -1070,6 +1323,85 @@ def answer(question, request_id=None):
         record.setdefault("timings_ms", {})["answer_total"] = round((time.perf_counter() - started) * 1000, 3)
         write_log(record)
         return {"answer": ERROR_TEXT, "evidence": [], "abstained": True, "retrieved_chunk_ids": [], "usage": usage}
+
+
+def cache_mod():
+    from pipelines.jb import cache
+
+    return cache
+
+
+def answer_constants():
+    """Answer-side module constants that change a response but are not in DEFAULTS (part of the key)."""
+    from pipelines.jb import generate as gen
+
+    return {"GENERATION": GENERATION, "QUIET_MODE_VIA_LLM": QUIET_MODE_VIA_LLM, "PROMPT_VERSION": PROMPT_VERSION,
+            "LLM_EVIDENCE_K": LLM_EVIDENCE_K, "EVIDENCE_K": EVIDENCE_K, "MAX_RETRIEVED_IDS": MAX_RETRIEVED_IDS,
+            "SEARCH_K": SEARCH_K, "EVIDENCE_PAGE": EVIDENCE_PAGE, "ABSTAIN_SIGNAL": ABSTAIN_SIGNAL,
+            "ABSTAIN_THRESHOLD": ABSTAIN_THRESHOLD, "NEIGHBOR": NEIGHBOR, "EVIDENCE_TOKEN_CAP": EVIDENCE_TOKEN_CAP,
+            "ABSTAIN_TEXT": ABSTAIN_TEXT, "MAX_ANSWER_CHARS": MAX_ANSWER_CHARS,
+            "generation_model": gen.GENERATION_MODEL, "max_output_tokens": gen.MAX_OUTPUT_TOKENS,
+            "reasoning_effort": gen.REASONING_EFFORT}
+
+
+def answer_cache_key(question, index):
+    from pipelines.jb import generate as gen
+
+    cache = cache_mod()
+    system = gen.answer_prompt(ANSWER_PROMPT, PROMPT_VERSION, cite=cite_mode())
+    return cache.answer_key(question, index.meta["index_run_id"], cache.prompt_id(PROMPT_VERSION, system),
+                            cache.config_hash(DEFAULTS, answer_constants()))
+
+
+# Responses worth keeping: no API error, no BM25 fallback, no internal error (those may succeed next time).
+CACHEABLE_KINDS = ("llm", "llm_abstain", "quiet_mode", "abstain", "guide")
+
+
+def cached_answer(question, request_id, started, key):
+    """The stored response for the same normalised question and key, or None. Logs cache_hit=true."""
+    import copy
+
+    cache = cache_mod()
+    entry = cache.get(key)
+    if entry is None or not isinstance(entry.get("value"), dict):
+        return None
+    response = copy.deepcopy(entry["value"])
+    original = response["usage"]
+    if cache.HIT_USAGE == "zero":   # docs/official-submission.md 5: cache_hit true -> tokens 0
+        response["usage"] = {**make_usage(0, 0, original.get("embedding_model")), "cache_hit": True}
+    else:
+        response["usage"] = {**original, "cache_hit": True}
+    record = {
+        "ts": datetime.now().isoformat(timespec="milliseconds"), "log_id": uuid.uuid4().hex,
+        "request_id": request_id, "index_run_id": key["index_run_id"], "question": question,
+        "cache_hit": True,
+        "cache": {"kind": "answer", "hit": True, "key": {k: key[k] for k in ("question", "prompt", "config")},
+                  "stored_at": entry.get("stored_at"), "original_log_id": entry.get("log_id"),
+                  "original_request_id": entry.get("request_id"), "hit_usage": cache.HIT_USAGE,
+                  "billed_tokens": {"input_tokens": 0, "output_tokens": 0}},
+        "answer_kind": entry.get("answer_kind"), "abstained": response["abstained"],
+        "abstain_reason": entry.get("abstain_reason"), "answer": response["answer"],
+        "evidence": response["evidence"], "retrieved_chunk_ids": response["retrieved_chunk_ids"],
+        "usage": response["usage"], "original_usage": original, "response_bytes": response_bytes(response),
+        "timings_ms": {"answer_total": round((time.perf_counter() - started) * 1000, 3)},
+    }
+    write_log(record)
+    return response
+
+
+def store_answer(state, record, response):
+    """Write a cacheable response under state["answer_key"]; the outcome goes to record["cache"]."""
+    key = state.get("answer_key")
+    if key is None:
+        return
+    cacheable = (record.get("answer_kind") in CACHEABLE_KINDS and not record.get("generation_error")
+                 and not (record.get("embedding") or {}).get("fallback"))
+    stored = cacheable and cache_mod().put(key, response, answer_kind=record.get("answer_kind"),
+                                           abstain_reason=record.get("abstain_reason"),
+                                           log_id=record.get("log_id"), request_id=record.get("request_id"))
+    record["cache_hit"] = False
+    record["cache"] = {"kind": "answer", "hit": False, "cacheable": cacheable, "stored": bool(stored)}
+    response["usage"]["cache_hit"] = False   # stored entry keeps usage without it (put() serialised it first)
 
 
 def _answer(question, request_id, started, state):
@@ -1088,7 +1420,16 @@ def _answer(question, request_id, started, state):
                          "value": (result["signal"] or {}).get(ABSTAIN_SIGNAL), "reason": reason}
     embedding_model = getattr(index, "meta", {}).get("config", {}).get("embedding", {}).get("model")
     state["embedding_model"] = embedding_model
-    usage = make_usage(embedding_model=embedding_model)   # responses without an LLM call: tokens 0
+    # Query-rewrite call (DEFAULTS["rewrite"]): its tokens are part of every response's usage, abstentions
+    # included (official rule: usage sums all LLM calls made for the question).
+    # The LLM re-ranking call (DEFAULTS["rerank"], search C′) is added the same way.
+    rw_in = rw_out = 0
+    for step in ("rewrite", "rerank"):
+        spent = (result.get(step) or {}).get("tokens") or {}
+        rw_in += int(spent.get("input_tokens", 0))
+        rw_out += int(spent.get("output_tokens", 0))
+    state["tokens"] = (rw_in, rw_out)
+    usage = make_usage(rw_in, rw_out, embedding_model)   # responses without an answer call: rewrite + rerank only
 
     if reason in ("out_of_scope", "unknown_model"):
         kind = "abstain"
@@ -1118,8 +1459,8 @@ def _answer(question, request_id, started, state):
                 except Exception as error:  # noqa: BLE001  the safety net must not break the answer
                     record["neighbor"] = {"enabled": True, "added": [], "error": error_text(error)}
             generated = llm_answer(question, llm_evidence, parents, result["targets"], record, started)
-            state["tokens"] = (generated["input_tokens"], generated["output_tokens"])
-            usage = make_usage(generated["input_tokens"], generated["output_tokens"], embedding_model)
+            state["tokens"] = (generated["input_tokens"] + rw_in, generated["output_tokens"] + rw_out)
+            usage = make_usage(*state["tokens"], embedding_model)
             if generated["abstained"]:
                 # The LLM's own tokens are reported: the call was made (docs/official-submission.md 5).
                 kind, text, reason = "llm_abstain", ABSTAIN_TEXT, "llm_no_answer"
@@ -1163,6 +1504,7 @@ def _answer(question, request_id, started, state):
         "usage": usage,
         "response_bytes": size,
     })
+    store_answer(state, record, response)
     record["timings_ms"]["answer_total"] = round((time.perf_counter() - started) * 1000, 3)
     write_log(record)
     return response

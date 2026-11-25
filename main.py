@@ -2,18 +2,66 @@ import argparse
 import json
 import math
 import sys
+import threading
+from datetime import datetime, timedelta, timezone
 from importlib import import_module
 from pathlib import Path
 from time import perf_counter
 
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
+LOG_DIR = DATA_DIR / ".logs"
+KST = timezone(timedelta(hours=9))
+_LOG_LOCK = threading.Lock()
 
 
 def question_text(question):
     if not isinstance(question, str) or not question.strip():
         raise ValueError("question must be a non-empty string")
     return question.strip()
+
+
+def log_path(pipeline, now=None):
+    """data/.logs/<pipeline>/invoke-YYYYMMDD.jsonl (KST date): one file per pipeline and day."""
+    now = now or datetime.now(KST)
+    return LOG_DIR / pipeline / f"invoke-{now:%Y%m%d}.jsonl"
+
+
+def write_log(pipeline, record):
+    """Append one JSON line. Never raises: a log failure must not fail the answer. Only the question, the
+    response and request metadata are written (no headers, keys or tokens)."""
+    try:
+        path = log_path(pipeline)
+        line = json.dumps(record, ensure_ascii=False, default=str) + "\n"
+        with _LOG_LOCK:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(line)
+    except Exception as exc:  # noqa: BLE001
+        print(f"warning: could not write the {pipeline} invoke log: {type(exc).__name__}", file=sys.stderr)
+
+
+def logged_answer(answer, pipeline, mode):
+    """Wrap a pipeline's answer() so every call (serve / question / eval) is logged with its response."""
+
+    def call(question, request_id=None, client=None):
+        started = perf_counter()
+        record = {"ts": datetime.now(KST).isoformat(timespec="milliseconds"), "pipeline": pipeline,
+                  "mode": mode, "request_id": request_id, "client": client, "question": question}
+        try:
+            response = answer(question)
+        except Exception as exc:
+            record.update({"status": "error", "error": f"{type(exc).__name__}: {str(exc)[:300]}",
+                           "seconds": round(perf_counter() - started, 3)})
+            write_log(pipeline, record)
+            raise
+        body = json.dumps(response, ensure_ascii=False, default=str)
+        record.update({"status": "ok", "seconds": round(perf_counter() - started, 3),
+                       "response_bytes": len(body.encode("utf-8")), "response": response})
+        write_log(pipeline, record)
+        return response
+
+    return call
 
 
 def evaluate(answer, path):
@@ -28,7 +76,7 @@ def evaluate(answer, path):
             except (ValueError, KeyError, TypeError) as exc:
                 raise ValueError(f"{path}:{line_number}: invalid question record ({exc})") from exc
             start = perf_counter()
-            result = answer(question)
+            result = answer(question, request_id=row.get("id"))
             elapsed = perf_counter() - start
             latencies.append(elapsed)
             print(json.dumps({"id": row.get("id", line_number), "latency_seconds": elapsed, **result}, ensure_ascii=False))
@@ -38,9 +86,8 @@ def evaluate(answer, path):
     print(f"{len(latencies)} questions, P95 {p95:.3f}s", file=sys.stderr)
 
 
-def serve(answer, host, port):
-    import uvicorn
-    from fastapi import FastAPI, HTTPException
+def create_app(answer):
+    from fastapi import FastAPI, HTTPException, Request
     from fastapi.responses import JSONResponse
     from pydantic import BaseModel
 
@@ -55,20 +102,27 @@ def serve(answer, host, port):
         return {"status": "ok"}
 
     @app.post("/agent/invoke")
-    def invoke(request: InvokeRequest):
+    def invoke(request: InvokeRequest, http_request: Request):
         try:
             question = question_text(request.question)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+        client = http_request.client.host if http_request.client else None
         try:
-            response = JSONResponse(answer(question))
+            response = JSONResponse(answer(question, request_id=request.request_id, client=client))
         except FileNotFoundError as exc:
             raise HTTPException(503, "Build the pipeline index before invoking the agent") from exc
         if len(response.body) > 64_000:
             raise HTTPException(500, "Pipeline response exceeds 64 KB")
         return response
 
-    uvicorn.run(app, host=host, port=port)
+    return app
+
+
+def serve(answer, host, port):
+    import uvicorn
+
+    uvicorn.run(create_app(answer), host=host, port=port)
 
 
 def main():
@@ -98,11 +152,12 @@ def main():
         if args.build:
             pipeline.build_index(DATA_DIR)
         elif args.question is not None:
-            print(json.dumps(pipeline.answer(question_text(args.question)), ensure_ascii=False, indent=2))
+            answer = logged_answer(pipeline.answer, args.pipeline, "question")
+            print(json.dumps(answer(question_text(args.question)), ensure_ascii=False, indent=2))
         elif args.eval is not None:
-            evaluate(pipeline.answer, args.eval)
+            evaluate(logged_answer(pipeline.answer, args.pipeline, "eval"), args.eval)
         else:
-            serve(pipeline.answer, args.host, args.port)
+            serve(logged_answer(pipeline.answer, args.pipeline, "serve"), args.host, args.port)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
 
