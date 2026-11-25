@@ -1,10 +1,10 @@
 import json
-import os
 import re
 from contextvars import ContextVar
 from functools import lru_cache
 
 from .claim_evidence import MARGIN_LABEL, selected_citations
+from .settings import get_setting
 from .setup_guide import qsg_limited_answer
 
 
@@ -40,11 +40,12 @@ def preserve_button_symbols(answer, draft_answer):
 
 @lru_cache(maxsize=1)
 def openai_client():
-    if not os.getenv("OPENAI_API_KEY"):
+    api_key = get_setting("OPENAI_API_KEY")
+    if not api_key:
         raise ValueError("DH_MODE=official requires OPENAI_API_KEY")
     from openai import OpenAI
 
-    return OpenAI(max_retries=0)
+    return OpenAI(api_key=api_key, max_retries=0)
 
 
 def embed(client, texts, timeout):
