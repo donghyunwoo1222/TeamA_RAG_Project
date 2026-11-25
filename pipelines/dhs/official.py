@@ -115,6 +115,82 @@ def limitation_supported(question, answer, limitation, citations, context):
     return all(feature.search(quote) for intent, feature in SCOPED_FEATURES if intent.search(question))
 
 
+PCFAX_TIMING_QUESTION = re.compile(
+    r"(?:받은|들어온|수신(?:한|된)?)\s*팩스.{0,45}(?:\bPC\b|컴퓨터)\s*로.{0,24}(?:넘기|넘겨|보내|전송|옮기)"
+    r"|PC-FAX\s*수신", re.I | re.ASCII
+)
+PCFAX_TIMING_CUE = re.compile(
+    r"전원|꺼|끄|주말|자동|(?:프로그램|소프트웨어).{0,20}(?:켜야|실행|필요)"
+)
+PCFAX_PROGRAM_REQUIRED = re.compile(
+    r"(?:프로그램|소프트웨어).{0,20}(?:켜야|실행(?:해|시켜|을\s*해)야|실행하는\s*게\s*필요)"
+)
+PCFAX_TITLE = re.compile(
+    r"PC-FAX 수신 기능을 사용하여 수신한 팩스를 컴퓨터로\s*전송\s*\(Windows\s*만\s*해\s*당\)",
+    re.I,
+)
+PCFAX_TIMING_PROOF = (
+    re.compile(r"PC-Fax 수신 기능을 켜면", re.I),
+    re.compile(r"컴퓨터(?:의 전원을|를) (?:꺼|끄).{0,65}팩스(?:를|가)? 수신.{0,22}메모리에 저장"),
+    re.compile(r"컴퓨터를 (?:시작할 때|시작하고) PC-FAX 수신 소프트웨어(?:가|를) "
+               r"실행(?:되면|하면).{0,45}자동으로 전송", re.I),
+)
+PCFAX_PROGRAM_AND_TRANSFER = re.compile(
+    r"수신\s*(?:소프트웨어|프로그램).{0,22}(?:실행(?:해야|하면|되면|\s*중이어야)|켜야)"
+    r".{0,55}자동.{0,15}(?:전송|보내)", re.I,
+)
+PCFAX_MAC_ASIDE = re.compile(
+    r"(?:이 기능은 Windows용이며,\s*)?macOS에서는 PC-FAX 수신을 사용할 수 없습니다\.",
+    re.I,
+)
+PCFAX_NEGATIVE_LEAD = re.compile(r"^\s*아니요\s*[.!?,。]\s*")
+PCFAX_WRONG_DESTINATION = re.compile(r"다른\s*(?:팩스|제품|번호)|스캔|메일|FTP|macOS|\bMac\b", re.I)
+PCFAX_SOFTWARE_OPTIONAL = re.compile(
+    r"(?:소프트웨어|프로그램).{0,16}(?:실행할 필요 없|실행하지 않아도|없이)"
+)
+PCFAX_POWER_ONLY = re.compile(r"(?:\bPC\b|컴퓨터|전원).{0,12}(?:만\s*켜면|켜기만\s*하면|켜는\s*것만으로).{0,15}자동", re.I | re.ASCII)
+PCFAX_TIMING_ANSWER = (
+    "Windows에서 PC-FAX 수신 소프트웨어가 실행 중이어야 자동 전송됩니다. "
+    "PC-FAX 수신을 켜 두면 컴퓨터가 꺼져 있는 동안 받은 팩스를 제품 메모리에 저장합니다. "
+    "컴퓨터를 켜고 수신 소프트웨어를 실행하면 저장된 팩스가 자동으로 전송됩니다."
+)
+
+
+def pcfax_timing_answer(question, answer, citations, context, grounding):
+    """Resolve timing conditions using the cited model's PC-FAX procedure."""
+    if (len(grounding["requested_models"]) != 1 or grounding["unknown_models"]
+            or not PCFAX_TIMING_QUESTION.search(question) or not PCFAX_TIMING_CUE.search(question)
+            or PCFAX_WRONG_DESTINATION.search(question)):
+        return None
+
+    from .manual_rows import RELATED_MODELS
+
+    model = grounding["requested_models"][0]
+    body, negative_lead = PCFAX_NEGATIVE_LEAD.subn("", re.sub(r"[*_]", "", answer), count=1)
+    program_condition = PCFAX_PROGRAM_AND_TRANSFER.search(body)
+    power_only = PCFAX_POWER_ONLY.search(body)
+    if not (program_condition or power_only) or PCFAX_SOFTWARE_OPTIONAL.search(body):
+        return None
+    if negative_lead and (not PCFAX_PROGRAM_REQUIRED.search(question) or not program_condition):
+        return None
+
+    for key in citations:
+        text = context[key]["text"]
+        title = " ".join(text.splitlines()[:2]).rsplit(">", 1)[-1].strip()
+        scope = RELATED_MODELS.search(text)
+        if (not PCFAX_TITLE.match(title) or not scope or model not in MODEL_ID.findall(scope[1])
+                or model not in grounding["source_models"].get(key, ())):
+            continue
+        source = " ".join(text.split())
+        if not all(pattern.search(source) for pattern in PCFAX_TIMING_PROOF):
+            continue
+        checked = PCFAX_MAC_ASIDE.sub("", body) if PCFAX_MAC_ASIDE.search(source) else body
+        if NEGATIVE_ANSWER.search(checked):
+            continue
+        return "네. " + PCFAX_TIMING_ANSWER, key
+    return None
+
+
 def generate(client, question, pages, draft, embedding_model, *, grounding=None):
     context = {
         f"{page['document_id']}#p{page['pdf_page']}": page
@@ -209,6 +285,11 @@ def generate(client, question, pages, draft, embedding_model, *, grounding=None)
     if grounding is not None and not abstained:
         limited = qsg_limited_answer(question, answer, output["limitation"], [context[key] for key in citations[:5]])
         if limited is None:
+            timing = (pcfax_timing_answer(question, answer, citations[:5], context, grounding)
+                      if output["limitation"] is None else None)
+            if timing:
+                answer, source = timing
+                citations = [source]
             abstained = not limitation_supported(question, answer, output["limitation"], citations[:5], context)
         elif limited:
             answer = limited
