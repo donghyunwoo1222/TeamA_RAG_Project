@@ -26,6 +26,70 @@ def source(page):
     return {key: page[key] for key in ("document_id", "pdf_page")}
 
 
+PAPER_JAM_ROW = re.compile(r"^\[Paper Jam\s*\([^\]]+\)\][\s\S]*?(?=^\[|\Z)", re.M)
+NO_PAPER_FED_ROW = re.compile(r"^\[No Paper Fed\s*\(", re.M)
+MANUAL_JAM_CAUSE = re.compile(
+    r"수동 급지 슬롯에 2매 이상의 용지가[^()]+?"
+    r"LCD에 \[Place one sheet at a\s+time\.[\s\S]*?표시되기 전에 또 다른 용지가"
+    r"[\s\S]*?슬롯에 들어갔습니다\.\s*\(([^)]+)\)"
+)
+MANUAL_FEED_ONE_SHEET = re.compile(
+    r"(?m)^\d+\. 인쇄면이 위를 향하도록 하여 수동 급지 슬롯에 용지를 한 장씩만 넣습니다\."
+    r"[\s\S]*?용지 사이에 틈이 없도록"
+)
+MANUAL_FEED_ROLLER = re.compile(
+    r"(?m)^\d+\. 양손을 사용하여 앞쪽 가장자리가 용지 급지 롤러에 닿을 때까지"
+    r" 수동 급지 슬롯에 용지를 한 장 넣습니다\.\s*당겨지는 느낌이 들 때까지 용지를 넣습니다\."
+)
+
+
+def repair_manual_feed_jam(question, result, pages, grounding):
+    """Replace a manual-feed jam explanation that cites a different error row."""
+    if (result["abstained"] or not re.search(r"\bPaper\s+Jam\b", question, re.I | re.ASCII)
+            or re.search(r"\bNo\s+Paper\s+Fed\b", question, re.I | re.ASCII)
+            or not re.search(r"수동\s*급지\s*슬롯", question)
+            or not re.search(r"원인|이유|왜", question)
+            or not re.search(r"어떻게\s*넣|투입\s*방법|적재\s*방법", question)):
+        return None
+    models = model_ids(question)
+    if len(models) != 1 or grounding["unknown_models"]:
+        return None
+    cited = {(ref["document_id"], ref["pdf_page"]) for ref in result["evidence"]}
+    ink_pages = [page for page in pages if page["document_id"] == INK_MANUAL]
+    mismatched = any(
+        (page["document_id"], page["pdf_page"]) in cited
+        and NO_PAPER_FED_ROW.search(page["text"]) and not PAPER_JAM_ROW.search(page["text"])
+        for page in ink_pages
+    )
+    if not mismatched:
+        return None
+
+    cause_page = one_sheet_page = roller_page = None
+    for page in ink_pages:
+        key = f"{page['document_id']}#p{page['pdf_page']}"
+        if not models <= set(grounding["source_models"].get(key, ())):
+            continue
+        text = page["text"]
+        if (row := PAPER_JAM_ROW.search(text)) and (cause := MANUAL_JAM_CAUSE.search(row[0])):
+            if models <= model_ids(cause[1]):
+                cause_page = page
+        if MANUAL_FEED_ONE_SHEET.search(text):
+            one_sheet_page = page
+        if MANUAL_FEED_ROLLER.search(text):
+            roller_page = page
+    if not all((cause_page, one_sheet_page, roller_page)):
+        return "", []
+
+    answer = (
+        "수동 급지 슬롯에 용지를 두 장 이상 넣었거나, LCD에서 다음 장을 넣으라는 "
+        "메시지가 나오기 전에 다음 장을 넣었는지 확인하세요.\n\n"
+        "인쇄면을 위로 향하게 하여 한 장씩 넣고, 양손으로 용지 조정대를 맞춰 용지와 "
+        "조정대 사이에 틈이 없게 하세요. 용지의 앞쪽 가장자리가 급지 롤러에 닿아 "
+        "당겨지는 느낌이 들 때까지 넣으세요. 다음 장은 LCD 안내가 표시된 뒤에 넣으세요."
+    )
+    return answer, [source(page) for page in (cause_page, one_sheet_page, roller_page)]
+
+
 def grounded_fact(question, pages, row_index):
     models = model_ids(question)
     if (len(models) == 1 and models <= CATALOG[INK_MANUAL]
