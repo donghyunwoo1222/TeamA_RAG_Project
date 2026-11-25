@@ -43,7 +43,7 @@ REASONING_EFFORT = "low"
 
 
 # Step 4 prompt rules (D1 baseline review): appended to the base prompt for "v2". "v1" = base prompt only.
-PROMPT_VERSIONS = ("v1", "v2", "v3")
+PROMPT_VERSIONS = ("v1", "v2", "v3", "v4")
 PROMPT_RULES_V2 = (
     "질문이 묻는 장치·기능이 근거상 [질문 모델]에 없으면, 없다고 답하고 근거에 나온 그 모델의 대체 장치·방법을 "
     "근거대로 안내하세요.",
@@ -70,6 +70,13 @@ PROMPT_RULE3_V3 = (
 )
 RULE3 = re.compile(r"^3\. .*$", re.M)
 
+# v4 (EXP-008): the answer took the scanner-glass row's value for an ADF question (the row just above).
+# v4 = v3 + this rule at the end.
+PROMPT_RULE_V4_TABLE_CELL = (
+    "표의 값은 행 머리(예: '스캐너 유리에서', 'ADF에서', 모델 목록)와 열 머리를 모두 확인한 칸의 값만 쓰세요. "
+    "바로 위아래 행의 값과 혼동하지 마세요."
+)
+
 # Stage-4 Step 3 (cited evidence): the evidence blocks are numbered [1]..[N] and the model ends its answer
 # with one line naming the blocks it used ("근거: [2][7]"). jb.parse_cited() reads and removes that line.
 # Replaces rule 5 of the base prompt ("근거 번호나 쪽 번호는 답에 적지 않아도 됩니다").
@@ -84,8 +91,9 @@ RULE5 = re.compile(r"^5\. .*$", re.M)
 
 def answer_prompt(base, version="v1", cite=False):
     """System prompt for the answer call: `base` for v1, base + numbered PROMPT_RULES_V2 for v2,
-    and for v3 the v2 prompt with rule 3 replaced by PROMPT_RULE3_V3. cite=True replaces rule 5 by
-    PROMPT_RULE5_CITE (any version)."""
+    for v3 the v2 prompt with rule 3 replaced by PROMPT_RULE3_V3, and for v4 the v3 prompt plus
+    PROMPT_RULE_V4_TABLE_CELL as the last numbered rule. cite=True replaces rule 5 by PROMPT_RULE5_CITE
+    (any version)."""
     if version not in PROMPT_VERSIONS:
         raise ValueError(f"prompt version {version!r} not in {PROMPT_VERSIONS}")
     if cite:
@@ -94,12 +102,13 @@ def answer_prompt(base, version="v1", cite=False):
         base = RULE5.sub(lambda _m: PROMPT_RULE5_CITE, base)
     if version == "v1":
         return base
-    if version == "v3":
+    if version in ("v3", "v4"):
         if len(RULE3.findall(base)) != 1:
-            raise ValueError("v3 needs exactly one rule 3 line in the base prompt")
+            raise ValueError(f"{version} needs exactly one rule 3 line in the base prompt")
         base = RULE3.sub(lambda _m: PROMPT_RULE3_V3, base)
+    rules = PROMPT_RULES_V2 + ((PROMPT_RULE_V4_TABLE_CELL,) if version == "v4" else ())
     count = len(re.findall(r"^\d+\. ", base, re.M))
-    return base + "".join(f"\n{count + i}. {rule}" for i, rule in enumerate(PROMPT_RULES_V2, 1))
+    return base + "".join(f"\n{count + i}. {rule}" for i, rule in enumerate(rules, 1))
 
 
 class IncompleteOutput(ValueError):

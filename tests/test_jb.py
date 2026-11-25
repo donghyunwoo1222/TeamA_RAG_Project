@@ -1,4 +1,5 @@
 import json
+import re
 import time
 import unittest
 from collections import Counter
@@ -198,7 +199,7 @@ class JbAnswerTest(unittest.TestCase):
         """Stage-4 Step 2 (decision 11/24): [NO_ANSWER] is no longer limited to question types."""
         from pipelines.jb import generate as gen
 
-        self.assertEqual(gen.PROMPT_VERSIONS, ("v1", "v2", "v3"))   # v2 kept next to v3
+        self.assertEqual(gen.PROMPT_VERSIONS, ("v1", "v2", "v3", "v4"))   # v2 kept next to v3
         v2, v3 = (gen.answer_prompt(jb.ANSWER_PROMPT, v) for v in ("v2", "v3"))
         rule3 = next(line for line in v3.splitlines() if line.startswith("3. "))
         # missing value / procedure anywhere in the evidence -> marker alone, whatever the question type
@@ -835,9 +836,29 @@ class NeighborTest(unittest.TestCase):
         self.assertTrue(v2.startswith(jb.ANSWER_PROMPT))
         self.assertEqual([n for n in range(1, 10) if f"\n{n}. " in "\n" + v2], list(range(1, 10)))
         with self.assertRaises(ValueError):
-            gen.answer_prompt(jb.ANSWER_PROMPT, "v4")
+            gen.answer_prompt(jb.ANSWER_PROMPT, "v5")
         self.assertEqual(jb.DEFAULTS["neighbor"], {"enabled": True, "max_added": 2})
         self.assertEqual(jb.DEFAULTS["prompt_version"], "v3")
+
+    def test_prompt_v4_table_cell_rule(self):
+        """v4 (EXP-008) = v3 + one rule: use only the cell whose row and column headers both match."""
+        from pipelines.jb import generate as gen
+
+        v3, v4 = (gen.answer_prompt(jb.ANSWER_PROMPT, v) for v in ("v3", "v4"))
+        rule = gen.PROMPT_RULE_V4_TABLE_CELL
+        self.assertIn("행 머리(예: '스캐너 유리에서', 'ADF에서', 모델 목록)와 열 머리를 모두 확인한 칸의 값만", rule)
+        self.assertIn("바로 위아래 행의 값과 혼동하지 마세요", rule)
+        last = max(int(n) for n in re.findall(r"^(\d+)\. ", v3, re.M))
+        self.assertEqual(v4, v3 + f"\n{last + 1}. {rule}")          # v3 rules kept, new rule appended
+        self.assertIn(gen.PROMPT_RULE3_V3, v4)
+        for r in gen.PROMPT_RULES_V2:
+            self.assertIn(r, v4)
+        self.assertNotIn(rule, v3)
+        cited3, cited4 = (gen.answer_prompt(jb.ANSWER_PROMPT, v, cite=True) for v in ("v3", "v4"))
+        self.assertEqual(cited4, cited3 + f"\n{last + 1}. {rule}")
+        # default stays v3
+        self.assertEqual(jb.DEFAULTS["prompt_version"], "v3")
+        self.assertEqual(jb.PROMPT_VERSION, "v3")
 
     def test_stage4_step7_defaults(self):
         """Adopted configuration (artifacts/stage4_summary.md): s7_rerank; only official models; cache off."""
@@ -1507,6 +1528,19 @@ class RewriteTest(unittest.TestCase):
         for term in ("자동 전원 끄기", "지연 팩스", "활성화", "최대 3개"):
             self.assertIn(term, system)
         self.assertEqual(self.rw.messages_for(self.QUESTION, 1)[0]["content"], self.rw.PROMPT.format(n=1))
+
+    def test_rewrite_prompts_forbid_new_targets(self):
+        """EXP-048: no target / organisation / contact the question does not name (e.g. 고객 지원)."""
+        rule = self.rw.NO_NEW_TARGET_RULE
+        self.assertEqual(rule, "질문에 없는 대상·기관·담당자(고객 지원, 서비스 센터, 대리점 등)를 질의에 넣지 마세요.")
+        plain = self.rw.messages_for(self.QUESTION, 2)[0]["content"]
+        lines = plain.splitlines()
+        self.assertTrue(lines[lines.index(f"2. {rule}") - 1].startswith("1. 질문에 있는 모델 코드"))  # right after rule 1
+        decompose = self.rw.messages_for(self.TWO, 3, "decompose")[0]["content"]
+        self.assertIn(f"\n4. {rule}\n", decompose)
+        for system in (plain, decompose):
+            numbers = [int(n) for n in re.findall(r"^(\d+)\. ", system, re.M)]
+            self.assertEqual(numbers, list(range(1, 8)))                     # renumbered 1..7, no gaps
 
     def test_decompose_ok_two_models(self):
         text = self.parts_json(("DCP-T730DW 와이파이 켜기/끄기", "DCP-T730DW WLAN 활성화 설정/해제", ["DCP-T730DW"]),
