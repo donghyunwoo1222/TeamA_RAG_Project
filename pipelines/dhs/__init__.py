@@ -835,7 +835,10 @@ def answer(question):
                 grounded_fact, manual_procedure, missing_requested_fact, regional_starter_yield,
                 repair_manual_feed_jam, scoped_feature, wlan_icon_status,
             )
-            from .manual_rows import capacity_answer, fax_group_table_answer, missing_item, specification_answer, verify_values
+            from .manual_rows import (
+                address_book_length_answer, capacity_answer, fax_group_table_answer, missing_item,
+                specification_answer, verify_values,
+            )
 
             grounding = generation_grounding(question, results, read_row_index())
             result = generate(client, question, results, draft, embedding_model, grounding=grounding)
@@ -862,6 +865,9 @@ def answer(question):
                 answer_text, evidence = fact
                 record_evaluation_event("verified_manual_fact")
                 return {**result, "answer": answer_text, "evidence": evidence, "abstained": False}
+            if length := address_book_length_answer(question, results, grounding):
+                record_evaluation_event("address_book_length_missing" if length["abstained"] else "address_book_length_verified")
+                return {**result, **length}
             if spec := capacity_answer(question, grounding) or specification_answer(question, grounding):
                 return {**result, **spec}
             if missing_item(question, read_row_index()):

@@ -406,7 +406,55 @@ def generation_grounding(question, pages, row_index, *, include_manual_catalog=F
     return grounding
 
 
+ADDRESS_BOOK_LENGTH = re.compile(r"길이|자릿수|몇\s*(?:글자|자리|자)(?!리)|문자\s*수")
+ADDRESS_BOOK_LENGTH_FIELDS = {
+    "이름": r"이름",
+    "번호": r"(?:팩스\s*또는\s*전화|팩스|전화)\s*번호",
+}
+ADDRESS_BOOK_PROCEDURE = re.compile(r"^Home > [^\n]+ > 주소록 (?:번호 저장|이름이나 번호 변경 또는 삭제)$", re.M)
+
+
+def address_book_length_field(question):
+    if "주소록" not in question or not ADDRESS_BOOK_LENGTH.search(question):
+        return None
+    if "이름" in question:
+        return "이름"
+    if "번호" in question:
+        return "번호"
+    return None
+
+
+def address_book_length_answer(question, pages, grounding):
+    field = address_book_length_field(question)
+    if not field:
+        return None
+    requested = grounding["requested_models"]
+    matches = {}
+    if len(requested) == 1 and not grounding["unknown_models"]:
+        field_pattern = ADDRESS_BOOK_LENGTH_FIELDS[field]
+        prefix = r"새\s+" if re.search(r"새\s+(?:이름|팩스|전화|번호)", question) else ""
+        limit = re.compile(rf"{prefix}{field_pattern}\s*\(최대\s*(\d+)\s*자\)\s*(?:을|를)?\s*(?:다시\s*)?입력")
+        for page in pages:
+            key = f"{page['document_id']}#p{page['pdf_page']}"
+            text = page["text"]
+            if grounding["source_models"].get(key) != requested or not ADDRESS_BOOK_PROCEDURE.search(text):
+                continue
+            scope = RELATED_MODELS.search(text)
+            if not scope or requested[0] not in MODEL.findall(scope[1]):
+                continue
+            for value in limit.findall(text):
+                matches.setdefault(int(value), key)
+    if len(matches) != 1:
+        return {"answer": ABSTENTION, "evidence": [], "abstained": True}
+    value, key = next(iter(matches.items()))
+    label = "이름" if field == "이름" else "팩스·전화 번호"
+    return {"answer": f"{requested[0]} 주소록의 {label} 최대 길이는 {value}자입니다.",
+            "evidence": [page_reference(key)], "abstained": False}
+
+
 def capacity_answer(question, grounding):
+    if address_book_length_field(question):
+        return None
     kinds = fax_capacity_kinds(question)
     if not kinds or (len(kinds) > 1 and not (
         "각각" in question or len(re.findall(r"최대\s*몇|최대|몇|용량|한도", question)) >= len(kinds)
