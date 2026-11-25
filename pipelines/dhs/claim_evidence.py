@@ -19,12 +19,17 @@ MARGIN_CONFLICT = re.compile(r"스캔|복사|양면|테두리\s*없|여백\s*없
 TONER_STATUS = re.compile(r"토너\s*(부족|교체)")
 TONER_ACTION = re.compile(r"할\s*일|해\s*둘\s*일|무엇을|뭘|어떻게|어떤\s*조치|준비")
 TONER_STOP_ASK = re.compile(r"멈춰|멈추|중단|정지")
-TONER_CONTINUES = re.compile(r"인쇄(?:를|는)?\s*계속할\s*수\s*있(?:습니다|다|어요|으며|고|지만)")
-TONER_STOPS = re.compile(r"인쇄(?:\s*작업)?(?:이|은|가)?\s*중단됩(?:니다)?|인쇄(?:를|는)?\s*중단(?:해야|하세요)")
+TONER_CONTINUES = re.compile(r"인쇄(?:를|는)?\s*계속할\s*수\s*있(?:습니다|다|어요|으며|고|지만|으나|는데)")
+TONER_STOPS = re.compile(
+    r"인쇄(?:\s*작업)?(?:이|은|가)?\s*중단(?:됩(?:니다)?|되(?:지만|나|는데))"
+    r"|인쇄(?:를|는)?\s*중단(?:해야|하세요)"
+)
 TONER_ORDER = re.compile(
     r"(?:교체용|새)\s*토너(?:\s*카트리지)?(?:를|는)?\s*(?:(?:미리|지금)\s*)?"
     r"주문(?:해\s*두|하세요|하십시오|하는\s*(?:것|게))"
 )
+TONER_NO_ORDER = re.compile(r"주문(?:할\s*필요(?:가)?\s*없|하지\s*않아도)")
+TONER_CLAUSE_BREAK = re.compile(r"[.!?。;\n]|(?:(?<=지만)|(?<=으나)|(?<=는데)|(?<=이며)|(?<=이고))[ \t]*,?[ \t]*")
 MESSAGE_TABLE_GROUP = re.compile(
     r"^((?:[A-Z]+-[A-Z0-9]+/\s*\n?)*[A-Z]+-[A-Z0-9]+)\s*\n오류 메시지 원인 조치$", re.M
 )
@@ -213,18 +218,30 @@ def toner_status_supported(task, answer, text, requested):
         return False
     if (scoped := model_ids(row[1])) and not requested <= scoped:
         return False
-    if status == "교체":
-        return bool(TONER_STOPS.search(answer) and not TONER_CONTINUES.search(answer)
-                    and re.search(r"모든\s*인쇄\s*작업이\s*중단됩니다", row[1]))
-    # A conditional note about the later replacement message is compatible
-    # with continuing to print while the low-toner message is displayed.
-    for sentence in re.split(r"[.!?。\n]", answer):
-        replacement = "교체" in TONER_STATUS.findall(sentence)
-        if (TONER_STOPS.search(sentence) and not replacement) or (TONER_CONTINUES.search(sentence) and replacement):
+    # A contrast can start a new condition before the sentence ends.
+    condition = status
+    print_claim = order_claim = False
+    for clause in TONER_CLAUSE_BREAK.split(answer):
+        scopes = set(TONER_STATUS.findall(clause))
+        continues, stops = TONER_CONTINUES.search(clause), TONER_STOPS.search(clause)
+        orders, no_order = TONER_ORDER.search(clause), TONER_NO_ORDER.search(clause)
+        if len(scopes) > 1:
+            if continues or stops or orders or no_order:
+                return False
+            continue
+        if scopes:
+            condition = next(iter(scopes))
+        if (continues and condition != "부족") or (stops and condition != "교체"):
             return False
+        if condition == "부족" and no_order:
+            return False
+        print_claim |= condition == status and bool(continues or stops)
+        order_claim |= condition == status and bool(orders)
+    if status == "교체":
+        return print_claim and bool(re.search(r"모든\s*인쇄\s*작업이\s*중단됩니다", row[1]))
     if action == "order":
-        return bool(TONER_ORDER.search(answer) and re.search(r"지금\s*새\s*토너\s*카트리지를\s*주문하\s*십시오", row[1]))
-    return bool(TONER_CONTINUES.search(answer) and TONER_CONTINUES.search(row[1]))
+        return order_claim and bool(re.search(r"지금\s*새\s*토너\s*카트리지를\s*주문하\s*십시오", row[1]))
+    return print_claim and bool(TONER_CONTINUES.search(row[1]))
 
 
 def number_store_task(question):
