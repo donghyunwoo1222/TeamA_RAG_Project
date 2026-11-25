@@ -250,6 +250,57 @@ class JbAnswerTest(unittest.TestCase):
         self.assertTrue(response["abstained"])                           # on (default)
         self.assertTrue(self.logged[0]["generation"]["text_rule"])
 
+    EXP_039_Q = "DCP-T730DW에서 카카오톡으로 받은 사진을 앱에서 바로 인쇄하는 공식 기능이 있나요?"
+    EXP_039_A = ("설명서에는 카카오톡에서 받은 사진을 앱에서 바로 인쇄하는 공식 기능이 명시되어 있지 않습니다. "
+                 "다만 Brother iPrint&Scan으로 사진을 인쇄하는 절차는 안내되어 있습니다. "
+                 "앱을 시작하고 제품을 선택한 뒤 **인쇄**를 눌러 사진 파일을 선택하고, 필요한 설정을 변경한 다음 "
+                 "**인쇄**를 누르세요. 카카오톡 사진을 이 절차에서 직접 선택할 수 있는지는 설명서에서 확인되지 않습니다.")
+
+    def test_alternative_rule_examples(self):
+        """DEFAULTS["abstain"]["alternative_rule"]: refusal + "다만/대신/대안으로/참고로" alternative."""
+        self.assertIs(jb.DEFAULTS["abstain"]["alternative_rule"], False)            # default off
+        refusals = (
+            (self.EXP_039_Q, self.EXP_039_A),                                        # EXP-039
+            ("DCP-T730DW로 NFC 인쇄를 할 수 있나요?",
+             "설명서에서 NFC 인쇄는 확인되지 않습니다. 대신 Wi-Fi Direct로 모바일 기기에서 인쇄할 수 있습니다."),
+            ("자동 양면 스캔 방법을 알려 주세요.",
+             "자동 양면 스캔은 설명서에 나와 있지 않습니다. 대안으로 한 면씩 스캔한 뒤 파일을 합치는 방법이 있습니다."),
+            ("에어프린트 설정은 어떻게 하나요?",
+             "에어프린트 설정은 설명서에서 확인할 수 없습니다. 참고로 Brother Mobile Connect 앱으로 인쇄할 수 있습니다."),
+            (None, "설명서에 해당 내용이 명시되어 있지 않습니다. 다만, 수동 급지 슬롯 사용 절차는 안내되어 있습니다."),
+        )
+        answers = (
+            ("A와 B의 페이지는?", "A는 확인되지 않습니다. B는 30페이지입니다."),        # partial answer
+            ("DCP-T530DW 다용도 용지함 용량은?",
+             "다용도 용지함이 없습니다. 수동 급지 슬롯에 1매 넣을 수 있습니다."),       # missing feature
+            ("A와 B의 페이지는?", "A는 확인되지 않습니다. 참고로 B는 30페이지입니다."),  # marker, but B is asked
+            ("DCP-T730DW의 ADF 용량은?",
+             "설명서에서 확인되지 않습니다. 다만 ADF 용량은 최대 20장입니다."),            # the asked value
+            ("흑백과 컬러 인쇄 속도는?",
+             "흑백 인쇄 속도는 확인되지 않습니다. 컬러는 분당 최대 6매입니다."),          # no marker
+            ("NFC 인쇄가 되나요?",
+             "다만 NFC는 지원하지 않습니다. 설명서에서 확인되지 않습니다."),              # marker first, no refusal first
+            ("드라이버 설치 방법은?",
+             "Brother 웹 사이트에서 드라이버를 내려받으세요. 참고로 설치 후 다시 시작합니다."),
+        )
+        for question, text in refusals:
+            self.assertTrue(jb.is_refusal(text, question, alternative=True), text)
+            self.assertFalse(jb.is_refusal(text, question, alternative=False), text)  # needs the rule
+        for question, text in answers:
+            self.assertFalse(jb.is_refusal(text, question, alternative=True), text)
+
+    def test_alternative_rule_option(self):
+        abstain = {**jb.DEFAULTS["abstain"], "alternative_rule": True}
+        with patch.dict(jb.DEFAULTS, {"abstain": abstain}):
+            self.assertTrue(jb.is_refusal(self.EXP_039_A, self.EXP_039_Q))
+            response = self.run_answer(self.llm_result(), generation=True, llm=FakeLLM(self.EXP_039_A, 900, 5))
+            self.assertTrue(response["abstained"])
+            self.assertEqual(response["answer"], jb.ABSTAIN_TEXT)
+            self.assertTrue(self.logged[0]["generation"]["natural_abstention"])
+        self.assertFalse(jb.is_refusal(self.EXP_039_A, self.EXP_039_Q))             # default off
+        response = self.run_answer(self.llm_result(), generation=True, llm=FakeLLM(self.EXP_039_A, 900, 5))
+        self.assertFalse(response["abstained"])
+
     def test_llm_failure_falls_back_to_guide(self):
         for error in (TimeoutError("slow"), RuntimeError("OPENAI_API_KEY not set"), ValueError("bad")):
             response = self.run_answer(self.llm_result(), generation=True, llm=FakeLLM(error=error))

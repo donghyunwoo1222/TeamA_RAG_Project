@@ -102,7 +102,10 @@ DEFAULTS = {
     # of refusal sentences ("확인되지 않습니다" ..., is_refusal) -> abstained=true. True keeps the behaviour of
     # 59bb9e2 (always on); False = marker-only abstention. Read at answer time; is_refusal() is logged either
     # way (generation.natural_abstention). Comparison: artifacts/stage4_abstain.md; kept True in Step 7.
-    "abstain": {"signal": "rrf_top1", "threshold": 0.0261, "text_rule": True},
+    # alternative_rule (EXP-039, default off): a refusal first sentence followed by an alternative that starts
+    # with "다만/대신/대안으로/참고로" and introduces another feature or method also counts as a refusal
+    # (is_refusal / ALTERNATIVE_START). Read at answer time.
+    "abstain": {"signal": "rrf_top1", "threshold": 0.0261, "text_rule": True, "alternative_rule": False},
     # Step 3 (page-continuation safety net, answer side): when one of the top LLM_EVIDENCE_K parents is a
     # continuation that starts at the top of a page, the previous parent of the same block goes to the LLM
     # right before it (at most max_added per question). See attach_neighbors().
@@ -1135,10 +1138,53 @@ SENTENCE_BREAK = re.compile(r"(?<=[.!?。])\s+|\n+")
 MARKUP = re.compile(r"\*\*|__|`|^\s*(?:[-*•]|\d+\.)\s+", re.M)
 
 
-def is_refusal(text):
-    """True when the answer is only refusal sentences (see REFUSAL_PHRASE)."""
+# alternative_rule (EXP-039): "설명서에는 X가 명시되어 있지 않습니다. 다만 Y 절차는 안내되어 있습니다. ..."
+ALTERNATIVE_START = re.compile(r"^(?:다만|대신|대안으로|참고로)(?=[\s,]|$)")
+QUESTION_TERM = re.compile(r"[0-9A-Za-z가-힣][0-9A-Za-z가-힣&+\-]*")
+TERM_PARTICLE = re.compile(
+    r"(?:에서는|에서|으로는|으로|에는|에게|까지|부터|이나|이란|인가요|나요|은|는|이|가|을|를|에|의|로|와|과|도|만)$")
+TERM_STOPWORDS = frozenset({"방법", "어떻게", "무엇", "어떤", "알려", "설명서", "있나요", "있는지", "가능",
+                            "가능한가요", "하나요", "되나요", "어디", "얼마", "얼마나"})
+
+
+def question_terms(question):
+    """Content words of the question (trailing particle stripped, 2+ characters, stopwords dropped)."""
+    terms = set()
+    for token in QUESTION_TERM.findall(question or ""):
+        stem = TERM_PARTICLE.sub("", token)
+        if len(stem) >= 2 and stem not in TERM_STOPWORDS:
+            terms.add(stem.lower())
+    return terms
+
+
+def _alternative_refusal(sentences, question):
+    """Refusal first sentence, then only refusal sentences until an alternative sentence that starts with
+    ALTERNATIVE_START; everything from there on is the alternative (procedure steps, a closing refusal).
+    With a question, the alternative must not mention a question term that the refusal sentences left out:
+    "A는 확인되지 않습니다. 참고로 B는 30페이지입니다." (question on A and B) answers B and stays an answer."""
+    if not REFUSAL_PHRASE.search(sentences[0]) or ALTERNATIVE_START.match(sentences[0]):
+        return False
+    start = next((i for i, s in enumerate(sentences) if ALTERNATIVE_START.match(s)), None)
+    if start is None or not all(REFUSAL_PHRASE.search(s) for s in sentences[1:start]):
+        return False
+    refused = " ".join(sentences[:start]).lower()
+    alternative = " ".join(s for s in sentences[start:] if not REFUSAL_PHRASE.search(s)).lower()
+    uncovered = {t for t in question_terms(question) if t not in refused}
+    return not any(t in alternative for t in uncovered)
+
+
+def is_refusal(text, question=None, alternative=None):
+    """True when the answer is only refusal sentences (see REFUSAL_PHRASE). With the alternative rule
+    (`alternative`, default DEFAULTS["abstain"]["alternative_rule"] read now) a refusal followed by a
+    "다만/대신/대안으로/참고로" alternative also counts (_alternative_refusal)."""
     sentences = [s.strip() for s in SENTENCE_BREAK.split(MARKUP.sub("", text)) if s.strip(" .")]
-    return bool(sentences) and all(REFUSAL_PHRASE.search(s) for s in sentences)
+    if not sentences:
+        return False
+    if all(REFUSAL_PHRASE.search(s) for s in sentences):
+        return True
+    if alternative is None:
+        alternative = bool(DEFAULTS["abstain"].get("alternative_rule", False))
+    return alternative and _alternative_refusal(sentences, question)
 
 
 _ENCODING = []          # [tiktoken encoding or None]; a failed load is remembered (no download per question)
@@ -1273,7 +1319,7 @@ def llm_answer(question, evidence, parents, targets, record, started):
         cited["removed_chars"] = raw_chars - len(text)
         info["cited"] = cited
     marker_abstained = bool(NO_ANSWER.search(text))
-    natural_abstained = is_refusal(text)
+    natural_abstained = is_refusal(text, question)
     text_rule = bool(DEFAULTS["abstain"].get("text_rule", True))   # read now: stage4_eval overrides DEFAULTS
     abstained = marker_abstained or (text_rule and natural_abstained)
     info.update({"ok": True, "seconds": round(seconds, 3), "input_tokens": input_tokens,
