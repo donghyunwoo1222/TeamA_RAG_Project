@@ -2,7 +2,6 @@ import gzip
 import hashlib
 import json
 import math
-import os
 import re
 import tempfile
 from collections import Counter, defaultdict
@@ -11,6 +10,7 @@ from pathlib import Path
 
 from .compound import identify_items
 from .official import ABSTENTION, EMBEDDING_MODEL, embed, generate, generate_compound, openai_client, record_evaluation_event
+from .settings import get_setting
 from .setup_guide import INK, LASER, PAGE_COUNTS, guide_chunks, include_phone_scope, phone_scope_answer, referenced_step
 
 
@@ -48,14 +48,14 @@ def terms(text):
 
 
 def official_mode():
-    mode = os.getenv("DH_MODE", "auto")
+    mode = get_setting("DH_MODE", "auto")
     if mode not in {"auto", "official", "offline"}:
         raise ValueError("DH_MODE must be auto, official, or offline")
-    return mode == "official" or (mode == "auto" and bool(os.getenv("OPENAI_API_KEY")))
+    return mode == "official" or (mode == "auto" and bool(get_setting("OPENAI_API_KEY")))
 
 
 def qsg_mode():
-    guide_mode = os.getenv("DH_QSG_MODE", "steps")
+    guide_mode = get_setting("DH_QSG_MODE", "steps")
     if guide_mode not in {"steps", "pages", "hybrid"}:
         raise ValueError("DH_QSG_MODE must be steps, pages, or hybrid")
     return guide_mode
@@ -66,13 +66,13 @@ def index_path(data_dir, official=False, mode=None):
     if mode == "hybrid":
         mode = "steps"
     name = f"brother-v2.{mode}{'.official' if official else ''}.json.gz"
-    return Path(os.getenv("DH_DATA_DIR") or data_dir) / ".indexes" / "dhs" / name
+    return Path(get_setting("DH_DATA_DIR") or data_dir) / ".indexes" / "dhs" / name
 
 
 def build_index(data_dir):
     official = official_mode()
     guide_mode = qsg_mode()
-    data_dir = Path(os.getenv("DH_DATA_DIR") or data_dir)
+    data_dir = Path(get_setting("DH_DATA_DIR") or data_dir)
     paths = {doc: data_dir / f"{doc}.pdf" for doc in DOCUMENTS}
     for doc, path in paths.items():
         with path.open("rb") as stream:
@@ -195,7 +195,7 @@ def read_row_index():
 
 
 def manual_table_mode():
-    mode = os.getenv("DH_MANUAL_TABLES", "off")
+    mode = get_setting("DH_MANUAL_TABLES", "off")
     if mode not in {"off", "on", "rows"}:
         raise ValueError("DH_MANUAL_TABLES must be off, on, or rows")
     return mode
@@ -590,7 +590,7 @@ def forwarded_fax_candidates(index, question, pages):
 
 
 def hybrid_search(question, client, *, items=()):
-    supplement_mode = os.getenv("DH_SEARCH_SUPPLEMENT", "off")
+    supplement_mode = get_setting("DH_SEARCH_SUPPLEMENT", "off")
     if supplement_mode not in {"off", "on"}:
         raise ValueError("DH_SEARCH_SUPPLEMENT must be off or on")
     index = read_index(official=True)
