@@ -832,13 +832,31 @@ def answer(question):
             from .manual_rows import generation_grounding
 
             from .manual_facts import (
-                grounded_fact, manual_procedure, missing_requested_fact, regional_starter_yield,
-                repair_manual_feed_jam, scoped_feature, wlan_icon_status,
+                adf_loading_answer, feed_slot_answer, grounded_fact, legal_copy_answer, manual_procedure,
+                missing_requested_fact, paper_weight_answer, regional_starter_yield, repair_manual_feed_jam, scoped_feature,
+                wlan_icon_status,
             )
-            from .manual_rows import capacity_answer, fax_group_table_answer, missing_item, specification_answer, verify_values
+            from .manual_rows import (
+                address_book_length_answer, capacity_answer, fax_group_menu_and_count_answer,
+                fax_group_table_answer, missing_item,
+                specification_answer, verify_values,
+            )
 
-            grounding = generation_grounding(question, results, read_row_index())
+            row_index = read_row_index()
+            grounding = generation_grounding(question, results, row_index)
             result = generate(client, question, results, draft, embedding_model, grounding=grounding)
+            if paper_weight := paper_weight_answer(question, results, row_index):
+                record_evaluation_event("paper_weight_unverified" if paper_weight["abstained"] else "paper_weight_verified")
+                return {**result, **paper_weight}
+            if feed_slot := feed_slot_answer(question, results, row_index):
+                record_evaluation_event("feed_slot_scope_unverified" if feed_slot["abstained"] else "feed_slot_scope_verified")
+                return {**result, **feed_slot}
+            if legal_copy := legal_copy_answer(question, results):
+                record_evaluation_event("legal_copy_scope_unverified" if legal_copy["abstained"] else "legal_copy_scope_verified")
+                return {**result, **legal_copy}
+            if adf := adf_loading_answer(question, results):
+                record_evaluation_event("adf_loading_scope_unverified" if adf["abstained"] else "adf_loading_scope_verified")
+                return {**result, **adf}
             if phone := phone_scope_answer(question, results):
                 if phone["abstained"]:
                     record_evaluation_event("setup_guide_phone_scope")
@@ -853,21 +871,27 @@ def answer(question):
                 record_evaluation_event("manual_feed_jam_citation_rechecked")
                 return {**result, "answer": answer_text or ABSTENTION, "evidence": evidence,
                         "abstained": not evidence}
+            if group_setup := fax_group_menu_and_count_answer(question, results, grounding):
+                record_evaluation_event("fax_group_menu_and_count")
+                return {**result, **group_setup}
             if group_limit := fax_group_table_answer(question, results, grounding):
                 record_evaluation_event("fax_group_table_missing" if group_limit["abstained"] else "fax_group_table_verified")
                 return {**result, **group_limit}
-            if fact := (grounded_fact(question, results, read_row_index())
+            if fact := (grounded_fact(question, results, row_index)
                         or regional_starter_yield(question, results) or scoped_feature(question, results)
                         or wlan_icon_status(question, results) or manual_procedure(question, results)):
                 answer_text, evidence = fact
                 record_evaluation_event("verified_manual_fact")
                 return {**result, "answer": answer_text, "evidence": evidence, "abstained": False}
+            if length := address_book_length_answer(question, results, grounding):
+                record_evaluation_event("address_book_length_missing" if length["abstained"] else "address_book_length_verified")
+                return {**result, **length}
             if spec := capacity_answer(question, grounding) or specification_answer(question, grounding):
                 return {**result, **spec}
-            if missing_item(question, read_row_index()):
+            if missing_item(question, row_index):
                 record_evaluation_event("item_absent")
                 return {**result, "answer": ABSTENTION, "evidence": [], "abstained": True, "verification": "item_absent"}
-            verified = verify_values(result, question, grounding, read_row_index())
+            verified = verify_values(result, question, grounding, row_index)
             if verified.get("verification") == "withheld":
                 record_evaluation_event("numeric_value_withheld")
             return verified

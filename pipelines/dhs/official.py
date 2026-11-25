@@ -4,8 +4,9 @@ from contextvars import ContextVar
 from functools import lru_cache
 
 from .claim_evidence import MARGIN_LABEL, TONER_STOP_ASK, selected_citations, toner_status_task
+from .generation_evidence import select_excerpts
 from .settings import get_setting
-from .setup_guide import qsg_limited_answer
+from .setup_guide import ink_tank_cap_answer, qsg_limited_answer
 
 
 GENERATION_MODEL = "gpt-6-luna"
@@ -182,6 +183,50 @@ FAX_TIMING_ANSWER = (
 )
 
 
+PC_FAX_RECEIVE_FEATURE = re.compile(r"\bPC[ -]*Fax\s*수신", re.I | re.ASCII)
+FAX_SUPPORT_OS = re.compile(r"\b(?:Windows[ \t]+Server|Windows|macOS)\b", re.I | re.ASCII)
+FAX_SUPPORT_HEADER = re.compile(r"^운영 체제[ \t]+([^\n]+)$", re.M)
+FAX_SUPPORT_ROW = re.compile(
+    rf"^{PC_FAX_RECEIVE_FEATURE.pattern}[ \t]*\n\(([^()]+)\)\n"
+    r"(예|아니요)[ \t]+(예|아니요)[ \t]+(예|아니요)[ \t]*$",
+    re.M | re.I | re.ASCII,
+)
+
+
+def fax_receive_os_answer(question, context):
+    if (not PC_FAX_RECEIVE_FEATURE.search(question)
+            or not re.search(r"지원|사용\s*(?:가능|할\s*수)|쓸\s*수", question)
+            or re.search(r"송신|릴레이|소프트웨어|프로그램|전송", question)):
+        return None
+    requested = {model.upper() for model in MODEL_ID.findall(question)}
+    systems = {" ".join(name.lower().split()) for name in FAX_SUPPORT_OS.findall(question)}
+    if len(requested) != 1 or len(systems) != 1:
+        return None
+    system = next(iter(systems))
+    labels = {"windows": "Windows", "windows server": "Windows Server", "macos": "macOS"}
+    cells = {}
+    for page in context.values():
+        text = page["text"]
+        if (page["document_id"] != "MAN-INKJET-CVT830"
+                or not re.search(r"^지원되는 기본 네트워크 기능$", text, re.M)
+                or not (header := FAX_SUPPORT_HEADER.search(text))):
+            continue
+        columns = [" ".join(name.lower().split()) for name in FAX_SUPPORT_OS.findall(header[1])]
+        if len(columns) != 3 or set(columns) != labels.keys() or FAX_SUPPORT_OS.sub("", header[1]).strip():
+            continue
+        next_header = FAX_SUPPORT_HEADER.search(text, header.end())
+        for row in FAX_SUPPORT_ROW.finditer(text, header.end(), next_header.start() if next_header else len(text)):
+            if requested <= {model.upper() for model in MODEL_ID.findall(row[1])}:
+                cells.setdefault(row[columns.index(system) + 2], page)
+    if len(cells) != 1:
+        return {"answer": ABSTENTION, "evidence": [], "abstained": True}
+    value, page = next(iter(cells.items()))
+    model = next(iter(requested))
+    support = "지원합니다" if value == "예" else "지원하지 않습니다"
+    return {"answer": f"{model}의 PC-FAX 수신 기능은 {labels[system]}에서 {support}.",
+            "evidence": [{key: page[key] for key in ("document_id", "pdf_page")}], "abstained": False}
+
+
 def fax_receive_evidence(question, context, grounding):
     """Identify the applicable PC-FAX section already present in generation context."""
     if grounding is None or grounding["unknown_models"] or len(grounding["requested_models"]) != 1:
@@ -276,14 +321,14 @@ ANSWER_INSTRUCTIONS = (
 )
 
 
-def answer_input(question, pages, draft, grounding):
+def answer_input(question, pages, draft, grounding, *, original_question=None):
     context = {
         f"{page['document_id']}#p{page['pdf_page']}": page
         for page in pages
     }
     request = {
         "question": question,
-        "pages": {key: page["text"] for key, page in context.items()},
+        "pages": select_excerpts(question, context, draft, grounding, original_question),
         "draft": {"answer": draft["answer"], "evidence": draft["evidence"]} if not draft["abstained"] else None,
     }
     properties = {
@@ -293,7 +338,14 @@ def answer_input(question, pages, draft, grounding):
     }
     grounding_instructions = ""
     if grounding is not None:
-        request["grounding"] = grounding
+        request["grounding"] = {
+            **grounding,
+            "source_models": {key: models for key, models in grounding["source_models"].items() if key in request["pages"]},
+        }
+        if "toner_status_sources" in grounding:
+            request["grounding"]["toner_status_sources"] = {
+                key: models for key, models in grounding["toner_status_sources"].items() if key in request["pages"]
+            }
         properties["row_claims"] = {"type": "array", "items": {
             "type": "object",
             "properties": {
@@ -355,6 +407,12 @@ def request_answer(client, request, schema, instructions):
 
 def validate_answer(output, question, context, draft, grounding, *, explicit_model_limit=False,
                     original_question=None):
+    if cap := ink_tank_cap_answer(question, context.values()):
+        record_evaluation_event("ink_tank_cap_unverified" if cap["abstained"] else "ink_tank_cap_verified")
+        return {**cap, "retrieved_chunk_ids": list(context)}
+    if fax_support := fax_receive_os_answer(question, context):
+        record_evaluation_event("fax_receive_os_unverified" if fax_support["abstained"] else "fax_receive_os_verified")
+        return {**fax_support, "retrieved_chunk_ids": list(context)}
     answer = output["answer"].strip()
     direct = None
     if grounding is not None and answer and not output["abstained"]:
@@ -456,7 +514,8 @@ def usage(response, embedding_model):
 
 def generate(client, question, pages, draft, embedding_model, *, grounding=None):
     request, context, schema, instructions = answer_input(question, pages, draft, grounding)
-    fax_evidence = fax_receive_evidence(question, context, grounding)
+    offered = {key: {**context[key], "text": text} for key, text in request["pages"].items()}
+    fax_evidence = fax_receive_evidence(question, offered, grounding)
     if fax_evidence:
         fax_instructions = {
             "timing": "PC-FAX 수신 활성화, 컴퓨터가 꺼진 동안의 메모리 저장, Windows에서 수신 소프트웨어 실행 후 자동 전송을 함께 답하세요. 전원을 켜는 것만으로 자동 전송된다고 답하지 마세요.",
@@ -470,15 +529,15 @@ def generate(client, question, pages, draft, embedding_model, *, grounding=None)
             + " 답의 사실과 적용 조건을 함께 뒷받침하는 원본 페이지를 citations에 넣으세요."
         )
     output, response = request_answer(client, request, schema, instructions)
-    return {**validate_answer(output, question, context, draft, grounding),
-            "usage": usage(response, embedding_model)}
+    result = validate_answer(output, question, offered, draft, grounding)
+    return {**result, "retrieved_chunk_ids": list(context), "usage": usage(response, embedding_model)}
 
 
 def generate_compound(client, question, requests, embedding_model):
     items, contexts, properties, sources = {}, {}, {}, {}
     for number, (item, pages, draft, grounding) in enumerate(requests, 1):
         key = f"item_{number}"
-        payload, context, schema, instructions = answer_input(item, pages, draft, grounding)
+        payload, context, schema, instructions = answer_input(item, pages, draft, grounding, original_question=question)
         # Share identical original excerpts in the request, even when several
         # items cite the same page. Keep item-specific scopes and row metadata.
         excerpt_ids = {}
@@ -507,9 +566,11 @@ def generate_compound(client, question, requests, embedding_model):
     output, response = request_answer(client, request, schema, instructions)
     lines, evidence_by_item, retrieved = [], [], {}
     for (key, context), (item, _, draft, grounding) in zip(contexts.items(), requests, strict=True):
-        result = validate_answer(output[key], item, context, draft, grounding,
+        offered = {page: {**context[page], "text": request["source_texts"][source_id]}
+                   for page, source_id in items[key]["pages"].items()}
+        result = validate_answer(output[key], item, offered, draft, grounding,
                                  explicit_model_limit=True, original_question=question)
-        retrieved.update(dict.fromkeys(result["retrieved_chunk_ids"]))
+        retrieved.update(dict.fromkeys(context))
         lines.append(f"{len(lines) + 1}. {item}\n   {result['answer']}")
         evidence_by_item.append(result["evidence"])
         if result["evidence"]:

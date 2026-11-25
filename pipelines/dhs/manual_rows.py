@@ -3,6 +3,7 @@
 import re
 from collections import defaultdict
 
+from .manual_facts import INK_MANUAL
 from .manual_tables import GROUP, MODEL, Table, appendix_tables
 from .official import ABSTENTION
 
@@ -29,6 +30,7 @@ FAX_GROUP_ROW = re.compile(
     r"\s+(?P<groups>\d+)[ \t]+(?P<numbers>\d+)[ \t]*(?:\n|$)",
     re.I | re.ASCII,
 )
+INK_GROUP_NUMBER_LIMIT = re.compile(r"큰\s*그룹에\s*최대\s*(\d+)\s*개의\s*번호를\s*할당할\s*수\s*있습니다")
 FAX_GROUP_MEMBERS = re.compile(r"그룹\s*(?:당|내|안|(?:한|1|하나의)\s*개(?:당|에|의)?|하나(?:당|에)?)")
 FAX_GROUP_COUNT = re.compile(r"최대\s*그룹\s*수|그룹\s*수[^?\n]{0,20}(?:최대|한도|몇)")
 
@@ -406,7 +408,55 @@ def generation_grounding(question, pages, row_index, *, include_manual_catalog=F
     return grounding
 
 
+ADDRESS_BOOK_LENGTH = re.compile(r"길이|자릿수|몇\s*(?:글자|자리|자)(?!리)|문자\s*수")
+ADDRESS_BOOK_LENGTH_FIELDS = {
+    "이름": r"이름",
+    "번호": r"(?:팩스\s*또는\s*전화|팩스|전화)\s*번호",
+}
+ADDRESS_BOOK_PROCEDURE = re.compile(r"^Home > [^\n]+ > 주소록 (?:번호 저장|이름이나 번호 변경 또는 삭제)$", re.M)
+
+
+def address_book_length_field(question):
+    if "주소록" not in question or not ADDRESS_BOOK_LENGTH.search(question):
+        return None
+    if "이름" in question:
+        return "이름"
+    if "번호" in question:
+        return "번호"
+    return None
+
+
+def address_book_length_answer(question, pages, grounding):
+    field = address_book_length_field(question)
+    if not field:
+        return None
+    requested = grounding["requested_models"]
+    matches = {}
+    if len(requested) == 1 and not grounding["unknown_models"]:
+        field_pattern = ADDRESS_BOOK_LENGTH_FIELDS[field]
+        prefix = r"새\s+" if re.search(r"새\s+(?:이름|팩스|전화|번호)", question) else ""
+        limit = re.compile(rf"{prefix}{field_pattern}\s*\(최대\s*(\d+)\s*자\)\s*(?:을|를)?\s*(?:다시\s*)?입력")
+        for page in pages:
+            key = f"{page['document_id']}#p{page['pdf_page']}"
+            text = page["text"]
+            if grounding["source_models"].get(key) != requested or not ADDRESS_BOOK_PROCEDURE.search(text):
+                continue
+            scope = RELATED_MODELS.search(text)
+            if not scope or requested[0] not in MODEL.findall(scope[1]):
+                continue
+            for value in limit.findall(text):
+                matches.setdefault(int(value), key)
+    if len(matches) != 1:
+        return {"answer": ABSTENTION, "evidence": [], "abstained": True}
+    value, key = next(iter(matches.items()))
+    label = "이름" if field == "이름" else "팩스·전화 번호"
+    return {"answer": f"{requested[0]} 주소록의 {label} 최대 길이는 {value}자입니다.",
+            "evidence": [page_reference(key)], "abstained": False}
+
+
 def capacity_answer(question, grounding):
+    if address_book_length_field(question):
+        return None
     kinds = fax_capacity_kinds(question)
     if not kinds or (len(kinds) > 1 and not (
         "각각" in question or len(re.findall(r"최대\s*몇|최대|몇|용량|한도", question)) >= len(kinds)
@@ -442,7 +492,7 @@ def fax_group_table_values(text):
 
 
 def fax_group_table_answer(question, pages, grounding):
-    """Resolve the requested column from the direct, model-specific table."""
+    """Resolve the group limit from a model-specific table or inkjet procedure."""
     if not re.search(r"최대|몇|용량|한도|얼마", question) or re.search(r"릴레이|도메인", question):
         return None
     numbers = bool(FAX_GROUP_MEMBERS.search(question) and re.search(r"번호|연락처", question))
@@ -456,7 +506,14 @@ def fax_group_table_answer(question, pages, grounding):
         key = f"{page['document_id']}#p{page['pdf_page']}"
         if grounding["unknown_models"] or not set(requested) <= set(grounding["source_models"].get(key, ())):
             continue
-        values = fax_group_table_values(page["text"])
+        text = page["text"]
+        if (numbers and len(requested) == 1 and page["document_id"] == INK_MANUAL
+                and re.search(r"^동보 전송 그룹 설정$", text, re.M)
+                and (scope := RELATED_MODELS.search(text)) and requested[0] in MODEL.findall(scope[1])
+                and (limit := INK_GROUP_NUMBER_LIMIT.search(text, scope.end()))):
+            return {"answer": f"{requested[0]}에서는 큰 그룹 하나에 번호를 최대 {limit[1]}개 할당할 수 있습니다.",
+                    "evidence": [page_reference(key)], "abstained": False}
+        values = fax_group_table_values(text)
         if not set(requested) <= values.keys():
             continue
         column = int(numbers)
@@ -469,6 +526,59 @@ def fax_group_table_answer(question, pages, grounding):
                             for model, limit in zip(requested, limits, strict=True))
         return {"answer": f"{prefix}{details}입니다.", "evidence": [page_reference(key)], "abstained": False}
     return {"answer": ABSTENTION, "evidence": [], "abstained": True}
+
+
+FAX_GROUP_SETUP_STEPS = re.compile(
+    r"^1\.\s*\(팩스\)를 누릅니다\.\s*"
+    r"2\.\s*a를 세 번 누릅니다\.\s*"
+    r"3\.\s*a 또는 b를 눌러 \[그룹 설정\] 옵션을 표시한 다음 OK를 누릅니다\.",
+)
+FAX_GROUP_MENU_COUNT = re.compile(
+    r"그룹(?:은|을|이)?\s*(?:최대\s*)?몇\s*개|최대\s*몇\s*개의?\s*그룹",
+)
+
+
+def fax_group_menu_and_count_answer(question, pages, grounding):
+    """Keep the setup steps and group count grounded independently."""
+    if not (re.search(r"동보\s*전송\s*그룹", question)
+            and re.search(r"메뉴|어떻게|설정\s*방법", question)
+            and (FAX_GROUP_MENU_COUNT.search(question) or FAX_GROUP_COUNT.search(question))):
+        return None
+    if re.search(r"릴레이|도메인", question) or FAX_GROUP_MEMBERS.search(question):
+        return None
+
+    from . import FAX_MODEL_SECTION
+
+    requested = grounding["requested_models"]
+    if len(requested) != 1 or grounding["unknown_models"]:
+        return None
+    model = requested[0]
+    procedure = None
+    count = None
+    for page in pages:
+        key = f"{page['document_id']}#p{page['pdf_page']}"
+        text = page["text"]
+        if (grounding["source_models"].get(key) != requested
+                or not re.search(r"^동보 전송 그룹 설정$", text, re.M)):
+            continue
+        if model in (values := fax_group_table_values(text)) and count is None:
+            count = (f"그룹은 최대 {values[model][0]}개까지 만들 수 있습니다.", [page_reference(key)])
+        sections = list(FAX_MODEL_SECTION.finditer(text))
+        for section, following in zip(sections, [*sections[1:], None]):
+            body = text[section.end():following.start() if following else len(text)].lstrip()
+            if model in MODEL.findall(section[0]) and FAX_GROUP_SETUP_STEPS.match(body):
+                procedure = ("[팩스]를 누른 뒤 a를 세 번 누르고, a 또는 b로 [그룹 설정]을 선택한 다음 OK를 누릅니다.",
+                             [page_reference(key)])
+                break
+    if count is None and fax_capacity_kinds(question) == {"fax_groups"}:
+        if capacity := capacity_answer(question, grounding):
+            count = capacity["answer"], capacity["evidence"]
+    if not (procedure or count):
+        return {"answer": ABSTENTION, "evidence": [], "abstained": True}
+    menu, menu_refs = procedure or ("그룹 설정 메뉴 경로는 설명서에서 확인하지 못했습니다.", [])
+    limit, limit_refs = count or ("최대 그룹 수는 설명서에서 확인하지 못했습니다.", [])
+    evidence = {(ref["document_id"], ref["pdf_page"]): ref for ref in [*menu_refs, *limit_refs]}
+    return {"answer": f"{menu} {limit}", "evidence": list(evidence.values()), "abstained": False}
 
 
 def page_reference(key):
