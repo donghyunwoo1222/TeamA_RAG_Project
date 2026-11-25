@@ -112,7 +112,9 @@ class JbAnswerTest(unittest.TestCase):
 
     def test_llm_answer_reports_sdk_usage(self):
         llm = FakeLLM("드럼을 교체하세요.", 1234, 256)
-        response = self.run_answer(self.llm_result(), generation=True, llm=llm)
+        # retrieval order pinned (cited_first is the default since stage-4 Step 7; covered in test_cited_first_answer)
+        with patch.dict(jb.DEFAULTS, {"evidence_order": "retrieval"}):
+            response = self.run_answer(self.llm_result(), generation=True, llm=llm)
         self.assertFalse(response["abstained"])
         self.assertEqual(response["answer"], "드럼을 교체하세요.")
         self.assertEqual([e["pdf_page"] for e in response["evidence"]], [10, 20])  # retrieval order
@@ -475,9 +477,9 @@ class JbAnswerTest(unittest.TestCase):
             self.assertFalse(self.logged[0]["evidence_order"]["applied"])
 
     def test_retrieval_order_keeps_prompt_and_answer(self):
-        self.assertEqual(jb.DEFAULTS["evidence_order"], "retrieval")           # off by default
         llm = FakeLLM("ADF 최대 20매입니다.\n근거: [8]")
-        with patch.object(jb, "NEIGHBOR", {"enabled": False}):
+        with patch.object(jb, "NEIGHBOR", {"enabled": False}), \
+                patch.dict(jb.DEFAULTS, {"evidence_order": "retrieval"}):     # default cited_first since Step 7
             response = self.run_answer(self.cite_result(), generation=True, llm=llm)
         system, user = (m["content"] for m in llm.calls[0][0])
         from pipelines.jb import generate as gen
@@ -723,6 +725,20 @@ class NeighborTest(unittest.TestCase):
             gen.answer_prompt(jb.ANSWER_PROMPT, "v4")
         self.assertEqual(jb.DEFAULTS["neighbor"], {"enabled": True, "max_added": 2})
         self.assertEqual(jb.DEFAULTS["prompt_version"], "v3")
+
+    def test_stage4_step7_defaults(self):
+        """Adopted configuration (artifacts/stage4_summary.md): s7_rerank; only official models; cache off."""
+        d = jb.DEFAULTS
+        self.assertEqual(d["prompt_version"], "v3")
+        self.assertIs(d["abstain"]["text_rule"], True)
+        self.assertEqual(d["abstain"]["threshold"], 0.0261)
+        self.assertEqual(d["llm_evidence"], {"k": 8})
+        self.assertEqual(d["evidence_order"], "cited_first")
+        self.assertEqual(d["rewrite"], {"mode": "multi", "max_queries": 3})
+        self.assertEqual(d["rerank"], {"model": "gpt-6-luna", "top_n": 20, "input": "child"})
+        self.assertEqual(d["cache"], {"answer": False, "query_embedding": False})
+        self.assertIs(jb.RERANK, d["rerank"])
+        jb.check_defaults()
 
 
 # parse.DOCUMENTS targets / out_of_scope before the model catalog (Step Q1); order matters.
@@ -1266,7 +1282,7 @@ class RewriteTest(unittest.TestCase):
     # ------------------------------------------------------------ config
 
     def test_default_off_and_config_check(self):
-        self.assertIsNone(jb.DEFAULTS["rewrite"])
+        self.assertEqual(jb.DEFAULTS["rewrite"], {"mode": "multi", "max_queries": 3})   # stage-4 Step 7 default
         check = self.rw.check_config
         self.assertEqual(check(None), [])
         self.assertEqual(check({"mode": "expand", "max_queries": 3}), [])
@@ -1391,7 +1407,8 @@ class RewriteTest(unittest.TestCase):
         def rewrite(question, mode, max_queries):
             self.assertEqual(question, self.QUESTION)
             return rewrite_out
-        with patch.dict(jb.DEFAULTS, {"rewrite": config}), \
+        # rerank pinned off: it is on by default since stage-4 Step 7 and would call the real API here
+        with patch.dict(jb.DEFAULTS, {"rewrite": config, "rerank": None}), \
                 patch.object(jb, "current_index", return_value=self.search_index()), \
                 patch.object(jb, "embed_question", return_value=(np.array([1.0]), 0.01, None)), \
                 patch("pipelines.jb.retrieve.search_question", search_question), \
@@ -1503,7 +1520,7 @@ class RerankTest(unittest.TestCase):
     # ------------------------------------------------------------ config / parsing
 
     def test_default_off_and_config_check(self):
-        self.assertIsNone(jb.DEFAULTS["rerank"])
+        self.assertEqual(jb.DEFAULTS["rerank"], {"model": "gpt-6-luna", "top_n": 20, "input": "child"})  # Step 7
         check = self.rr.check_config
         self.assertEqual(check(None), [])
         self.assertEqual(check(self.CONFIG), [])

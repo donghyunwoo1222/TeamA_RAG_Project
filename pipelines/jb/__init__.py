@@ -64,9 +64,21 @@ QUIET_MODE = re.compile(r"인쇄\s*소음|(?:정숙|저소음)\s*모드|quiet\s*
 #              -> B (Gemini Step 7 chose A 0.788 vs B 0.755)                                 Preflight step 1
 #   hybrid     RRF k 60, 50 candidates per side, BM25:Vector 1:1 (1:2 0.638 / 2:1 0.633 within 0.02 -> plain
 #              1:1), multi-model union                                                       Preflight step 1
-#   rerank     off (search C not adopted with Gemini: best MRR 0.746 < B 0.755, needs +0.02)  Step 6
+#   rerank     search C (local bge-reranker) not adopted (MRR 0.746 < B 0.755; also not an official
+#              model); stage 4 turns on search C′ (gpt-6-luna), see the Stage 4 Step 7 block below  Step 6
 #   abstain    re-set for text-embedding-3-small (Gemini 0.736 no longer applies), see ABSTAIN_* below
 #   Evidence: artifacts/compare_retrieval_openai.md, artifacts/preflight_step1_summary.md
+# Stage 4 Step 7 (answer side, decided 11/25 from 3 question sets x 3 runs, artifacts/stage4_summary.md;
+# runs data/.eval/stage4/s7_*, table data/.eval/stage4/final_compare.md by artifacts/stage4_final.py):
+#   prompt v3 + abstain text_rule on   stage4_abstain.md (no-answer refusals 10/10; base s7_base 85.8)
+#   evidence_order "cited_first"       stage4_cited_evidence.md (Evidence@5 +0.05; alone 87.1 but more
+#                                      unjust refusals, so only adopted together with the rewrite)
+#   rewrite multi (max_queries 3)      stage4_rewrite.md (s7_multi 91.7, worst run 90.9 > base best 86.8)
+#   rerank gpt-6-luna top_n 20 child   stage4_llm_rerank.md (s7_rerank 93.7, worst run 92.8 > multi best
+#                                      92.1; unjust refusals 0.3/run, P95 8.5 s <= 30 s, format errors 0,
+#                                      cost ~$0.0011/question, about 2x multi)
+#   cache off                          stage4_cache.md (the official run asks each question once)
+#   llm_evidence k 8                   stage4_baseline.md (k 5: -5.0)
 # build_index records retriever / chunking / embedding / hybrid in the index meta, so the index_run_id changes
 # with them; answer() reads them back from the index, not from here. BM25 stays in the index for the
 # embedding-failure fallback.
@@ -83,12 +95,12 @@ DEFAULTS = {
     # Hybrid order. Failure / timeout -> Hybrid order. Tokens added to usage. Skipped on a low-score
     # abstention and on the BM25 fallback. The abstain signal stays the Hybrid one. Read at call time.
     # The local bge-reranker of search C (stage 3) is not allowed by the official model rule.
-    # Comparison: artifacts/stage4_llm_rerank.md.
-    "rerank": None,
+    # Comparison: artifacts/stage4_llm_rerank.md. Default on since stage-4 Step 7 (artifacts/stage4_summary.md).
+    "rerank": {"model": "gpt-6-luna", "top_n": 20, "input": "child"},
     # threshold: extended + dev sets, 0 false rejections. text_rule (stage-4 Step 2): an LLM answer made only
     # of refusal sentences ("확인되지 않습니다" ..., is_refusal) -> abstained=true. True keeps the behaviour of
     # 59bb9e2 (always on); False = marker-only abstention. Read at answer time; is_refusal() is logged either
-    # way (generation.natural_abstention). Comparison: artifacts/stage4_abstain.md; default decided in Step 7.
+    # way (generation.natural_abstention). Comparison: artifacts/stage4_abstain.md; kept True in Step 7.
     "abstain": {"signal": "rrf_top1", "threshold": 0.0261, "text_rule": True},
     # Step 3 (page-continuation safety net, answer side): when one of the top LLM_EVIDENCE_K parents is a
     # continuation that starts at the top of a page, the previous parent of the same block goes to the LLM
@@ -116,7 +128,8 @@ DEFAULTS = {
     # the answer, logged as generation.cited); the cited parents' pages go first in citation order, the free
     # slots are filled in retrieval order (page dedup, EVIDENCE_K cap). No / malformed line, LLM or score
     # abstention -> retrieval order. Read at answer time. Comparison: artifacts/stage4_cited_evidence.md.
-    "evidence_order": "retrieval",
+    # Default "cited_first" since stage-4 Step 7 (artifacts/stage4_summary.md).
+    "evidence_order": "cited_first",
     # Same-question cache (stage-4 Step 4, pipelines/jb/cache.py; data/.cache/jb/, never data/.indexes/jb/).
     # query_embedding: key (normalised question, embedding model, index_run_id). answer: key (normalised
     # question, index_run_id, prompt version + hash, config hash) -> whole response; a hit sends tokens 0 and
@@ -130,7 +143,8 @@ DEFAULTS = {
     # up to 2 rewritten queries searched one by one and fused with RRF (abstain signal stays the original
     # search's rrf_top1, whose scale the threshold was set on). The call's tokens are added to usage; a
     # failed / timed-out call searches the original question. Read at call time. artifacts/stage4_rewrite.md.
-    "rewrite": None,
+    # Default multi since stage-4 Step 7 (expand: 88.3 with 12 flipping questions, not adopted).
+    "rewrite": {"mode": "multi", "max_queries": 3},
 }
 EVIDENCE_ORDERS = ("retrieval", "cited_first")
 MANUAL_CHUNKS_FILE = ARTIFACTS / "chunks.jsonl"
