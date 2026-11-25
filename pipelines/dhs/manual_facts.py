@@ -175,8 +175,101 @@ def procedure_source(page, intent, models):
     return None
 
 
+ADF_LOADING_TITLE = re.compile(r"^자동 문서 공급장치\(ADF\)에 문서를 넣습니다\.$", re.M)
+ADF_FEED_DIRECTION = re.compile(
+    r"인쇄\s*면이\s*(아래|위)(?:를|로)\s*향[\s\S]{0,70}?(?:상단|위쪽)\s*가장자리"
+    r"[\s\S]{0,55}?ADF에\s*(?:문서를\s*)?넣습니다\."
+)
+GLASS_LOADING = re.compile(
+    r"^스캐너 유리에 문서 적재\n스캐너 유리를 사용하여 한 번에 한 페이지씩 팩스 전송, 복사 또는 스캔합니다\."
+    r"[\s\S]{0,550}?^2\.(?=[\s\S]{0,130}왼쪽 상단)[^\n]*문서가 아래로 향하도록 올려 놓습니다\.",
+    re.M,
+)
+GLASS_MODEL_USE = re.compile(
+    r"스캐너 유리에 다음 페이지를 올려 놓은 다음 [a-z]를 눌러 페이지를 스캔합니다"
+    r"|제품의 스캐너 유리를 사용 중인 경우 LCD 지침에 따라 스캔 작업을 완료합니\s*다",
+)
+
+
+def adf_loading_model(question):
+    models = model_ids(question)
+    if (len(models) == 1 and re.search(r"\bADF\b|자동\s*문서\s*공급", question, re.I | re.ASCII)
+            and re.search(r"방법|어떻게|하려면|넣나요|넣습니까", question)
+            and re.search(r"급지|적재|넣|여러\s*(?:장|페이지).{0,25}자동\s*스캔", question)
+            and not re.search(r"속도|분당|ipm|ppm|해상도|용량|최대\s*몇|양면|Legal|수동\s*급지", question, re.I)):
+        return next(iter(models))
+    return None
+
+
+def adf_loading_scope(page):
+    from .manual_rows import RELATED_MODELS
+
+    text = page["text"]
+    if ADF_LOADING_TITLE.search(text) and (scope := RELATED_MODELS.search(text)):
+        return model_ids(scope[1])
+    return set()
+
+
+def model_uses_scanner_glass(page, model):
+    from . import MODEL_GROUP
+
+    sections = re.split(rf"^{MODEL_GROUP.pattern}[ \t]*\n(?=1\.)", page["text"], flags=re.M)
+    return any(model in model_ids(models) and GLASS_MODEL_USE.search(body)
+               for models, body in zip(sections[1::2], sections[2::2], strict=True))
+
+
+def adf_loading_sources(pages, model):
+    scope_page = glass_page = named_glass_page = None
+    for page in pages:
+        if model not in CATALOG.get(page["document_id"], ()):
+            continue
+        if scope_page is None and adf_loading_scope(page):
+            scope_page = page
+        if glass_page is None and GLASS_LOADING.search(page["text"]):
+            glass_page = page
+        if named_glass_page is None and model_uses_scanner_glass(page, model):
+            named_glass_page = page
+        if scope_page and model in adf_loading_scope(scope_page):
+            return scope_page, None, None
+        if scope_page and glass_page and named_glass_page:
+            break
+    return scope_page, glass_page, named_glass_page
+
+
+def adf_loading_answer(question, pages):
+    from .official import ABSTENTION
+
+    model = adf_loading_model(question)
+    if model is None:
+        return None
+    scope_page, glass_page, named_glass_page = adf_loading_sources(pages, model)
+    if scope_page and model in adf_loading_scope(scope_page):
+        if facing := ADF_FEED_DIRECTION.search(scope_page["text"]):
+            direction = {"위": "위로", "아래": "아래로"}[facing[1]]
+            return {
+                "answer": f"인쇄면이 {direction} 향하도록 하고, 위쪽 가장자리부터 ADF에 넣으세요.",
+                "evidence": [source(scope_page)], "abstained": False,
+            }
+    elif scope_page and glass_page and named_glass_page:
+        return {
+            "answer": f"설명서의 ADF 적재 절차는 {model}에 적용되는 것으로 확인되지 않습니다. "
+                      "스캐너 유리의 왼쪽 상단에 원고를 인쇄면이 아래로 향하게 한 장씩 올려 스캔하세요.",
+            "evidence": [source(glass_page), source(named_glass_page), source(scope_page)], "abstained": False,
+        }
+    return {"answer": ABSTENTION, "evidence": [], "abstained": True}
+
+
 def procedure_candidates(index, question, selected):
-    """Append one directly matching manual passage after regular candidate selection."""
+    """Append directly matching manual passages after regular candidate selection."""
+    if (model := adf_loading_model(question)) is not None:
+        chunks = index["chunks"]
+        existing = set(selected)
+        positions = dict.fromkeys([*selected, *range(len(chunks))])
+        sources = adf_loading_sources((chunks[i] for i in positions), model)
+        keys = {(page["document_id"], page["pdf_page"]) for page in sources if page}
+        return [i for i in positions if i not in existing
+                and (chunks[i]["document_id"], chunks[i]["pdf_page"]) in keys]
+
     models = model_ids(question)
     intent = procedure_intent(question)
     if not models or not intent:

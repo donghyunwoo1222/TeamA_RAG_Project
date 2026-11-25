@@ -832,7 +832,7 @@ def answer(question):
             from .manual_rows import generation_grounding
 
             from .manual_facts import (
-                grounded_fact, manual_procedure, missing_requested_fact, regional_starter_yield,
+                adf_loading_answer, grounded_fact, manual_procedure, missing_requested_fact, regional_starter_yield,
                 repair_manual_feed_jam, scoped_feature, wlan_icon_status,
             )
             from .manual_rows import (
@@ -843,6 +843,9 @@ def answer(question):
 
             grounding = generation_grounding(question, results, read_row_index())
             result = generate(client, question, results, draft, embedding_model, grounding=grounding)
+            if adf := adf_loading_answer(question, results):
+                record_evaluation_event("adf_loading_scope_unverified" if adf["abstained"] else "adf_loading_scope_verified")
+                return {**result, **adf}
             if phone := phone_scope_answer(question, results):
                 if phone["abstained"]:
                     record_evaluation_event("setup_guide_phone_scope")
