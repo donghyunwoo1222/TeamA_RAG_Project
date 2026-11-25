@@ -340,16 +340,98 @@ def legal_copy_answer(question, pages):
     return {"answer": answer, "evidence": [source(table), source(sizes)], "abstained": False}
 
 
+MANUAL_SLOT_TITLE = re.compile(r"^수동 공급 슬롯에 용지 적재$", re.M)
+MULTIPURPOSE_TRAY_TITLE = re.compile(r"^다용도 용지함에 용지 적재$", re.M)
+MULTIPURPOSE_MEDIA = "사진 용지 또는 봉투용지와 같은 특수 인쇄 용지의 경우 다용도 용지함을 사용합니다."
+
+
+def feed_slot_model(question):
+    models = model_ids(question)
+    if (len(models) == 1 and models <= CATALOG[INK_MANUAL]
+            and re.search(r"수동\s*(?:급지|공급)\s*슬롯", question)
+            and re.search(r"지원|있(?:는가|나요|습니까)|장착|탑재", question)
+            and not re.search(r"Paper Jam|No Paper Fed|걸림|오류|에러|원본|원고|복사|스캔", question, re.I)):
+        return next(iter(models))
+    return None
+
+
+def feed_slot_sources(pages, model, row_index):
+    from .manual_rows import RELATED_MODELS
+
+    page_map = {page["pdf_page"]: page for page in pages if page["document_id"] == INK_MANUAL}
+    for page in page_map.values():
+        text = page["text"]
+        scope = RELATED_MODELS.search(text)
+        if not scope or model not in model_ids(scope[1]):
+            continue
+        if MANUAL_SLOT_TITLE.search(text) and "한 번에 한 장씩 이 슬롯에 특수 인쇄 용지를 넣습니다." in text:
+            steps = [page]
+            for offset, pattern in ((1, MANUAL_FEED_ONE_SHEET), (2, MANUAL_FEED_ROLLER)):
+                following = page_map.get(page["pdf_page"] + offset)
+                if not following or not pattern.search(following["text"]):
+                    break
+                steps.append(following)
+            return steps, None, []
+        if MULTIPURPOSE_TRAY_TITLE.search(text) and MULTIPURPOSE_MEDIA in text:
+            # Use both restored rows. The slot model list crosses a PDF page boundary.
+            specs = {row["kind"]: row for row in row_index["chunks"]
+                     if row["document_id"] == INK_MANUAL and row["table"] == "인쇄 용지 사양"
+                     and row["kind"] in {"manual_feed", "mp"}}
+            if (specs.keys() == {"manual_feed", "mp"} and model in specs["mp"]["models"]
+                    and model not in specs["manual_feed"]["models"]
+                    and not set(specs["manual_feed"]["models"]) & set(specs["mp"]["models"])):
+                refs = {number for row in specs.values() for role in ("item", "model")
+                        for number, _ in row["sources"][role]}
+                if refs <= page_map.keys():
+                    return [], page, [page_map[number] for number in sorted(refs)]
+            return [], page, []
+    return [], None, []
+
+
+def feed_slot_answer(question, pages, row_index):
+    from .official import ABSTENTION
+
+    model = feed_slot_model(question)
+    if model is None:
+        return None
+    slot, tray, specs = feed_slot_sources(pages, model, row_index)
+    if slot:
+        answer = f"{model}는 수동 급지 슬롯을 지원합니다. 특수 인쇄 용지는 한 번에 한 장씩 넣으세요."
+        if len(slot) >= 2:
+            answer += " 인쇄면을 위로 향하게 하세요."
+        if len(slot) == 3:
+            answer += " 용지 앞쪽 가장자리가 급지 롤러에 닿아 당겨지는 느낌이 들 때까지 넣으세요."
+        evidence = [source(page) for page in slot]
+    elif tray:
+        answer = f"{model}에서 사진 용지나 봉투 같은 특수 인쇄 용지를 급지할 때는 다용도 용지함을 사용하세요."
+        if specs:
+            answer += " 인쇄 용지 사양에서 이 모델은 다용도 용지함 적용 모델로 분류되며, 수동 급지 슬롯은 다른 모델에 적용됩니다."
+        evidence = [source(tray), *(source(page) for page in specs)]
+    else:
+        return {"answer": ABSTENTION, "evidence": [], "abstained": True}
+    return {"answer": answer, "evidence": evidence, "abstained": False}
+
+
 def procedure_candidates(index, question, selected):
     """Append directly matching manual passages after regular candidate selection."""
     legal_copy = legal_copy_model(question) is not None
     adf_model = adf_loading_model(question)
-    if legal_copy or adf_model:
+    slot_model = feed_slot_model(question)
+    if legal_copy or adf_model or slot_model:
         chunks = index["chunks"]
         existing = set(selected)
         positions = dict.fromkeys([*selected, *range(len(chunks))])
         pages = (chunks[i] for i in positions)
-        sources = legal_copy_sources(pages) if legal_copy else adf_loading_sources(pages, adf_model)
+        if legal_copy:
+            sources = legal_copy_sources(pages)
+        elif adf_model:
+            sources = adf_loading_sources(pages, adf_model)
+        else:
+            from . import manual_table_mode, read_row_index
+
+            row_index = read_row_index() if manual_table_mode() == "rows" else {"chunks": []}
+            slot, tray, specs = feed_slot_sources(pages, slot_model, row_index)
+            sources = [*slot, tray, *specs]
         keys = {(page["document_id"], page["pdf_page"]) for page in sources if page}
         return [i for i in positions if i not in existing
                 and (chunks[i]["document_id"], chunks[i]["pdf_page"]) in keys]
