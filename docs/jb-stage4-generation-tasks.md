@@ -165,7 +165,7 @@ jb에 같은 질문 캐시를 추가하고 적용 전후 효과를 재 주세요
 
 [만들 것] pipelines/jb/cache.py, DEFAULTS["cache"] = {"answer": False, "query_embedding": False}
 1. 질문 임베딩 캐시: 키 = (정규화 질문, 임베딩 모델, index_run_id). data/.cache/jb/에 저장합니다(제출 색인 폴더 data/.indexes/jb/에는 쓰지 않음).
-2. 답변 캐시: 키 = (정규화 질문, index_run_id, 프롬프트 버전, DEFAULTS 해시). 값은 응답 전체입니다. 캐시를 쓰면 usage 토큰은 0으로 넣지 않고, 원래 호출의 usage를 그대로 돌려줍니다(공식 규격: 토큰 필드 누락·음수 금지). 로그에는 cache_hit=true를 남깁니다.
+2. 답변 캐시: 키 = (정규화 질문, index_run_id, 프롬프트 버전, DEFAULTS 해시). 값은 응답 전체입니다. 캐시로 답하면 LLM·임베딩을 부르지 않으므로 usage는 cache_hit=true와 토큰 0(input/output/total)으로 보내고, model·embedding_model 필드는 그대로 둡니다(공식 규격 docs/official-submission.md 5절: 캐시로 답했을 때만 cache_hit=true와 토큰 0, 실제로 호출했으면 토큰 0 금지, 토큰 필드 누락·음수 금지). 원래 호출의 usage는 로그에 남기고, 로그에도 cache_hit=true를 적습니다.
 3. 정규화: 앞뒤 공백, 연속 공백, 전각·반각만 맞춥니다. 의미가 비슷한 질문을 같은 키로 묶지 않습니다.
 4. index_run_id나 설정이 바뀌면 자동으로 무효가 되는지 테스트합니다.
 
