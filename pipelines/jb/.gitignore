@@ -28,5 +28,9 @@
 !/artifacts/stage4_*.md
 !/artifacts/compound_decompose.py
 !/artifacts/compound_decompose.md
+!/artifacts/compound_sets.py
+!/artifacts/compound_metrics.py
+!/artifacts/compound_pdf_find.py
+!/artifacts/compound_baseline.md
 /.venv/
 __pycache__/

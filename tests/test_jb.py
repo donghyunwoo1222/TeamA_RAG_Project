@@ -868,7 +868,7 @@ class NeighborTest(unittest.TestCase):
         self.assertEqual(d["abstain"]["threshold"], 0.0261)
         self.assertEqual(d["llm_evidence"], {"k": 8})
         self.assertEqual(d["evidence_order"], "cited_first")
-        self.assertEqual(d["rewrite"], {"mode": "multi", "max_queries": 3})
+        self.assertIsNone(d["rewrite"])                                     # off since 11/25 (round2 r2_norewrite)
         self.assertEqual(d["rerank"], {"model": "gpt-6-luna", "top_n": 20, "input": "child"})
         self.assertEqual(d["cache"], {"answer": False, "query_embedding": False})
         self.assertIs(jb.RERANK, d["rerank"])
@@ -1416,7 +1416,7 @@ class RewriteTest(unittest.TestCase):
     # ------------------------------------------------------------ config
 
     def test_default_off_and_config_check(self):
-        self.assertEqual(jb.DEFAULTS["rewrite"], {"mode": "multi", "max_queries": 3})   # stage-4 Step 7 default
+        self.assertIsNone(jb.DEFAULTS["rewrite"])   # off since 11/25 (round2 r2_norewrite); multi before
         check = self.rw.check_config
         self.assertEqual(check(None), [])
         self.assertEqual(check({"mode": "expand", "max_queries": 3}), [])

@@ -101,6 +101,31 @@ JUDGE_SCHEMA = ("answer_verdict", {
     "required": ["verdict", "reason"],
     "additionalProperties": False,
 })
+# Item judge (compound Step 1, opt-in with --item-judge): questions that carry `items` (compound_eval.jsonl)
+# get one call that returns the overall verdict (same criteria as JUDGE_PROMPT) plus one verdict per item.
+# Questions without items keep JUDGE_PROMPT; without the flag nothing changes.
+ITEM_JUDGE_PROMPT_VERSION = "j3i"
+ITEM_JUDGE_PROMPT = JUDGE_PROMPT.rsplit("출력:", 1)[0] + (
+    "[항목]은 질문이 묻는 하위 항목과 항목별 참조 답입니다. 전체 판정과 별도로 항목마다 판정하세요.\n"
+    "- answered: 그 항목의 답이 시스템 답변에 들어 있고 항목 참조 답과 일치함(표현 차이·부가 조건 누락은 감점하지 않음).\n"
+    "- wrong: 그 항목에 답했지만 값·메뉴·사실이 틀리거나 다른 모델·항목의 값을 답함.\n"
+    "- missing: 그 항목의 답이 없음('확인되지 않습니다', 언급 없음 포함).\n"
+    "출력: JSON {\"verdict\": \"correct\" | \"partial\" | \"wrong\", \"reason\": 한국어 한 문장, "
+    "\"items\": [{\"index\": 항목 번호(1부터), \"verdict\": \"answered\" | \"wrong\" | \"missing\"}]}"
+)
+ITEM_VERDICTS = ("answered", "wrong", "missing")
+ITEM_JUDGE_SCHEMA = ("answer_item_verdict", {
+    "type": "object",
+    "properties": {"verdict": {"type": "string", "enum": ["correct", "partial", "wrong"]},
+                   "reason": {"type": "string"},
+                   "items": {"type": "array", "items": {
+                       "type": "object",
+                       "properties": {"index": {"type": "integer"},
+                                      "verdict": {"type": "string", "enum": list(ITEM_VERDICTS)}},
+                       "required": ["index", "verdict"], "additionalProperties": False}}},
+    "required": ["verdict", "reason", "items"],
+    "additionalProperties": False,
+})
 
 
 # ---------------------------------------------------------------- helpers
@@ -180,7 +205,9 @@ def load_questions(paths, key_path):
             seen.add(row["id"])
             q = {"id": row["id"], "set": name, "question": row["question"], "type": row.get("type"),
                  "answer_hint": row.get("answer_hint") or "", "answerable": row.get("answerable"),
-                 "gold": parse_gold(row.get("gold")), "key_source": Path(path).name}
+                 "gold": parse_gold(row.get("gold")), "key_source": Path(path).name,
+                 "items": [{"ask": it.get("ask") or "", "hint": it.get("hint") or "", "gold": parse_gold(it.get("gold"))}
+                           for it in row.get("items") or []]}
             parts = [f"{it['ask']} → {it['hint']}" for it in row.get("items") or [] if it.get("hint")]
             if parts:
                 q["answer_hint"] = f"{q['answer_hint']} | 항목: " + " / ".join(parts)
@@ -306,10 +333,11 @@ def run_files(config):
 # ---------------------------------------------------------------- judge
 
 class Judge:
-    def __init__(self):
+    def __init__(self, item_mode=False):
         self.cache = {}
         self.lock = threading.Lock()
         self.stats = Counter()
+        self.item_mode = item_mode          # --item-judge: per-item verdicts for questions with items
         if JUDGE_CACHE.is_file():
             for row in read_jsonl(JUDGE_CACHE):
                 self.cache[row["key"]] = row
@@ -317,6 +345,71 @@ class Judge:
     @staticmethod
     def key(qid, answer, hint):
         return sha(json.dumps([qid, answer, hint, JUDGE_PROMPT_VERSION], ensure_ascii=False), 24)
+
+    @staticmethod
+    def item_key(qid, answer, hint, items):
+        asks = [[it["ask"], it["hint"]] for it in items]
+        return sha(json.dumps([qid, answer, hint, asks, ITEM_JUDGE_PROMPT_VERSION], ensure_ascii=False), 24)
+
+    def items_call(self, q, answer, abstained):
+        """Overall + per-item verdict for a question with items (item_mode). Same rules as __call__ for
+        abstentions; every item of an abstained answer is "missing"."""
+        items = q["items"]
+        decided = self.rule(q, abstained)
+        if decided:
+            self.stats[decided["source"]] += 1
+            if q["answerable"] and abstained:
+                decided["items"] = ["missing"] * len(items)
+            return decided
+        key = self.item_key(q["id"], answer, q["answer_hint"], items)
+        with self.lock:
+            hit = self.cache.get(key)
+        if hit:
+            self.stats["cache"] += 1
+            return {"verdict": hit["verdict"], "reason": hit["reason"], "items": hit["items"], "source": "cache"}
+        from pipelines.jb import generate as gen
+
+        listing = "\n".join(f"({n}) {it['ask']} → 참조: {it['hint']}" for n, it in enumerate(items, 1))
+        user = (f"[질문] {q['question']}\n\n[참조 답] {q['answer_hint']}\n\n[항목]\n{listing}\n\n"
+                f"[시스템 답변]\n{answer}")
+        messages = [{"role": "system", "content": ITEM_JUDGE_PROMPT}, {"role": "user", "content": user}]
+        last_error = None
+        for _attempt in range(2):
+            try:
+                result = gen.call(messages, timeout_s=90, max_output_tokens=3000, schema=ITEM_JUDGE_SCHEMA,
+                                  purpose="judge", reasoning_effort="low")
+            except Exception as error:  # noqa: BLE001
+                last_error = f"{type(error).__name__}: {str(error)[:150]}"
+                continue
+            usage = result["usage"] or {}
+            with self.lock:
+                self.stats["llm_calls"] += 1
+                self.stats["input_tokens"] += int(usage.get("input_tokens", 0))
+                self.stats["output_tokens"] += int(usage.get("output_tokens", 0))
+            try:
+                parsed = json.loads(result["text"] or "")
+                verdict, reason = parsed["verdict"], parsed["reason"]
+                if verdict not in SCORE:
+                    raise ValueError(verdict)
+                by_index = {int(x["index"]): x["verdict"] for x in parsed["items"]}
+                per_item = [by_index.get(n) for n in range(1, len(items) + 1)]
+                if any(v not in ITEM_VERDICTS for v in per_item):
+                    raise ValueError(f"item verdicts {per_item}")
+            except (ValueError, KeyError, TypeError) as error:
+                last_error = f"unparsable judge output ({result['status']}): {error}"
+                continue
+            entry = {"key": key, "id": q["id"], "answer_sha": sha(answer or ""),
+                     "judge_prompt": ITEM_JUDGE_PROMPT_VERSION, "verdict": verdict, "reason": reason,
+                     "items": per_item, "usage": usage, "ts": datetime.now().isoformat(timespec="seconds")}
+            with self.lock:
+                self.cache[key] = entry
+                JUDGE_CACHE.parent.mkdir(parents=True, exist_ok=True)
+                with JUDGE_CACHE.open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                self.stats["llm"] += 1
+            return {"verdict": verdict, "reason": reason, "items": per_item, "source": "llm"}
+        self.stats["error"] += 1
+        return {"verdict": None, "reason": f"judge failed: {last_error}", "items": None, "source": "error"}
 
     def rule(self, q, abstained):
         """Verdict decided without the LLM, or None."""
@@ -331,6 +424,8 @@ class Judge:
         return None
 
     def __call__(self, q, answer, abstained):
+        if self.item_mode and q.get("items"):
+            return self.items_call(q, answer, abstained)
         decided = self.rule(q, abstained)
         if decided:
             self.stats[decided["source"]] += 1
@@ -399,6 +494,8 @@ def judge_runs(config, questions_by_id, judge, workers):
         for row, verdict in zip(rows, judge_many(judge, items, workers)):
             row.update(verdict=verdict["verdict"], verdict_reason=verdict["reason"], verdict_source=verdict["source"],
                        judge_prompt=JUDGE_PROMPT_VERSION)
+            if "items" in verdict:      # --item-judge on a question with items
+                row.update(item_verdicts=verdict["items"], judge_prompt=ITEM_JUDGE_PROMPT_VERSION)
         write_jsonl(path, rows)
 
 
@@ -627,6 +724,8 @@ def main(argv=None):
     parser.add_argument("--compare", nargs=2, metavar=("A", "B"), help="per-question verdict changes A -> B")
     parser.add_argument("--agreement", action="store_true", help="auto vs human verdicts on stored day-1 answers")
     parser.add_argument("--judge-workers", type=int, default=4)
+    parser.add_argument("--item-judge", action="store_true", help="questions with `items` (compound_eval.jsonl): "
+                        "one judge call with per-item verdicts (prompt j3i), stored as item_verdicts")
     args = parser.parse_args(argv)
 
     questions = load_questions(args.sets, args.key)
@@ -634,7 +733,7 @@ def main(argv=None):
     unknown = [q["id"] for q in questions if q["answerable"] is None]
     if unknown:
         print(f"stage4_eval: warning: answerable unknown for {len(unknown)} questions: {unknown[:5]}", file=sys.stderr)
-    judge = Judge()
+    judge = Judge(item_mode=args.item_judge)
 
     if args.agreement:
         text, _results = agreement(questions_by_id, judge, args.judge_workers)

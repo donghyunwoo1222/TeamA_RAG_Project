@@ -150,7 +150,11 @@ DEFAULTS = {
     # Default multi since stage-4 Step 7 (expand: 88.3 with 12 flipping questions, not adopted).
     # {"mode": "decompose"} (compound Step 2): the same call returns sub-question parts ({ask, query, models},
     # up to 3), logged as rewrite.n_parts / parts / dropped; the search is not changed yet (whole question).
-    "rewrite": {"mode": "multi", "max_queries": 3},
+    # Off since 11/25 (round2-pre-20261125, 60 questions, stage4_eval r2_base vs r2_norewrite): Answer 0.942
+    # both, Evidence@5 0.852 -> 0.889 (R2-P18 and R2-E20: the fused rewritten queries pushed the gold page
+    # down), estimate 91.5 -> 92.6, P95 9.96 s -> 5.88 s, -474 input tokens per question. One run each; the
+    # previous {"mode": "multi", "max_queries": 3} default came from a set with more everyday wording.
+    "rewrite": None,
     # LLM call log (pipelines/jb/llm_log.py): True writes every gpt-6-luna call of an answer() call (messages,
     # raw response, SDK usage) to data/.logs/jb/llm-YYYYMMDD.jsonl, linked by retrieval.jsonl log_id. Off by
     # default (large lines, question text); JB_LLM_LOG=on also turns it on. Read per answer() call; excluded
