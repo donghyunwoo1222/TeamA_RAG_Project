@@ -89,6 +89,30 @@ PROMPT_RULE5_CITE = (
 RULE5 = re.compile(r"^5\. .*$", re.M)
 
 
+# Compound Step 4 (artifacts/compound_retrieval.md): when the decompose call split the question into 2+ parts,
+# the user message starts with PARTS_LABEL "(1) ... (2) ..." and this rule is appended as the last numbered
+# rule of the system prompt (any PROMPT_VERSION; the version string is not changed).
+PARTS_LABEL = "[답할 항목]"
+PROMPT_RULE_COMPOUND = (
+    "[답할 항목]의 각 항목에 순서대로 답하세요. 어떤 항목의 근거가 없으면 그 항목만 '설명서에서 확인되지 "
+    "않습니다'라고 쓰고 다른 항목은 답하세요. 모든 항목의 근거가 없을 때만 [NO_ANSWER]를 출력하세요."
+)
+
+
+def parts_header(asks):
+    """'[답할 항목] (1) A (2) B' for 2+ asks; '' otherwise (one-part questions keep the plain prompt)."""
+    asks = [" ".join(str(a).split()) for a in asks or () if str(a or "").strip()]
+    if len(asks) < 2:
+        return ""
+    return PARTS_LABEL + " " + " ".join(f"({n}) {a}" for n, a in enumerate(asks, 1))
+
+
+def compound_prompt(system):
+    """`system` plus PROMPT_RULE_COMPOUND as the next numbered rule."""
+    count = len(re.findall(r"^\d+\. ", system, re.M))
+    return f"{system}\n{count + 1}. {PROMPT_RULE_COMPOUND}"
+
+
 def answer_prompt(base, version="v1", cite=False):
     """System prompt for the answer call: `base` for v1, base + numbered PROMPT_RULES_V2 for v2,
     for v3 the v2 prompt with rule 3 replaced by PROMPT_RULE3_V3, and for v4 the v3 prompt plus
