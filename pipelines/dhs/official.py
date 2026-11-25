@@ -5,7 +5,7 @@ from functools import lru_cache
 
 from .claim_evidence import MARGIN_LABEL, TONER_STOP_ASK, selected_citations, toner_status_task
 from .settings import get_setting
-from .setup_guide import qsg_limited_answer
+from .setup_guide import ink_tank_cap_answer, qsg_limited_answer
 
 
 GENERATION_MODEL = "gpt-6-luna"
@@ -355,6 +355,9 @@ def request_answer(client, request, schema, instructions):
 
 def validate_answer(output, question, context, draft, grounding, *, explicit_model_limit=False,
                     original_question=None):
+    if cap := ink_tank_cap_answer(question, context.values()):
+        record_evaluation_event("ink_tank_cap_unverified" if cap["abstained"] else "ink_tank_cap_verified")
+        return {**cap, "retrieved_chunk_ids": list(context)}
     answer = output["answer"].strip()
     direct = None
     if grounding is not None and answer and not output["abstained"]:
