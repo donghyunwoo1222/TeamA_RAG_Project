@@ -5,6 +5,7 @@ data/의 PDF 4개를 pymupdf로 읽어 쪽마다 신호를 뽑고, 공개·비�
 출력 (eval/expected/ 아래):
   page_signals.jsonl  쪽마다 {document_id, pdf_page, title, models, signals{...}}
   used_pages.json     공개·비공개 질문이 쓴 (문서, 쪽, 모델, 출처 id) 목록
+  day3_signals.jsonl  쪽마다 Day-3 신호(표 머리글·수치·유사 모델·그림) 캐시 — build_pool_day3.py가 읽음
   (설명서 원문은 파일로 남기지 않음 — build_pool.py가 PDF를 직접 다시 읽음)
 
 실행: .venv/Scripts/python.exe eval/expected/pool_scan.py
@@ -236,6 +237,42 @@ def day3_signals(doc_id: str) -> list[dict]:
     return out
 
 
+# ---------------- Day-3 신호 캐시 ----------------
+# day3_signals()는 모든 쪽에 find_tables()·get_images()를 돌려 느림 → 한 번 뽑아 파일로 저장해 두고 재사용.
+# 첫 줄은 {"_meta": ...}: PDF 크기·수정 시각과 이 파일(pool_scan.py)의 해시. 하나라도 다르면 다시 만듦.
+DAY3_CACHE = OUT / "day3_signals.jsonl"
+
+
+def _day3_fingerprint() -> dict:
+    import hashlib
+    pdfs = {}
+    for doc in DOCS:
+        st = (DATA / f"{doc}.pdf").stat()
+        pdfs[doc] = [st.st_size, st.st_mtime_ns]
+    return {"pool_scan_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), "pdfs": pdfs}
+
+
+def write_day3_signals() -> list[dict]:
+    rows = [r for doc in DOCS for r in day3_signals(doc)]
+    with open(DAY3_CACHE, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"_meta": _day3_fingerprint()}, ensure_ascii=False) + "\n")
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    return rows
+
+
+def load_day3_signals(rebuild: bool = False) -> list[dict]:
+    """day3_signals.jsonl을 읽음. 없거나 PDF·pool_scan.py가 바뀌었으면 PDF를 다시 읽어 새로 만듦."""
+    if not rebuild and DAY3_CACHE.exists():
+        lines = [l for l in DAY3_CACHE.read_text(encoding="utf-8").splitlines() if l.strip()]
+        if lines and json.loads(lines[0]).get("_meta") == _day3_fingerprint():
+            return [json.loads(l) for l in lines[1:]]
+        print(f"{DAY3_CACHE.name}: PDF나 pool_scan.py가 바뀌어 다시 만듭니다 (몇 분 걸림)", flush=True)
+    else:
+        print(f"{DAY3_CACHE.name}: 새로 만듭니다 (몇 분 걸림)", flush=True)
+    return write_day3_signals()
+
+
 # ---------------- 이미 쓴 쪽 수집 ----------------
 EVAL = ROOT / "eval"
 
@@ -347,6 +384,7 @@ def main() -> None:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
     (OUT / "used_pages.json").write_text(json.dumps(used, ensure_ascii=False, indent=1), encoding="utf-8")
+    load_day3_signals()  # 캐시가 없거나 오래됐을 때만 다시 만듦
 
     # 요약 출력
     for doc in DOCS:
