@@ -144,6 +144,8 @@ DEFAULTS = {
     # search's rrf_top1, whose scale the threshold was set on). The call's tokens are added to usage; a
     # failed / timed-out call searches the original question. Read at call time. artifacts/stage4_rewrite.md.
     # Default multi since stage-4 Step 7 (expand: 88.3 with 12 flipping questions, not adopted).
+    # {"mode": "decompose"} (compound Step 2): the same call returns sub-question parts ({ask, query, models},
+    # up to 3), logged as rewrite.n_parts / parts / dropped; the search is not changed yet (whole question).
     "rewrite": {"mode": "multi", "max_queries": 3},
 }
 EVIDENCE_ORDERS = ("retrieval", "cited_first")
@@ -569,6 +571,10 @@ def run_search(question, request_id=None):
         record["rewrite"] = {"mode": config["mode"], "max_queries": config.get("max_queries", 3),
                              **{k: info[k] for k in ("ok", "queries", "dropped", "seconds", "tokens", "error")},
                              "used": False, "search_queries": [question]}
+        if config["mode"] == "decompose":   # compound Step 2: parts are logged only; the search is unchanged
+            parts = info.get("parts") or []
+            record["rewrite"].update(n_parts=len(parts), parts=[
+                {k: p.get(k) for k in ("ask", "query", "models")} for p in parts])
         record["timings_ms"]["rewrite"] = round(info["seconds"] * 1000, 3)
     detail = {}
     if vector is not None and index.retriever == "vector":

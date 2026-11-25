@@ -1378,6 +1378,125 @@ class RewriteTest(unittest.TestCase):
         self.assertEqual((out["ok"], out["queries"]), (False, []))
         self.assertIn("TimeoutError", out["error"])
 
+    # ------------------------------------------------------------ decompose (compound Step 2)
+
+    TWO = "DCP-T730DW와 MFC-T930DW에서 와이파이 켜기/끄기 메뉴는 각각?"
+
+    def parts_json(self, *parts):
+        return json.dumps({"parts": [{"ask": a, "query": q, "models": m} for a, q, m in parts]},
+                          ensure_ascii=False)
+
+    def test_decompose_config_and_prompt(self):
+        self.assertIn("decompose", self.rw.MODES)
+        self.assertEqual(self.rw.check_config({"mode": "decompose"}), [])
+        self.assertEqual(self.rw.wanted("decompose"), 3)
+        system = self.rw.messages_for(self.TWO, 3, "decompose")[0]["content"]
+        for term in ("자동 전원 끄기", "지연 팩스", "활성화", "최대 3개"):
+            self.assertIn(term, system)
+        self.assertEqual(self.rw.messages_for(self.QUESTION, 1)[0]["content"], self.rw.PROMPT.format(n=1))
+
+    def test_decompose_ok_two_models(self):
+        text = self.parts_json(("DCP-T730DW 와이파이 켜기/끄기", "DCP-T730DW WLAN 활성화 설정/해제", ["DCP-T730DW"]),
+                               ("MFC-T930DW 와이파이 켜기/끄기", "WLAN 활성화 설정 해제", ["mfc-t930dw"]))
+        with self.fake_call(text):
+            out = self.rw.rewrite(self.TWO, "decompose")
+        self.assertEqual((out["ok"], out["queries"], out["dropped"], out["error"]), (True, [], [], None))
+        self.assertEqual(out["parts"], [
+            {"ask": "DCP-T730DW 와이파이 켜기/끄기", "query": "DCP-T730DW WLAN 활성화 설정/해제", "models": ["DCP-T730DW"]},
+            {"ask": "MFC-T930DW 와이파이 켜기/끄기", "query": "MFC-T930DW WLAN 활성화 설정 해제",   # code put in front
+             "models": ["MFC-T930DW"]}])                                                        # canonical code
+        self.assertEqual(out["tokens"], {"input_tokens": 400, "output_tokens": 60})
+        messages, options = self.calls[0]
+        self.assertEqual(len(self.calls), 1)                                   # one call, no extra
+        self.assertEqual((options["schema"][0], options["reasoning_effort"]), ("sub_questions", "low"))
+        self.assertLessEqual(options["timeout_s"], 5)
+
+    def test_decompose_single_part_without_models_gets_question_models(self):
+        with self.fake_call(self.parts_json(("종이 몇 장", "사양 용지 용량 최대 매수", []))):
+            out = self.rw.rewrite(self.QUESTION, "decompose")
+        self.assertEqual(out["parts"], [{"ask": "종이 몇 장", "query": "DCP-T730DW 사양 용지 용량 최대 매수",
+                                         "models": []}])
+
+    def test_decompose_zero_parts_is_a_failure(self):
+        with self.fake_call('{"parts": []}'):
+            out = self.rw.rewrite(self.QUESTION, "decompose")
+        self.assertEqual((out["ok"], out["parts"], out["error"]), (False, [], "no usable part"))
+        self.assertEqual(out["tokens"]["input_tokens"], 400)
+
+    def test_decompose_keeps_at_most_three_parts(self):
+        parts = [(f"항목 {i}", f"DCP-T730DW 질의 {i}", ["DCP-T730DW"]) for i in range(1, 6)]
+        with self.fake_call(self.parts_json(*parts)):
+            out = self.rw.rewrite(self.QUESTION, "decompose")
+        self.assertEqual([p["query"] for p in out["parts"]], ["DCP-T730DW 질의 1", "DCP-T730DW 질의 2",
+                                                              "DCP-T730DW 질의 3"])
+        self.assertEqual([(d["part"], d["reason"]) for d in out["dropped"]], [(4, "over_limit"), (5, "over_limit")])
+
+    def test_decompose_unknown_model_codes(self):
+        text = self.parts_json(("가", "DCP-T730DW 용지 용량", ["DCP-T730DW", "DCP-T830DW", "MFC-X9999"]),
+                               ("나", "DCP-T830DW 용지 용량", ["DCP-T830DW"]),           # query names a new model
+                               ("다", "용지 넣기", ["MFC-X9999"]))                       # only an unknown code
+        with self.fake_call(text):
+            out = self.rw.rewrite(self.QUESTION, "decompose")
+        self.assertEqual(out["parts"], [{"ask": "가", "query": "DCP-T730DW 용지 용량", "models": ["DCP-T730DW"]},
+                                        {"ask": "다", "query": "DCP-T730DW 용지 넣기", "models": []}])
+        self.assertEqual([(d["part"], d["reason"], d["codes"]) for d in out["dropped"]], [
+            (1, "new_model_code", ["DCP-T830DW", "MFC-X9999"]), (2, "new_model_code", ["DCP-T830DW"]),
+            (3, "new_model_code", ["MFC-X9999"])])
+
+    def test_decompose_empty_query_and_duplicates(self):
+        text = self.parts_json(("가", "  ", ["DCP-T730DW"]), ("", "DCP-T730DW 용지 용량", []),
+                               ("다", "DCP-T730DW 용지  용량", []))
+        with self.fake_call(text):
+            out = self.rw.rewrite(self.QUESTION, "decompose")
+        self.assertEqual(out["parts"], [{"ask": "DCP-T730DW 용지 용량", "query": "DCP-T730DW 용지 용량",
+                                         "models": []}])                      # empty ask -> the query
+        self.assertEqual([(d["part"], d["reason"]) for d in out["dropped"]], [(1, "empty_query"), (3, "duplicate")])
+        with self.fake_call(self.parts_json(("가", "", []))):
+            out = self.rw.rewrite(self.QUESTION, "decompose")
+        self.assertEqual((out["ok"], out["parts"]), (False, []))
+
+    def test_decompose_malformed_output_and_failures(self):
+        from pipelines.jb import generate as gen
+
+        cases = [{"text": "not json"}, {"text": '{"queries": ["DCP-T730DW 용지"]}'}, {"text": '{"parts": "x"}'},
+                 {"text": '{"parts": [{"ask": "가"}]}'}, {"text": '{"parts": [{"ask": "가", "query": "q", "models": "A"}]}'},
+                 {"status": "incomplete", "text": ""}, {"error": RuntimeError("network")},
+                 {"error": gen.IncompleteOutput("cut", {"input_tokens": 410, "output_tokens": 900})}]
+        for i, kwargs in enumerate(cases):
+            with self.subTest(i), self.fake_call(**kwargs):
+                out = self.rw.rewrite(self.QUESTION, "decompose")
+                self.assertEqual((out["ok"], out["parts"], out["queries"]), (False, [], []))
+                self.assertTrue(out["error"])
+
+    def test_decompose_timeout_returns_empty_parts(self):
+        with self.fake_call(self.parts_json(("가", "DCP-T730DW 용지", [])), sleep=1.0):
+            started = time.perf_counter()
+            out = self.rw.rewrite(self.QUESTION, "decompose", timeout_s=0.1)
+        self.assertLess(time.perf_counter() - started, 0.9)
+        self.assertEqual((out["ok"], out["parts"]), (False, []))
+        self.assertIn("TimeoutError", out["error"])
+
+    def test_expand_and_multi_return_no_parts(self):
+        with self.fake_call():
+            out = self.rw.rewrite(self.QUESTION, "expand")
+        self.assertEqual((out["parts"], self.calls[0][1]["schema"][0]), ([], "search_queries"))
+        self.assertEqual(self.calls[0][1]["max_output_tokens"], self.rw.MAX_OUTPUT_TOKENS)
+
+    def test_decompose_search_is_unchanged_and_parts_are_logged(self):
+        original = [(0, 0.03), (1, 0.02)]
+        parts = [{"ask": "가", "query": "DCP-T730DW 사양 용지 용량", "models": ["DCP-T730DW"]}]
+        out = {**self.rewritten([]), "parts": parts, "dropped": [{"part": 2, "reason": "over_limit"}]}
+        result, searched = self.run_search({"mode": "decompose"}, out, {self.QUESTION: original})
+        self.assertEqual([t for t, _ in searched], [self.QUESTION])
+        self.assertEqual(result["ranked"], original)
+        log = result["record"]["rewrite"]
+        self.assertEqual((log["mode"], log["n_parts"], log["parts"], log["used"]), ("decompose", 1, parts, False))
+        self.assertEqual(log["dropped"], [{"part": 2, "reason": "over_limit"}])
+        self.assertEqual(log["tokens"], {"input_tokens": 400, "output_tokens": 60})
+        result, _ = self.run_search({"mode": "multi", "max_queries": 3}, self.rewritten([]),
+                                    {self.QUESTION: original})
+        self.assertNotIn("parts", result["record"]["rewrite"])              # multi log unchanged
+
     # ------------------------------------------------------------ search path
 
     def search_index(self):
