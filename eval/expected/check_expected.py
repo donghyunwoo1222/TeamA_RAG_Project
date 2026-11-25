@@ -1,7 +1,9 @@
 """Step 5: validate and merge the three expected-question drafts."""
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import re
 import sys
 from collections import Counter
@@ -44,6 +46,11 @@ def load(path: Path) -> list[dict]:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", type=Path, default=Path(os.getenv("DH_DATA_DIR", ROOT / "data")))
+    parser.add_argument("--output", type=Path, default=OUT / "expected-100-restored.jsonl")
+    parser.add_argument("--errors", type=Path, default=OUT / "check-errors-restored.md")
+    args = parser.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     paths = [OUT / "draft_a.jsonl", OUT / "draft_b.jsonl", OUT / "draft_c.jsonl"]
@@ -56,7 +63,7 @@ def main() -> None:
 
     def page_text(doc_id: str, page: int) -> str:
         if doc_id not in pdf_cache:
-            with fitz.open(ROOT / "data" / f"{doc_id}.pdf") as pdf:
+            with fitz.open(args.data / f"{doc_id}.pdf") as pdf:
                 pdf_cache[doc_id] = [norm(pdf[i].get_text()) for i in range(pdf.page_count)]
         if page < 1 or page > len(pdf_cache[doc_id]):
             return ""
@@ -86,7 +93,7 @@ def main() -> None:
                 seen_questions.add(q)
             if row.get("structure") not in STRUCTURES:
                 errors.append(f"{rid}: invalid structure {row.get('structure')!r}")
-            if row.get("evidence_form") not in {"table_cell", "table_row", "footnote", "page_split", "figure", "body"}:
+            if row.get("evidence_form") not in {"table_cell", "table_row", "footnote", "page_split", "multi_page", "figure", "body"}:
                 errors.append(f"{rid}: invalid evidence_form {row.get('evidence_form')!r}")
             models = row.get("models")
             if not isinstance(models, list) or not models:
@@ -155,11 +162,21 @@ def main() -> None:
     if summary_errors:
         errors.extend("distribution: " + x for x in summary_errors)
 
+    baseline = load(OUT / "expected-100.jsonl")
+    previous_ids = {row["draft_id"]: row["id"] for row in baseline}
+    last_id = max(int(row["id"].split("-")[1]) for row in baseline)
     merged = []
-    for i, row in enumerate(valid, 1):
-        merged.append({"id": f"EXP-{i:03d}", "draft_id": row["id"], **{k: v for k, v in row.items() if k != "id"}})
-    (OUT / "expected-100.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in merged), encoding="utf-8")
-    (OUT / "check-errors.md").write_text("# 예상 질문 검증 오류\n\n" +
+    for row in valid:
+        draft_id = row["id"]
+        case_id = previous_ids.get(draft_id)
+        if case_id is None:
+            last_id += 1
+            case_id = f"EXP-{last_id:03d}"
+        merged.append({**row, "id": case_id, "draft_id": draft_id})
+    merged.sort(key=lambda row: row["id"])
+    if len(valid) == 100:
+        args.output.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in merged), encoding="utf-8")
+    args.errors.write_text("# 예상 질문 검증 오류\n\n" +
         ("\n".join(f"- {e}" for e in errors) if errors else "- 오류 없음") +
         f"\n\n유효 문항: {len(valid)} / 합계 초안: {sum(len(r) for _, r in drafts)}\n", encoding="utf-8")
     print(f"drafts={sum(len(r) for _, r in drafts)} valid={len(valid)} errors={len(errors)}")
@@ -168,6 +185,8 @@ def main() -> None:
     if errors:
         print("오류 목록:")
         print("\n".join(errors))
+        if len(valid) != 100:
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

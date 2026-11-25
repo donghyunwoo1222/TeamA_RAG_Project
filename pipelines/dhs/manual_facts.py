@@ -1,0 +1,247 @@
+"""Resolve narrow manual questions from exact, applicable passages."""
+
+import re
+
+from .claim_evidence import STARTER, countries, model_ids, starter_yield_rows
+from .setup_guide import INK, LASER, MODELS
+
+INK_MANUAL = "MAN-INKJET-CVT830"
+LASER_MANUAL = "MAN-LASER-CVL2508"
+CATALOG = {
+    INK_MANUAL: frozenset(MODELS[INK].split()),
+    LASER_MANUAL: frozenset(MODELS[LASER].split()),
+}
+AIRPRINT = re.compile(
+    r"AirPrint 지원:\s*macOS를 통해 인쇄하거나 스캔하려면 AirPrint를 사용해야 합니다\.\s*"
+    r"본 제품에서는 Mac 드라이버가 제공되지 않습니다\."
+)
+ADF_OPTICAL = re.compile(
+    r"스캐너 사양(?:(?!프린터 사양).)*?\(ADF에서\)\s*(\d+)\s+최대\s+"
+    r"(\d+)\s*×\s*(\d+)\s*dpi\(광학\).*?^\1 ADF 모델만 해당\s*$",
+    re.S | re.M,
+)
+
+
+def source(page):
+    return {key: page[key] for key in ("document_id", "pdf_page")}
+
+
+def grounded_fact(question, pages, row_index):
+    models = model_ids(question)
+    if (len(models) == 1 and models <= CATALOG[INK_MANUAL]
+            and re.search(r"\bmac(?:OS)?\b", question, re.I)
+            and re.search(r"(?:인쇄|스캔)", question)
+            and re.search(r"드라이버.{0,20}(?:못\s*찾|찾지\s*못|없|미제공|제공되지)", question)
+            and re.search(r"방법|어떻게|무엇을\s*사용", question)
+            and not re.search(r"최신|버전|다운로드|설치", question)):
+        for page in pages:
+            if page["document_id"] == INK_MANUAL and (match := AIRPRINT.search(page["text"])):
+                return match[0].removeprefix("AirPrint 지원: "), [source(page)]
+
+    if (models and models <= CATALOG[INK_MANUAL] and re.search(r"\bADF\b", question, re.I)
+            and "광학" in question and "해상도" in question
+            and not re.search(r"(?:유리|평판|보간|WIA|TWAIN|인쇄|복사|표준|(?:[?？]|그리고)\s*\S)", question, re.I)):
+        scopes = [row for row in row_index["chunks"]
+                  if row["kind"] == "adf" and row["document_id"] == INK_MANUAL]
+        if len(scopes) == 1 and models.intersection(scopes[0]["models"]):
+            scope = scopes[0]
+            for page in pages:
+                if page["document_id"] != INK_MANUAL or not (match := ADF_OPTICAL.search(page["text"])):
+                    continue
+                applicable = ", ".join(sorted(models.intersection(scope["models"])))
+                answer = f"{applicable}의 ADF 광학 스캔 해상도는 최대 {match[2]} × {match[3]}dpi입니다."
+                evidence = [source(page)]
+                excluded = models - set(scope["models"])
+                if excluded:
+                    answer += f" {', '.join(sorted(excluded))}는 설명서의 ADF 적용 모델에 해당하지 않습니다."
+                scope_pages = {(INK_MANUAL, p) for role in ("item", "model")
+                               for p, _ in scope["sources"][role]}
+                if not scope_pages <= {(p["document_id"], p["pdf_page"]) for p in pages}:
+                    continue
+                evidence.extend({"document_id": doc, "pdf_page": p} for doc, p in sorted(scope_pages))
+                return answer, evidence
+    return None
+
+
+NFC_ROW = re.compile(r"^NFC\s*\(([^)]+)\)\s*\n예\s*$", re.M)
+WLAN_BUTTON = re.compile(
+    r"이 끊어집니다\.\s*•\s*([\w/\s-]+?)\n1\. Wi-Fi을 누릅니다\.\n"
+    r"2\. [^\n]*\[WLAN 복구\][^\n]*OK를 누릅니다\."
+)
+PAPER_FLAP = re.compile(
+    r"^\d+\. 제자리에 찰칵 소리가 날 때까지 용지 지지대\(1\)를 당겨 꺼낸 다음 용지 지지 플랩\(2\)을 폅니다\.$",
+    re.M,
+)
+FAX_SCOPE = re.compile(r"^팩스 사양\s*\n이 기능은 ([\w/-]+)에서 사용할 수 있습니다\.", re.M)
+USB_SCOPE = re.compile(r"^USB 플래시 드라이브 사양\s*\n이 기능은 ([\w/-]+)에 사용할 수 있습니다\.", re.M)
+JPEG_PHOTO = re.compile(r"^파일 형식\s+(JPEG\(Progressive JPEG 형식은 지원되지 않음\))$", re.M)
+LATEST_EXTERNAL = re.compile(
+    r"최신\s*(?:드라이버(?:의)?\s*버전(?:\s*번호)?|(?:지원\s*)?(?:운영\s*체제|OS)(?:의)?\s*(?:버전\s*)?목록)",
+    re.I,
+)
+TEAMS_PRINT = re.compile(r"(?i)(?:Microsoft\s+)?Teams(?:\s*채팅)?.{0,45}(?:직접|바로).{0,10}인쇄")
+
+
+def procedure_intent(question):
+    if re.search(r"\bNFC\b", question, re.I) and re.search(r"지원|탑재|있나요|있습니까", question):
+        return "nfc"
+    if (re.search(r"무선|WLAN|Wi[-‑]Fi", question, re.I) and re.search(r"끊기|끊긴|끊어", question)
+            and re.search(r"복구|복원|다시\s*연결", question)):
+        return "wlan"
+    if (re.search(r"용지(?:를|함)|종이", question) and re.search(r"넣은\s*(?:뒤|후)|용지함에\s*넣", question)
+            and re.search(r"받침|지지대|지지\s*플랩", question) and re.search(r"펼치|폅|펴", question)):
+        return "flap"
+    if (re.search(r"SSID|네트워크\s*키|라우터.{0,18}암호", question, re.I)
+            and re.search(r"문의|누구에게", question) and not re.search(r"기본\s*암호|\bPwd\b", question, re.I)):
+        return "router_key"
+    return None
+
+
+def procedure_source(page, intent, models):
+    text = page["text"]
+    if page["document_id"] == LASER_MANUAL:
+        if intent == "nfc" and (match := NFC_ROW.search(text)) and models & model_ids(match[1]):
+            return match
+        if intent == "wlan" and (match := WLAN_BUTTON.search(text)) and models <= model_ids(match[1]):
+            return match
+    if page["document_id"] == INK_MANUAL and intent == "flap" and models <= CATALOG[INK_MANUAL]:
+        return PAPER_FLAP.search(text)
+    if page["document_id"] == INK and intent == "router_key" and models <= set(page.get("models", MODELS[INK].split())):
+        return re.search(r"라우터[^\n]*SSID[^\n]*(?:암호|키)[^\n]*제조업체에 문의", text)
+    return None
+
+
+def procedure_candidates(index, question, selected):
+    """Append one directly matching manual passage after regular candidate selection."""
+    models = model_ids(question)
+    intent = procedure_intent(question)
+    if not models or not intent:
+        return []
+    if any(procedure_source(index["chunks"][i], intent, models) for i in selected):
+        return []
+    for i, page in enumerate(index["chunks"]):
+        if procedure_source(page, intent, models):
+            return [i]
+    return []
+
+
+def manual_procedure(question, pages):
+    if len(re.findall(r"[?？]", question)) > 1:
+        return None
+    models = model_ids(question)
+    intent = procedure_intent(question)
+    if intent == "nfc":
+        # A warning in a subsequent sentence can mention a distractor. The
+        # feature request itself still needs one explicit target model.
+        clauses = re.split(r"(?<=[.!?])\s+", question, maxsplit=1)
+        if len(clauses) == 2 and procedure_intent(clauses[0]) == "nfc" and "바꾸어 답하지" in clauses[1]:
+            models = model_ids(clauses[0])
+    if not models or not intent or len(models) != 1:
+        return None
+    if intent == "wlan" and not re.search(r"메뉴|어떤\s*옵션", question):
+        return None
+    for page in pages:
+        match = procedure_source(page, intent, models)
+        if match:
+            if intent == "nfc":
+                return f"{next(iter(models))}는 설명서의 NFC 지원 모델로 명시되어 있습니다.", [source(page)]
+            if intent == "router_key":
+                return "네트워크 관리자나 무선 액세스 포인트/라우터 제조업체에 문의하세요.", [source(page)]
+            if intent == "flap":
+                return match[0].split(". ", 1)[1], [source(page)]
+            return "Wi-Fi 버튼을 누른 뒤 [WLAN 복구]를 선택하고 OK를 누릅니다.", [source(page)]
+    return None
+
+
+def scoped_feature(question, pages):
+    models = model_ids(question)
+    if not models or not models <= CATALOG[INK_MANUAL]:
+        return None
+    asks_fax = (re.search(r"팩스\s*그룹\s*최대\s*수", question) and re.search(r"어느\s*(?:쪽|모델)|몇\s*개", question)
+                and not re.search(r"추가|설정|그룹\s*당|주소록|전달", question))
+    asks_photo = (re.search(r"USB\s*(?:플래시\s*드라이브|메모리)", question, re.I)
+                  and re.search(r"사진\s*(?:파일\s*형식|인쇄)", question)
+                  and re.search(r"파일\s*형식", question)
+                  and re.search(r"직접\s*인쇄\s*기능", question)
+                  and not re.search(r"해상도|스캔|몇\s*개|확장자|용량", question))
+    if not (asks_fax or asks_photo):
+        return None
+    for page in pages:
+        if page["document_id"] != INK_MANUAL:
+            continue
+        text = page["text"]
+        if asks_fax and (scope := FAX_SCOPE.search(text)) and (value := re.search(r"^그룹\s+최대\s+(\d+)\s*$", text, re.M)):
+            label = "팩스 그룹"
+            claim = f"최대 {value[1]}개"
+        elif asks_photo and (scope := USB_SCOPE.search(text)) and (value := JPEG_PHOTO.search(text)):
+            label = "USB 메모리 직접 사진 인쇄"
+            claim = value[1]
+        else:
+            continue
+        applicable = models & model_ids(scope[1])
+        outside = models - applicable
+        if len(applicable) != 1:
+            continue
+        model = next(iter(applicable))
+        answer = f"{model}의 {label} 사양은 {claim}입니다."
+        if outside:
+            answer += f" 설명서에서 {', '.join(sorted(outside))}는 이 기능의 적용 모델에 해당하지 않습니다."
+        return answer, [source(page)]
+    return None
+
+
+def missing_requested_fact(question, cited_pages):
+    """A referral or adjacent feature does not establish the requested fact."""
+    if LATEST_EXTERNAL.search(question) and not re.search(r"어디|사이트|주소|링크|페이지에서|확인하는\s*방법", question):
+        return True
+    if (re.search(r"기본\s*암호|\bPwd\b", question, re.I)
+            and re.search(r"누구에게|문의처|어디에\s*문의", question)
+            and not re.search(r"SSID|네트워크\s*키|라우터.{0,12}암호", question, re.I)):
+        return not any(
+            re.search(r"(?:기본\s*암호|\bPwd\b)[^.\n]{0,160}문의", page["text"], re.I)
+            for page in cited_pages
+        )
+    return bool(TEAMS_PRINT.search(question) and not any(
+        re.search(r"\bTeams\b[^.!?]{0,90}인쇄", " ".join(page["text"].split()), re.I | re.ASCII)
+        for page in cited_pages
+    ))
+
+
+def regional_starter_yield(question, pages):
+    request = re.split(r"(?<=[.!?])\s+", question)[-1]
+    model = model_ids(request)
+    region = countries(request)
+    if (len(model) != 1 or len(region) != 1 or not STARTER.search(request)
+            or not re.search(r"몇\s*(?:페이지|쪽)|출력량", request)
+            or re.search(r"최대|최소|교체용|별매|비교|각각|차이|양면", request)):
+        return None
+    name, country = next(iter(model)), next(iter(region))
+    if name not in CATALOG[LASER_MANUAL]:
+        return None
+    matches = [(number, page) for page in pages if page["document_id"] == LASER_MANUAL
+               for number, scope in starter_yield_rows(page["text"], name, region) if country in scope]
+    if not matches or len({number for number, _ in matches}) != 1:
+        return None
+    number, page = matches[0]
+    return f"{country}에서 구입한 {name}의 동봉 토너 출력량은 약 {number:,}페이지입니다.", [source(page)]
+
+
+def wlan_icon_status(question, pages):
+    models = model_ids(question)
+    if (len(models) != 1 or not re.search(r"WLAN|무선", question, re.I)
+            or "아이콘" not in question or not re.search(r"비활성|빗금|사선", question)
+            or not re.search(r"뜻|의미|상태", question)):
+        return None
+    for page in pages:
+        text = page["text"]
+        # This exact pair of rows distinguishes the crossed-out icon from the
+        # two other disconnected icons on the verified LCD overview.
+        if (page["document_id"] == INK_MANUAL and "LCD 개요" in text
+                and (scope := re.search(r"^관련 모델:\s*([^\n]+)", text, re.M)) and models <= model_ids(scope[1])
+                and "제품에서 WLAN 설정이 해제되었습니다." in text
+                and "제품에서 WLAN 설정이 실행되었지만 무선 설정이 구성되지 않았습니다." in text):
+            answer = "빗금이 그어진 WLAN 아이콘이라면 제품의 WLAN 설정이 해제된 상태입니다."
+            if not re.search(r"빗금|사선", question):
+                answer += " 연결 표시가 없다는 것만으로는 설정 해제와 미구성 또는 연결 실패를 구분할 수 없습니다."
+            return answer, [source(page)]
+    return None

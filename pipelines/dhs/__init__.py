@@ -616,6 +616,9 @@ def hybrid_search(question, client, *, items=()):
         pages = supplement_pages(index, question, pages, lexical)
     if items:
         return compound_contexts(index, question, items, pages, official=True), model
+    from .manual_facts import procedure_candidates
+
+    pages.extend(procedure_candidates(index, question, pages))
     pages.extend(received_fax_candidates(index, question, pages))
     pages.extend(forwarded_fax_candidates(index, question, pages))
     return search_context(index, question, pages, official=True), model
@@ -820,6 +823,10 @@ def answer(question):
         if manual_table_mode() == "rows":
             from .manual_rows import generation_grounding
 
+            from .manual_facts import (
+                grounded_fact, manual_procedure, missing_requested_fact, regional_starter_yield,
+                scoped_feature, wlan_icon_status,
+            )
             from .manual_rows import capacity_answer, missing_item, specification_answer, verify_values
 
             grounding = generation_grounding(question, results, read_row_index())
@@ -828,6 +835,17 @@ def answer(question):
                 if phone["abstained"]:
                     record_evaluation_event("setup_guide_phone_scope")
                 return {**result, **phone}
+            cited = {(ref["document_id"], ref["pdf_page"]) for ref in result["evidence"]}
+            if missing_requested_fact(question, [page for page in results
+                                                  if (page["document_id"], page["pdf_page"]) in cited]):
+                record_evaluation_event("requested_fact_not_supported")
+                return {**result, "answer": ABSTENTION, "evidence": [], "abstained": True}
+            if fact := (grounded_fact(question, results, read_row_index())
+                        or regional_starter_yield(question, results) or scoped_feature(question, results)
+                        or wlan_icon_status(question, results) or manual_procedure(question, results)):
+                answer_text, evidence = fact
+                record_evaluation_event("verified_manual_fact")
+                return {**result, "answer": answer_text, "evidence": evidence, "abstained": False}
             if spec := capacity_answer(question, grounding) or specification_answer(question, grounding):
                 return {**result, **spec}
             if missing_item(question, read_row_index()):
