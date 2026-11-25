@@ -1,5 +1,6 @@
 """Resolve narrow manual questions from exact, applicable passages."""
 
+from decimal import Decimal
 import re
 
 from .claim_evidence import STARTER, countries, model_ids, starter_yield_rows
@@ -259,13 +260,96 @@ def adf_loading_answer(question, pages):
     return {"answer": ABSTENTION, "evidence": [], "abstained": True}
 
 
+LEGAL_COPY_COLUMNS = re.compile(r"^팩스[ \t]+\d+[ \t]+복사[ \t]+다이렉트 인\s*쇄\s*\d+\s+프린터$", re.M)
+LEGAL_COPY_ROW = re.compile(
+    r"^Legal\s+[\d.]+\s*[x×]\s*(?P<length>[\d.]+)\s*mm"
+    r"\s+예\s+예\s*(?P<footnote>\d+)\s+-\s+예[ \t]*$", re.M,
+)
+DOCUMENT_SIZE_SECTION = re.compile(r"^문서 크기 사양\n(.*?)(?=^인쇄 용지 사양$|\Z)", re.M | re.S)
+GLASS_LENGTH = re.compile(r"^스캐너 유리 길이 최대 ([\d.]+)\s*mm$", re.M)
+ADF_LENGTH_SECTION = re.compile(r"^ADF 길이 (\d+)\n\(([^()]+)\)\n(.*?)(?=^스캐너 유리 폭)", re.M | re.S)
+
+
+def legal_copy_model(question):
+    models = model_ids(question)
+    if (len(models) == 1 and models <= CATALOG[INK_MANUAL]
+            and re.search(r"\bLegal\b", question, re.I | re.ASCII)
+            and re.search(r"원본|원고", question) and "복사" in question
+            and not re.search(r"Mexico|India|멕시코|인도|축소|양면|비교", question, re.I)):
+        return next(iter(models))
+    return None
+
+
+def legal_copy_row(text):
+    if columns := LEGAL_COPY_COLUMNS.search(text):
+        return LEGAL_COPY_ROW.search(text, columns.end())
+    return None
+
+
+def legal_copy_sources(pages):
+    table = sizes = None
+    for page in pages:
+        if page["document_id"] != INK_MANUAL:
+            continue
+        if table is None and legal_copy_row(page["text"]):
+            table = page
+        if sizes is None and DOCUMENT_SIZE_SECTION.search(page["text"]):
+            sizes = page
+        if table and sizes:
+            break
+    return table, sizes
+
+
+def legal_copy_answer(question, pages):
+    from . import MODEL_GROUP
+    from .official import ABSTENTION
+
+    model = legal_copy_model(question)
+    if model is None:
+        return None
+    withheld = {"answer": ABSTENTION, "evidence": [], "abstained": True}
+    table, sizes = legal_copy_sources(pages)
+    if not table or not sizes:
+        return withheld
+    row = legal_copy_row(table["text"])
+    scope = re.search(rf"^{row['footnote']} {MODEL_GROUP.pattern}만 해당$", table["text"], re.M)
+    specs = DOCUMENT_SIZE_SECTION.search(sizes["text"])[1]
+    glass = GLASS_LENGTH.search(specs)
+    adf = ADF_LENGTH_SECTION.search(specs)
+    if not (scope and glass and adf and Decimal(row["length"]) > Decimal(glass[1])):
+        return withheld
+    copy_models = model_ids(scope[1])
+    adf_models = model_ids(adf[2])
+    if model not in copy_models and model not in adf_models:
+        answer = (f"{model}에서는 일반 Legal 원본 전체를 복사할 수 없습니다. "
+                  f"Legal 복사 항목의 적용 모델 범위에 이 모델이 포함되지 않으며, "
+                  f"원본 길이는 {row['length']} mm이고 스캐너 유리의 최대 길이는 {glass[1]} mm입니다.")
+    elif model in copy_models and model in adf_models:
+        ranges = re.finditer(rf"^• {MODEL_GROUP.pattern}\n([\d.]+) - ([\d.]+)mm$", adf[3], re.M)
+        note = re.search(rf"^{adf[1]} ([\d.]+)mm보다 큰 문서는 한 번에 한 페이지만 급지해야 합니다\.$",
+                         specs, re.M)
+        length = Decimal(row["length"])
+        if (not note or length <= Decimal(note[1])
+                or not any(model in model_ids(entry[1]) and Decimal(entry[2]) <= length <= Decimal(entry[3])
+                           for entry in ranges)):
+            return withheld
+        answer = (f"{model}는 ADF로 Legal 크기 원본을 복사할 수 있습니다. "
+                  f"Legal 원본은 길이가 {row['length']} mm로 {note[1]} mm를 넘으므로 한 번에 한 장씩 급지하세요.")
+    else:
+        return withheld
+    return {"answer": answer, "evidence": [source(table), source(sizes)], "abstained": False}
+
+
 def procedure_candidates(index, question, selected):
     """Append directly matching manual passages after regular candidate selection."""
-    if (model := adf_loading_model(question)) is not None:
+    legal_copy = legal_copy_model(question) is not None
+    adf_model = adf_loading_model(question)
+    if legal_copy or adf_model:
         chunks = index["chunks"]
         existing = set(selected)
         positions = dict.fromkeys([*selected, *range(len(chunks))])
-        sources = adf_loading_sources((chunks[i] for i in positions), model)
+        pages = (chunks[i] for i in positions)
+        sources = legal_copy_sources(pages) if legal_copy else adf_loading_sources(pages, adf_model)
         keys = {(page["document_id"], page["pdf_page"]) for page in sources if page}
         return [i for i in positions if i not in existing
                 and (chunks[i]["document_id"], chunks[i]["pdf_page"]) in keys]
