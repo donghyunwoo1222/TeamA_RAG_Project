@@ -412,12 +412,84 @@ def feed_slot_answer(question, pages, row_index):
     return {"answer": answer, "evidence": evidence, "abstained": False}
 
 
+PAPER_WEIGHT_UNIT = r"g\s*/\s*m[²2](?!\d)"
+PAPER_WEIGHT = re.compile(rf"(?<![\d.,-])(\d+(?:\.\d+)?)\s*{PAPER_WEIGHT_UNIT}", re.I)
+PAPER_WEIGHT_RANGE = rf"(\d+)\s*[-~–]\s*(\d+)\s*{PAPER_WEIGHT_UNIT}"
+STANDARD_WEIGHT_ROW = re.compile(
+    rf"^용지 입력 용지함\n\(표준\)\n용지 무게 {PAPER_WEIGHT_RANGE}(?: (\d+))?$", re.M,
+)
+SLOT_WEIGHT_ROW = re.compile(
+    rf"^수동 급지 슬롯 용지 유형[^\n]*\n(?:(?!용지 출력)[^\n]+\n){{0,12}}?"
+    rf"용지 무게 {PAPER_WEIGHT_RANGE}\n최대 용지 용량 한 번에 한 장씩$", re.M,
+)
+PAPER_WEIGHT_ROUTES = re.compile(r"표준\s*용지함|수동\s*급지\s*슬롯|급지\s*(?:경로|방식|장치)")
+
+
+def paper_weight_request(question):
+    models = model_ids(question)
+    amounts = PAPER_WEIGHT.findall(question)
+    if (len(models) == len(amounts) == 1 and models <= CATALOG[LASER_MANUAL]
+            and PAPER_WEIGHT_ROUTES.search(question) and "용지" in question
+            and not re.search(r"양면|ADF|원본|원고|복사|스캔", question, re.I)):
+        return next(iter(models)), Decimal(amounts[0])
+    return None
+
+
+def paper_weight_sources(pages, model, row_index):
+    # The existing appendix row identifies the models and source pages of the
+    # manual-feed device without borrowing scope from nearby fax or ADF tables.
+    scoped_pages = {number for row in row_index["chunks"]
+                    if row["document_id"] == LASER_MANUAL and row["table"] == "인쇄 용지 사양"
+                    and row["kind"] == "manual_feed_dimensions" and model in row["models"]
+                    for number in row["source_pages"]}
+    return [page for page in pages if page["document_id"] == LASER_MANUAL and page["pdf_page"] in scoped_pages
+            and STANDARD_WEIGHT_ROW.search(page["text"]) and SLOT_WEIGHT_ROW.search(page["text"])]
+
+
+def paper_weight_answer(question, pages, row_index):
+    from .official import ABSTENTION
+
+    request = paper_weight_request(question)
+    if request is None:
+        return None
+    model, weight = request
+    sources = paper_weight_sources(pages, model, row_index)
+    withheld = {"answer": ABSTENTION, "evidence": [], "abstained": True}
+    if len(sources) != 1:
+        return withheld
+    page = sources[0]
+    standard = STANDARD_WEIGHT_ROW.search(page["text"])
+    slot = SLOT_WEIGHT_ROW.search(page["text"])
+    label = f"{weight} g/m²"
+    if Decimal(standard[1]) <= weight <= Decimal(standard[2]):
+        if re.search(r"수동\s*급지\s*슬롯", question) and Decimal(slot[1]) <= weight <= Decimal(slot[2]):
+            answer = f"{model}의 수동 급지 슬롯에 {label} 용지를 한 번에 한 장씩 넣을 수 있습니다."
+        else:
+            answer = f"{model}의 표준 용지함에 {label} 용지를 넣을 수 있습니다."
+            if standard[3]:
+                note = re.search(
+                    rf"^{standard[3]} 용지가 (\d+)\s*{PAPER_WEIGHT_UNIT} 이상인 경우 ([^\n]+)$",
+                    page["text"], re.M,
+                )
+                if not note:
+                    return withheld
+                if weight >= Decimal(note[1]):
+                    answer += f" {note[2]}"
+    elif Decimal(slot[1]) <= weight <= Decimal(slot[2]):
+        answer = f"{model}에서 {label} 용지를 인쇄하려면 수동 급지 슬롯에 한 번에 한 장씩 넣으세요."
+    else:
+        answer = f"{model}의 인쇄 용지 사양에서 {label}는 두 급지 경로의 용지 무게 범위를 벗어납니다."
+    answer += f" 표준 용지함은 {standard[1]}~{standard[2]} g/m², 수동 급지 슬롯은 {slot[1]}~{slot[2]} g/m²입니다."
+    return {"answer": answer, "evidence": [source(page)], "abstained": False}
+
+
 def procedure_candidates(index, question, selected):
     """Append directly matching manual passages after regular candidate selection."""
     legal_copy = legal_copy_model(question) is not None
     adf_model = adf_loading_model(question)
     slot_model = feed_slot_model(question)
-    if legal_copy or adf_model or slot_model:
+    paper_weight = paper_weight_request(question)
+    if legal_copy or adf_model or slot_model or paper_weight:
         chunks = index["chunks"]
         existing = set(selected)
         positions = dict.fromkeys([*selected, *range(len(chunks))])
@@ -430,8 +502,11 @@ def procedure_candidates(index, question, selected):
             from . import manual_table_mode, read_row_index
 
             row_index = read_row_index() if manual_table_mode() == "rows" else {"chunks": []}
-            slot, tray, specs = feed_slot_sources(pages, slot_model, row_index)
-            sources = [*slot, tray, *specs]
+            if paper_weight:
+                sources = paper_weight_sources(pages, paper_weight[0], row_index)
+            else:
+                slot, tray, specs = feed_slot_sources(pages, slot_model, row_index)
+                sources = [*slot, tray, *specs]
         keys = {(page["document_id"], page["pdf_page"]) for page in sources if page}
         return [i for i in positions if i not in existing
                 and (chunks[i]["document_id"], chunks[i]["pdf_page"]) in keys]

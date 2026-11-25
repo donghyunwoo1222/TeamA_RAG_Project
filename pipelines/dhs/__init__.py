@@ -833,7 +833,7 @@ def answer(question):
 
             from .manual_facts import (
                 adf_loading_answer, feed_slot_answer, grounded_fact, legal_copy_answer, manual_procedure,
-                missing_requested_fact, regional_starter_yield, repair_manual_feed_jam, scoped_feature,
+                missing_requested_fact, paper_weight_answer, regional_starter_yield, repair_manual_feed_jam, scoped_feature,
                 wlan_icon_status,
             )
             from .manual_rows import (
@@ -845,6 +845,9 @@ def answer(question):
             row_index = read_row_index()
             grounding = generation_grounding(question, results, row_index)
             result = generate(client, question, results, draft, embedding_model, grounding=grounding)
+            if paper_weight := paper_weight_answer(question, results, row_index):
+                record_evaluation_event("paper_weight_unverified" if paper_weight["abstained"] else "paper_weight_verified")
+                return {**result, **paper_weight}
             if feed_slot := feed_slot_answer(question, results, row_index):
                 record_evaluation_event("feed_slot_scope_unverified" if feed_slot["abstained"] else "feed_slot_scope_verified")
                 return {**result, **feed_slot}
