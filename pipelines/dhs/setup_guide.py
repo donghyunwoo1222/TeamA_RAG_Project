@@ -107,6 +107,49 @@ def phone_scope_answer(question, pages):
     return {"answer": answer, "abstained": False, "evidence": [{"document_id": INK, "pdf_page": 2}]}
 
 
+TANK_CAP = re.compile(r"탱크(?:의)?\s*(?:캡|커버[^?.]{0,35}캡)")
+BOTTLE_CAP = re.compile(r"(?:잉크\s*병|병)(?:의\s*|\s*)(?:캡|뚜껑)")
+BEFORE_FILL = re.compile(
+    r"(?:잉크\s*병(?:을)?\s*(?:처음\s*)?(?:끼우기|꽂기|삽입하기|넣기)"
+    r"|잉크(?:를)?\s*(?:채우기|넣기|주입(?:하기)?|충전(?:하기)?))\s*전"
+)
+AFTER_FILL = re.compile(
+    r"(?:잉크(?:를)?\s*(?:채운|충전(?:한)?|주입(?:한)?)"
+    r"|(?:잉크\s*)?병(?:을)?\s*(?:제거(?:한)?|뺀|빼낸|분리(?:한)?))\s*(?:후|뒤|다음)"
+)
+TANK_CAP_STEPS = {
+    "before": (
+        re.compile(r"캡(?:\(1\))?을\s*(?:빼(?:서)?|제거하고)\s*"
+                   r"커버(?:\(2\))?\s*뒷면\s*안쪽에\s*놓습니다"),
+        "잉크 탱크 캡을 빼서 잉크 탱크 커버 뒷면 안쪽에 놓으세요.",
+    ),
+    "after": (
+        re.compile(r"병을\s*제거합니다\.\s*커버 안쪽에 둔 캡으로 탱크를 밀봉"),
+        "잉크를 채우고 병을 제거한 뒤, 커버 안쪽에 둔 탱크 캡을 다시 씌워 밀봉하세요.",
+    ),
+}
+
+
+def ink_tank_cap_answer(question, pages):
+    models = set(MODEL_NAME.findall(question.upper()))
+    if (len(models) != 1 or not models <= set(MODELS[INK].split())
+            or "잉크" not in question or not TANK_CAP.search(question) or BOTTLE_CAP.search(question)
+            or not re.search(r"어떻게|어디|무엇|뭘", question)):
+        return None
+    before, after = bool(BEFORE_FILL.search(question)), bool(AFTER_FILL.search(question))
+    if not (before or after):
+        return None
+    if before != after:
+        step, answer = TANK_CAP_STEPS["before" if before else "after"]
+        for page in pages:
+            if page["document_id"] == INK and step.search(page["text"]):
+                return {"answer": answer, "evidence": [{"document_id": INK, "pdf_page": page["pdf_page"]}],
+                        "abstained": False}
+    from .official import ABSTENTION
+
+    return {"answer": ABSTENTION, "evidence": [], "abstained": True}
+
+
 NEXT_STEP_DETAIL = re.compile(
     r"(?:다음|그다음|그 단계|넘어간 단계|이동한 단계)[^?？]{0,35}"
     r"(?:무엇|뭘|뭐|어떤|해야|작업|내용|어떻게|하나요)"

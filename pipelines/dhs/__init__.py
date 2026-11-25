@@ -2,7 +2,6 @@ import gzip
 import hashlib
 import json
 import math
-import os
 import re
 import tempfile
 from collections import Counter, defaultdict
@@ -11,6 +10,7 @@ from pathlib import Path
 
 from .compound import identify_items
 from .official import ABSTENTION, EMBEDDING_MODEL, embed, generate, generate_compound, openai_client, record_evaluation_event
+from .settings import get_setting
 from .setup_guide import INK, LASER, PAGE_COUNTS, guide_chunks, include_phone_scope, phone_scope_answer, referenced_step
 
 
@@ -48,14 +48,14 @@ def terms(text):
 
 
 def official_mode():
-    mode = os.getenv("DH_MODE", "auto")
+    mode = get_setting("DH_MODE", "auto")
     if mode not in {"auto", "official", "offline"}:
         raise ValueError("DH_MODE must be auto, official, or offline")
-    return mode == "official" or (mode == "auto" and bool(os.getenv("OPENAI_API_KEY")))
+    return mode == "official" or (mode == "auto" and bool(get_setting("OPENAI_API_KEY")))
 
 
 def qsg_mode():
-    guide_mode = os.getenv("DH_QSG_MODE", "steps")
+    guide_mode = get_setting("DH_QSG_MODE", "steps")
     if guide_mode not in {"steps", "pages", "hybrid"}:
         raise ValueError("DH_QSG_MODE must be steps, pages, or hybrid")
     return guide_mode
@@ -66,13 +66,13 @@ def index_path(data_dir, official=False, mode=None):
     if mode == "hybrid":
         mode = "steps"
     name = f"brother-v2.{mode}{'.official' if official else ''}.json.gz"
-    return Path(os.getenv("DH_DATA_DIR") or data_dir) / ".indexes" / "dhs" / name
+    return Path(get_setting("DH_DATA_DIR") or data_dir) / ".indexes" / "dhs" / name
 
 
 def build_index(data_dir):
     official = official_mode()
     guide_mode = qsg_mode()
-    data_dir = Path(os.getenv("DH_DATA_DIR") or data_dir)
+    data_dir = Path(get_setting("DH_DATA_DIR") or data_dir)
     paths = {doc: data_dir / f"{doc}.pdf" for doc in DOCUMENTS}
     for doc, path in paths.items():
         with path.open("rb") as stream:
@@ -195,7 +195,7 @@ def read_row_index():
 
 
 def manual_table_mode():
-    mode = os.getenv("DH_MANUAL_TABLES", "off")
+    mode = get_setting("DH_MANUAL_TABLES", "off")
     if mode not in {"off", "on", "rows"}:
         raise ValueError("DH_MANUAL_TABLES must be off, on, or rows")
     return mode
@@ -590,9 +590,12 @@ def forwarded_fax_candidates(index, question, pages):
 
 
 def hybrid_search(question, client, *, items=()):
-    supplement_mode = os.getenv("DH_SEARCH_SUPPLEMENT", "off")
+    supplement_mode = get_setting("DH_SEARCH_SUPPLEMENT", "off")
     if supplement_mode not in {"off", "on"}:
         raise ValueError("DH_SEARCH_SUPPLEMENT must be off or on")
+    rewrite_mode = get_setting("DH_LLM_QUERY_REWRITE", "off")
+    if rewrite_mode not in {"off", "on"}:
+        raise ValueError("DH_LLM_QUERY_REWRITE must be off or on")
     index = read_index(official=True)
     vectors = index["vectors"]
     if index["embedding_model"] != EMBEDDING_MODEL or len(vectors) != len(index["chunks"]):
@@ -621,7 +624,12 @@ def hybrid_search(question, client, *, items=()):
     pages.extend(procedure_candidates(index, question, pages))
     pages.extend(received_fax_candidates(index, question, pages))
     pages.extend(forwarded_fax_candidates(index, question, pages))
-    return search_context(index, question, pages, official=True), model
+    context = search_context(index, question, pages, official=True)
+    if rewrite_mode == "on":
+        from .query_rewrite import rewrite_pages
+
+        context.extend(rewrite_pages(index, question, context, client))
+    return context, model
 
 
 def quiet_mode_answer(text, model):
@@ -814,7 +822,7 @@ def answer(question):
             row_index = read_row_index() if manual_table_mode() == "rows" else {"chunks": []}
             requests = [
                 (item, pages, extracted_answer(item, pages),
-                 generation_grounding(item, pages, row_index, include_manual_catalog=True))
+                 generation_grounding(item, pages, row_index, include_manual_catalog=True, original_question=question))
                 for item, (_, pages) in zip(items, contexts, strict=True)
             ]
             return generate_compound(client, question, requests, embedding_model)
@@ -824,13 +832,31 @@ def answer(question):
             from .manual_rows import generation_grounding
 
             from .manual_facts import (
-                grounded_fact, manual_procedure, missing_requested_fact, regional_starter_yield,
-                scoped_feature, wlan_icon_status,
+                adf_loading_answer, feed_slot_answer, grounded_fact, legal_copy_answer, manual_procedure,
+                missing_requested_fact, paper_weight_answer, regional_starter_yield, repair_manual_feed_jam, scoped_feature,
+                wlan_icon_status,
             )
-            from .manual_rows import capacity_answer, missing_item, specification_answer, verify_values
+            from .manual_rows import (
+                address_book_length_answer, capacity_answer, fax_group_menu_and_count_answer,
+                fax_group_table_answer, missing_item,
+                specification_answer, verify_values,
+            )
 
-            grounding = generation_grounding(question, results, read_row_index())
+            row_index = read_row_index()
+            grounding = generation_grounding(question, results, row_index)
             result = generate(client, question, results, draft, embedding_model, grounding=grounding)
+            if paper_weight := paper_weight_answer(question, results, row_index):
+                record_evaluation_event("paper_weight_unverified" if paper_weight["abstained"] else "paper_weight_verified")
+                return {**result, **paper_weight}
+            if feed_slot := feed_slot_answer(question, results, row_index):
+                record_evaluation_event("feed_slot_scope_unverified" if feed_slot["abstained"] else "feed_slot_scope_verified")
+                return {**result, **feed_slot}
+            if legal_copy := legal_copy_answer(question, results):
+                record_evaluation_event("legal_copy_scope_unverified" if legal_copy["abstained"] else "legal_copy_scope_verified")
+                return {**result, **legal_copy}
+            if adf := adf_loading_answer(question, results):
+                record_evaluation_event("adf_loading_scope_unverified" if adf["abstained"] else "adf_loading_scope_verified")
+                return {**result, **adf}
             if phone := phone_scope_answer(question, results):
                 if phone["abstained"]:
                     record_evaluation_event("setup_guide_phone_scope")
@@ -840,18 +866,32 @@ def answer(question):
                                                   if (page["document_id"], page["pdf_page"]) in cited]):
                 record_evaluation_event("requested_fact_not_supported")
                 return {**result, "answer": ABSTENTION, "evidence": [], "abstained": True}
-            if fact := (grounded_fact(question, results, read_row_index())
+            if repair := repair_manual_feed_jam(question, result, results, grounding):
+                answer_text, evidence = repair
+                record_evaluation_event("manual_feed_jam_citation_rechecked")
+                return {**result, "answer": answer_text or ABSTENTION, "evidence": evidence,
+                        "abstained": not evidence}
+            if group_setup := fax_group_menu_and_count_answer(question, results, grounding):
+                record_evaluation_event("fax_group_menu_and_count")
+                return {**result, **group_setup}
+            if group_limit := fax_group_table_answer(question, results, grounding):
+                record_evaluation_event("fax_group_table_missing" if group_limit["abstained"] else "fax_group_table_verified")
+                return {**result, **group_limit}
+            if fact := (grounded_fact(question, results, row_index)
                         or regional_starter_yield(question, results) or scoped_feature(question, results)
                         or wlan_icon_status(question, results) or manual_procedure(question, results)):
                 answer_text, evidence = fact
                 record_evaluation_event("verified_manual_fact")
                 return {**result, "answer": answer_text, "evidence": evidence, "abstained": False}
+            if length := address_book_length_answer(question, results, grounding):
+                record_evaluation_event("address_book_length_missing" if length["abstained"] else "address_book_length_verified")
+                return {**result, **length}
             if spec := capacity_answer(question, grounding) or specification_answer(question, grounding):
                 return {**result, **spec}
-            if missing_item(question, read_row_index()):
+            if missing_item(question, row_index):
                 record_evaluation_event("item_absent")
                 return {**result, "answer": ABSTENTION, "evidence": [], "abstained": True, "verification": "item_absent"}
-            verified = verify_values(result, question, grounding, read_row_index())
+            verified = verify_values(result, question, grounding, row_index)
             if verified.get("verification") == "withheld":
                 record_evaluation_event("numeric_value_withheld")
             return verified
