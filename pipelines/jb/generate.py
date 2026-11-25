@@ -169,16 +169,21 @@ def _once(c, api, messages, timeout_s, max_output_tokens, schema, reasoning_effo
 
 
 def call(messages, timeout_s=TIMEOUT_S, max_output_tokens=MAX_OUTPUT_TOKENS, schema=None,
-         reasoning_effort=REASONING_EFFORT, api=None):
+         reasoning_effort=REASONING_EFFORT, api=None, purpose=None):
     """generate() with the details: {"text", "usage", "latency_ms", "model", "status", "api",
     "attempts", "raw_usage"}. schema: (name, json schema) for structured output, or None.
+    purpose: label for the LLM call log (rewrite / decompose / rerank / generate / judge; see llm_log.py).
     Raises the last API error; returns an incomplete result as is (the caller decides)."""
+    from pipelines.jb import llm_log
+
     c = client()
     api = api or api_name(c)
     started = time.perf_counter()
     deadline = started + timeout_s
     total = {"input_tokens": 0, "output_tokens": 0}
     attempts = 0
+    logged = {"purpose": purpose, "api": api, "model": GENERATION_MODEL, "messages": messages,
+              "max_output_tokens": max_output_tokens, "reasoning_effort": reasoning_effort, "schema": schema}
     while True:
         attempts += 1
         try:
@@ -187,12 +192,17 @@ def call(messages, timeout_s=TIMEOUT_S, max_output_tokens=MAX_OUTPUT_TOKENS, sch
             break
         except Exception as error:  # noqa: BLE001
             if attempts > 1 or not retryable(error) or deadline - time.perf_counter() < MIN_RETRY_S:
+                llm_log.record_call(**logged, attempts=attempts, error=error,
+                                    latency_ms=round((time.perf_counter() - started) * 1000, 1))
                 raise
     if counts is not None:
         total = {k: total[k] + counts[k] for k in total}
-    return {"text": text, "usage": total if counts is not None else None,
-            "latency_ms": round((time.perf_counter() - started) * 1000, 1), "model": model, "status": status,
-            "api": api, "attempts": attempts, "raw_usage": raw}
+    result = {"text": text, "usage": total if counts is not None else None,
+              "latency_ms": round((time.perf_counter() - started) * 1000, 1), "model": model, "status": status,
+              "api": api, "attempts": attempts, "raw_usage": raw}
+    llm_log.record_call(**{**logged, "model": model}, text=text, status=status, attempts=attempts,
+                        latency_ms=result["latency_ms"], usage=result["usage"], raw_usage=raw)
+    return result
 
 
 def generate(messages, timeout_s=TIMEOUT_S, max_output_tokens=MAX_OUTPUT_TOKENS, **options):
@@ -262,7 +272,7 @@ def check():
     ok = False
     for api in apis:
         try:
-            result = call(messages, timeout_s=60, max_output_tokens=800, api=api)
+            result = call(messages, timeout_s=60, max_output_tokens=800, api=api, purpose="check")
         except Exception as error:  # noqa: BLE001
             kind, detail = classify(error)
             rows += [(f"[{api}] call", f"FAILED - {kind}"), (f"[{api}] error", detail)]

@@ -64,7 +64,7 @@ def _digest(fields):
 
 def config_hash(defaults, constants=None):
     """Hash of DEFAULTS (the "cache" switches themselves excluded) and the answer-side module constants."""
-    payload = {"defaults": {k: v for k, v in defaults.items() if k != "cache"}, "constants": constants or {}}
+    payload = {"defaults": {k: v for k, v in defaults.items() if k not in ("cache", "llm_log")}, "constants": constants or {}}
     return _digest(json.loads(json.dumps(payload, sort_keys=True, default=str)))[:16]
 
 

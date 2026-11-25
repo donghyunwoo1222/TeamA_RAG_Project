@@ -26,6 +26,7 @@ Model codes: a query that names a model the question does not name (any spelling
 is dropped; a query that lost one of the question's in-scope models gets the canonical code put in front.
 """
 
+import contextvars
 import json
 import threading
 import time
@@ -268,11 +269,13 @@ def _call(messages, timeout_s, schema=SCHEMA, max_output_tokens=MAX_OUTPUT_TOKEN
     def run():
         try:
             box["value"] = gen.call(messages, timeout_s=timeout_s, max_output_tokens=max_output_tokens,
-                                    schema=schema, reasoning_effort=REASONING_EFFORT)
+                                    schema=schema, reasoning_effort=REASONING_EFFORT,
+                                    purpose="decompose" if schema is DECOMPOSE_SCHEMA else "rewrite")
         except BaseException as error:  # noqa: BLE001  re-raised in the caller's thread
             box["error"] = error
 
-    thread = threading.Thread(target=run, name="jb-rewrite", daemon=True)
+    # copy_context: the LLM call log (llm_log.CONTEXT) follows the call into the thread.
+    thread = threading.Thread(target=contextvars.copy_context().run, args=(run,), name="jb-rewrite", daemon=True)
     thread.start()
     thread.join(timeout_s + 0.5)
     if thread.is_alive():

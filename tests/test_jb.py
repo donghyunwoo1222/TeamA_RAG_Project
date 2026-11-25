@@ -1857,5 +1857,105 @@ class RerankTest(unittest.TestCase):
         self.assertEqual([e["pdf_page"] for e in response["evidence"]], [20, 10])   # evidence follows the new order
 
 
+
+class LlmLogTest(unittest.TestCase):
+    """LLM call log (pipelines/jb/llm_log.py) written from generate.call()."""
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+
+        from pipelines.jb import generate as gen
+        from pipelines.jb import llm_log
+
+        self.gen, self.llm_log = gen, llm_log
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        for target in (patch.object(llm_log, "LOG_DIR", Path(self.tmp.name)),
+                       patch.object(gen, "client", lambda: object()),
+                       patch.object(gen, "api_name", lambda c=None: "responses"),
+                       patch.dict("os.environ", {llm_log.ENV_SWITCH: ""})):
+            target.start()
+            self.addCleanup(target.stop)
+        self.messages = [{"role": "system", "content": "규칙"}, {"role": "user", "content": "질문"}]
+
+    def ok_once(self, *args):
+        return "답", {"input_tokens": 120, "output_tokens": 7}, {"input_tokens": 120, "output_tokens": 7,
+                                                                 "output_tokens_details": {"reasoning_tokens": 3}}, \
+            "gpt-6-luna", "completed"
+
+    def rows(self):
+        path = self.llm_log.log_path()
+        if not path.is_file():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def test_off_by_default_writes_nothing(self):
+        with patch.object(self.gen, "_once", self.ok_once):
+            self.gen.call(self.messages, purpose="generate")
+        self.assertEqual(self.rows(), [])
+
+    def test_on_logs_messages_response_and_usage(self):
+        token = self.llm_log.CONTEXT.set({"log_id": "L1", "request_id": "R1", "enabled": True})
+        self.addCleanup(self.llm_log.CONTEXT.reset, token)
+        with patch.object(self.gen, "_once", self.ok_once):
+            result = self.gen.call(self.messages, purpose="rerank")
+        self.assertEqual(result["text"], "답")
+        (row,) = self.rows()
+        self.assertEqual((row["log_id"], row["request_id"], row["purpose"]), ("L1", "R1", "rerank"))
+        self.assertEqual(row["messages"], self.messages)
+        self.assertEqual(row["response_text"], "답")
+        self.assertEqual(row["usage"], {"input_tokens": 120, "output_tokens": 7, "total_tokens": 127})
+        self.assertEqual(row["raw_usage"]["output_tokens_details"]["reasoning_tokens"], 3)
+
+    def test_env_switch_turns_it_on_without_context(self):
+        with patch.dict("os.environ", {self.llm_log.ENV_SWITCH: "on"}), patch.object(self.gen, "_once", self.ok_once):
+            self.gen.call(self.messages, purpose="judge")
+        (row,) = self.rows()
+        self.assertEqual((row["purpose"], row["log_id"]), ("judge", None))
+
+    def test_failed_call_is_logged_with_error_and_reraised(self):
+        def boom(*args):
+            raise ValueError("bad request sk-abcdef123456")
+
+        token = self.llm_log.CONTEXT.set({"log_id": "L2", "request_id": None, "enabled": True})
+        self.addCleanup(self.llm_log.CONTEXT.reset, token)
+        with patch.object(self.gen, "_once", boom), self.assertRaises(ValueError):
+            self.gen.call(self.messages, purpose="generate")
+        (row,) = self.rows()
+        self.assertIsNone(row["usage"])
+        self.assertIn("ValueError", row["error"])
+        self.assertNotIn("sk-abcdef", row["error"])
+
+    def test_context_follows_the_time_limit_threads(self):
+        from pipelines.jb import rerank as rr
+        from pipelines.jb import rewrite as rw
+
+        token = self.llm_log.CONTEXT.set({"log_id": "L3", "request_id": None, "enabled": True})
+        self.addCleanup(self.llm_log.CONTEXT.reset, token)
+        with patch.object(self.gen, "_once", self.ok_once):
+            rr._call(self.messages, 5)
+            rw._call(self.messages, 5)
+            rw._call(self.messages, 5, rw.DECOMPOSE_SCHEMA, rw.DECOMPOSE_MAX_OUTPUT_TOKENS)
+            jb.call_generate(self.messages, 5)
+        rows = self.rows()
+        self.assertEqual([r["purpose"] for r in rows], ["rerank", "rewrite", "decompose", "generate"])
+        self.assertEqual({r["log_id"] for r in rows}, {"L3"})
+
+    def test_write_failure_does_not_fail_the_call(self):
+        token = self.llm_log.CONTEXT.set({"log_id": "L4", "request_id": None, "enabled": True})
+        self.addCleanup(self.llm_log.CONTEXT.reset, token)
+        with patch.object(self.gen, "_once", self.ok_once), \
+                patch.object(self.llm_log, "log_path", side_effect=OSError("disk full")):
+            result = self.gen.call(self.messages, purpose="generate")
+        self.assertEqual(result["text"], "답")
+
+    def test_llm_log_switch_not_in_answer_cache_hash(self):
+        from pipelines.jb import cache
+
+        self.assertEqual(cache.config_hash({**jb.DEFAULTS, "llm_log": True}),
+                         cache.config_hash({**jb.DEFAULTS, "llm_log": False}))
+
+
 if __name__ == "__main__":
     unittest.main()

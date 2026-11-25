@@ -22,6 +22,7 @@ raises. tokens = the SDK usage of the call (0 when no response came back); jb._a
 response usage (official rule: usage sums every LLM call made for the question).
 """
 
+import contextvars
 import json
 import threading
 import time
@@ -121,11 +122,12 @@ def _call(messages, timeout_s):
     def run():
         try:
             box["value"] = gen.call(messages, timeout_s=timeout_s, max_output_tokens=MAX_OUTPUT_TOKENS,
-                                    schema=SCHEMA, reasoning_effort=REASONING_EFFORT)
+                                    schema=SCHEMA, reasoning_effort=REASONING_EFFORT, purpose="rerank")
         except BaseException as error:  # noqa: BLE001  re-raised in the caller's thread
             box["error"] = error
 
-    thread = threading.Thread(target=run, name="jb-rerank", daemon=True)
+    # copy_context: the LLM call log (llm_log.CONTEXT) follows the call into the thread.
+    thread = threading.Thread(target=contextvars.copy_context().run, args=(run,), name="jb-rerank", daemon=True)
     thread.start()
     thread.join(timeout_s + 0.5)
     if thread.is_alive():

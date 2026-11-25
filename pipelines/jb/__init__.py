@@ -20,6 +20,7 @@ answer(question); responses follow the Team Agent API (docs/project-plan.md sect
                 log "rerank")
 """
 
+import contextvars
 import gzip
 import hashlib
 import json
@@ -147,6 +148,11 @@ DEFAULTS = {
     # {"mode": "decompose"} (compound Step 2): the same call returns sub-question parts ({ask, query, models},
     # up to 3), logged as rewrite.n_parts / parts / dropped; the search is not changed yet (whole question).
     "rewrite": {"mode": "multi", "max_queries": 3},
+    # LLM call log (pipelines/jb/llm_log.py): True writes every gpt-6-luna call of an answer() call (messages,
+    # raw response, SDK usage) to data/.logs/jb/llm-YYYYMMDD.jsonl, linked by retrieval.jsonl log_id. Off by
+    # default (large lines, question text); JB_LLM_LOG=on also turns it on. Read per answer() call; excluded
+    # from the answer-cache config hash (it does not change answers).
+    "llm_log": False,
 }
 EVIDENCE_ORDERS = ("retrieval", "cited_first")
 MANUAL_CHUNKS_FILE = ARTIFACTS / "chunks.jsonl"
@@ -528,7 +534,7 @@ def run_search(question, request_id=None):
     unknown = rt.question_unknown_models(question)
     record = {
         "ts": datetime.now().isoformat(timespec="milliseconds"),
-        "log_id": uuid.uuid4().hex,
+        "log_id": (llm_log_context() or {}).get("log_id") or uuid.uuid4().hex,
         "request_id": request_id,
         "index_run_id": index.meta["index_run_id"],
         "question": question,
@@ -558,7 +564,7 @@ def run_search(question, request_id=None):
         from pipelines.jb import rewrite as rw
 
         pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jb-rewrite")
-        pending = pool.submit(rw.rewrite, question, config["mode"], config.get("max_queries", 3))
+        pending = pool.submit(contextvars.copy_context().run, rw.rewrite, question, config["mode"], config.get("max_queries", 3))
         pool.shutdown(wait=False)
     embed_info = {}
     vector, seconds, error = embed_question(index, question, embed_info)
@@ -1213,11 +1219,12 @@ def call_generate(messages, timeout_s):
 
     def run():
         try:
-            box["value"] = gen.generate(messages, timeout_s=timeout_s)
+            box["value"] = gen.generate(messages, timeout_s=timeout_s, purpose="generate")
         except BaseException as error:  # noqa: BLE001  re-raised in the caller's thread
             box["error"] = error
 
-    thread = threading.Thread(target=run, name="jb-generate", daemon=True)
+    # copy_context: the LLM call log (llm_log.CONTEXT) follows the call into the thread.
+    thread = threading.Thread(target=contextvars.copy_context().run, args=(run,), name="jb-generate", daemon=True)
     thread.start()
     thread.join(timeout_s + 2)
     if thread.is_alive():
@@ -1299,10 +1306,29 @@ def response_bytes(response):
     return len(json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
+def llm_log_context():
+    from pipelines.jb import llm_log
+
+    return llm_log.CONTEXT.get()
+
+
 def answer(question, request_id=None):
-    """Team Agent API v2 response. Any exception after the index is loaded still returns a well-formed dict
-    (abstained, evidence [], tokens already spent); a missing index raises FileNotFoundError so that
-    main.py --serve answers 503 ("build first") as before."""
+    """Team Agent API v2 response (see _answer_once). Sets the LLM call log context for this question: one
+    log_id shared by retrieval.jsonl and data/.logs/jb/llm-*.jsonl, DEFAULTS["llm_log"] read now."""
+    from pipelines.jb import llm_log
+
+    token = llm_log.CONTEXT.set({"log_id": uuid.uuid4().hex, "request_id": request_id,
+                                 "enabled": bool(DEFAULTS.get("llm_log"))})
+    try:
+        return _answer_once(question, request_id)
+    finally:
+        llm_log.CONTEXT.reset(token)
+
+
+def _answer_once(question, request_id=None):
+    """Any exception after the index is loaded still returns a well-formed dict (abstained, evidence [],
+    tokens already spent); a missing index raises FileNotFoundError so that main.py --serve answers 503
+    ("build first") as before."""
     started = time.perf_counter()
     state = {"record": None, "tokens": (0, 0), "embedding_model": None, "answer_key": None}
     try:

@@ -181,6 +181,9 @@ def load_questions(paths, key_path):
             q = {"id": row["id"], "set": name, "question": row["question"], "type": row.get("type"),
                  "answer_hint": row.get("answer_hint") or "", "answerable": row.get("answerable"),
                  "gold": parse_gold(row.get("gold")), "key_source": Path(path).name}
+            parts = [f"{it['ask']} → {it['hint']}" for it in row.get("items") or [] if it.get("hint")]
+            if parts:
+                q["answer_hint"] = f"{q['answer_hint']} | 항목: " + " / ".join(parts)
             if (q["answerable"] is None or not q["answer_hint"]) and row["id"] in key:
                 k = key[row["id"]]
                 q.update(answer_hint=k.get("key_answer") or k.get("answer") or "", answerable=k.get("answerable"),
@@ -345,7 +348,7 @@ class Judge:
         last_error = None
         for _attempt in range(2):
             try:
-                result = gen.call(messages, timeout_s=90, max_output_tokens=3000, schema=JUDGE_SCHEMA,
+                result = gen.call(messages, timeout_s=90, max_output_tokens=3000, schema=JUDGE_SCHEMA, purpose="judge",
                                   reasoning_effort="low")
             except Exception as error:  # noqa: BLE001
                 last_error = f"{type(error).__name__}: {str(error)[:150]}"
