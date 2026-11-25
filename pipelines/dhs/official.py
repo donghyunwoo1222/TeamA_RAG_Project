@@ -4,6 +4,7 @@ from contextvars import ContextVar
 from functools import lru_cache
 
 from .claim_evidence import MARGIN_LABEL, TONER_STOP_ASK, selected_citations, toner_status_task
+from .generation_evidence import select_excerpts
 from .settings import get_setting
 from .setup_guide import ink_tank_cap_answer, qsg_limited_answer
 
@@ -320,14 +321,14 @@ ANSWER_INSTRUCTIONS = (
 )
 
 
-def answer_input(question, pages, draft, grounding):
+def answer_input(question, pages, draft, grounding, *, original_question=None):
     context = {
         f"{page['document_id']}#p{page['pdf_page']}": page
         for page in pages
     }
     request = {
         "question": question,
-        "pages": {key: page["text"] for key, page in context.items()},
+        "pages": select_excerpts(question, context, draft, grounding, original_question),
         "draft": {"answer": draft["answer"], "evidence": draft["evidence"]} if not draft["abstained"] else None,
     }
     properties = {
@@ -337,7 +338,14 @@ def answer_input(question, pages, draft, grounding):
     }
     grounding_instructions = ""
     if grounding is not None:
-        request["grounding"] = grounding
+        request["grounding"] = {
+            **grounding,
+            "source_models": {key: models for key, models in grounding["source_models"].items() if key in request["pages"]},
+        }
+        if "toner_status_sources" in grounding:
+            request["grounding"]["toner_status_sources"] = {
+                key: models for key, models in grounding["toner_status_sources"].items() if key in request["pages"]
+            }
         properties["row_claims"] = {"type": "array", "items": {
             "type": "object",
             "properties": {
@@ -506,7 +514,8 @@ def usage(response, embedding_model):
 
 def generate(client, question, pages, draft, embedding_model, *, grounding=None):
     request, context, schema, instructions = answer_input(question, pages, draft, grounding)
-    fax_evidence = fax_receive_evidence(question, context, grounding)
+    offered = {key: {**context[key], "text": text} for key, text in request["pages"].items()}
+    fax_evidence = fax_receive_evidence(question, offered, grounding)
     if fax_evidence:
         fax_instructions = {
             "timing": "PC-FAX 수신 활성화, 컴퓨터가 꺼진 동안의 메모리 저장, Windows에서 수신 소프트웨어 실행 후 자동 전송을 함께 답하세요. 전원을 켜는 것만으로 자동 전송된다고 답하지 마세요.",
@@ -520,15 +529,15 @@ def generate(client, question, pages, draft, embedding_model, *, grounding=None)
             + " 답의 사실과 적용 조건을 함께 뒷받침하는 원본 페이지를 citations에 넣으세요."
         )
     output, response = request_answer(client, request, schema, instructions)
-    return {**validate_answer(output, question, context, draft, grounding),
-            "usage": usage(response, embedding_model)}
+    result = validate_answer(output, question, offered, draft, grounding)
+    return {**result, "retrieved_chunk_ids": list(context), "usage": usage(response, embedding_model)}
 
 
 def generate_compound(client, question, requests, embedding_model):
     items, contexts, properties, sources = {}, {}, {}, {}
     for number, (item, pages, draft, grounding) in enumerate(requests, 1):
         key = f"item_{number}"
-        payload, context, schema, instructions = answer_input(item, pages, draft, grounding)
+        payload, context, schema, instructions = answer_input(item, pages, draft, grounding, original_question=question)
         # Share identical original excerpts in the request, even when several
         # items cite the same page. Keep item-specific scopes and row metadata.
         excerpt_ids = {}
@@ -557,9 +566,11 @@ def generate_compound(client, question, requests, embedding_model):
     output, response = request_answer(client, request, schema, instructions)
     lines, evidence_by_item, retrieved = [], [], {}
     for (key, context), (item, _, draft, grounding) in zip(contexts.items(), requests, strict=True):
-        result = validate_answer(output[key], item, context, draft, grounding,
+        offered = {page: {**context[page], "text": request["source_texts"][source_id]}
+                   for page, source_id in items[key]["pages"].items()}
+        result = validate_answer(output[key], item, offered, draft, grounding,
                                  explicit_model_limit=True, original_question=question)
-        retrieved.update(dict.fromkeys(result["retrieved_chunk_ids"]))
+        retrieved.update(dict.fromkeys(context))
         lines.append(f"{len(lines) + 1}. {item}\n   {result['answer']}")
         evidence_by_item.append(result["evidence"])
         if result["evidence"]:
