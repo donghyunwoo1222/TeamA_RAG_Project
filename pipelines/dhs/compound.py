@@ -16,6 +16,8 @@ ASK = re.compile(
 )
 INTRO = re.compile(r"^(?:그리고|또한|아울러|그(?:리고)?\s*다음으로)\s+")
 COMPARISON = re.compile(r"\b(?:vs\.?|versus)\b|비교|각각|차이|어느\s*(?:쪽|모델)|중\s*어느|서로", re.I)
+FOLLOWUP_CHECK = re.compile(r"^(?:맨\s*)?마지막에\s+무엇을\s+확인")
+ACTION_OBJECT = re.compile(r"(?:^|[.!。]\s*)(?:그림에서\s+)?([^.!?。,:]{2,45}?)(?:을|를)\s+어떻게\s+\S+$")
 SERIES = re.compile(r"(?:이|해당|같은)\s*(?:제품군|시리즈|계열)")
 
 
@@ -30,6 +32,9 @@ def identify_items(question, model_pattern):
         elif marker in {"나요", "니까", "까요", "인가요", "인가"}:
             parts.append(body + marker)
         elif ASK.search(body):
+            if (marker == "이고" and ACTION_OBJECT.search(body)
+                    and FOLLOWUP_CHECK.search(question[ending.end():].lstrip(" ,"))):
+                body += "이나요"
             parts.append(body)
         else:
             continue
@@ -47,8 +52,13 @@ def identify_items(question, model_pattern):
         return ()
     # A context-free alternative such as “아니면 DCP-T830DW인가요?” is part
     # of the first request and must keep the full comparison together.
-    if re.match(r"^(?:아니면|혹은|또는)\s", items[1]):
+    if (re.match(r"^(?:아니면|혹은|또는)\s", items[1])
+            or re.match(r"^몇\s*(?:개|장|매|쪽|페이지)까지", items[1]) and COMPARISON.search(items[0])
+            and re.search(r"최대|한도|용량", items[0])):
         return ()
+    if FOLLOWUP_CHECK.search(items[1]) and (subject := ACTION_OBJECT.search(items[0])):
+        action = "코로나 와이어 청소" if "코로나 와이어" in items[0] and "청소" in items[0] else ""
+        items[1] = f"{action} 후 {subject[1]}에 대해 {items[1]}" if action else f"{subject[1]}에 대해 {items[1]}"
     for i, item in enumerate(items):
         own = model_pattern.findall(item)
         inherited = list(dict.fromkeys(model_pattern.findall(" ".join(items[:i]).upper())))

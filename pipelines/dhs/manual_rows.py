@@ -275,6 +275,9 @@ def add_row_evidence(context, question, index, ranked):
     requested = set(MODEL.findall(question.upper()))
     kinds = {kind for kind, pattern in INTENTS.items() if re.search(pattern, question, re.I)}
     kinds.update(fax_capacity_kinds(question))
+    if re.search(r"\bADF\b", question, re.I) and "광학" in question and "해상도" in question:
+        # The scanner specification points back to the separate ADF model list.
+        kinds.add("adf")
     if spec_kind := specification_kind(question):
         kinds.add(spec_kind)
     if re.search(r"저소음|정숙|피크", question):
