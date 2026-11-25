@@ -182,6 +182,50 @@ FAX_TIMING_ANSWER = (
 )
 
 
+PC_FAX_RECEIVE_FEATURE = re.compile(r"\bPC[ -]*Fax\s*수신", re.I | re.ASCII)
+FAX_SUPPORT_OS = re.compile(r"\b(?:Windows[ \t]+Server|Windows|macOS)\b", re.I | re.ASCII)
+FAX_SUPPORT_HEADER = re.compile(r"^운영 체제[ \t]+([^\n]+)$", re.M)
+FAX_SUPPORT_ROW = re.compile(
+    rf"^{PC_FAX_RECEIVE_FEATURE.pattern}[ \t]*\n\(([^()]+)\)\n"
+    r"(예|아니요)[ \t]+(예|아니요)[ \t]+(예|아니요)[ \t]*$",
+    re.M | re.I | re.ASCII,
+)
+
+
+def fax_receive_os_answer(question, context):
+    if (not PC_FAX_RECEIVE_FEATURE.search(question)
+            or not re.search(r"지원|사용\s*(?:가능|할\s*수)|쓸\s*수", question)
+            or re.search(r"송신|릴레이|소프트웨어|프로그램|전송", question)):
+        return None
+    requested = {model.upper() for model in MODEL_ID.findall(question)}
+    systems = {" ".join(name.lower().split()) for name in FAX_SUPPORT_OS.findall(question)}
+    if len(requested) != 1 or len(systems) != 1:
+        return None
+    system = next(iter(systems))
+    labels = {"windows": "Windows", "windows server": "Windows Server", "macos": "macOS"}
+    cells = {}
+    for page in context.values():
+        text = page["text"]
+        if (page["document_id"] != "MAN-INKJET-CVT830"
+                or not re.search(r"^지원되는 기본 네트워크 기능$", text, re.M)
+                or not (header := FAX_SUPPORT_HEADER.search(text))):
+            continue
+        columns = [" ".join(name.lower().split()) for name in FAX_SUPPORT_OS.findall(header[1])]
+        if len(columns) != 3 or set(columns) != labels.keys() or FAX_SUPPORT_OS.sub("", header[1]).strip():
+            continue
+        next_header = FAX_SUPPORT_HEADER.search(text, header.end())
+        for row in FAX_SUPPORT_ROW.finditer(text, header.end(), next_header.start() if next_header else len(text)):
+            if requested <= {model.upper() for model in MODEL_ID.findall(row[1])}:
+                cells.setdefault(row[columns.index(system) + 2], page)
+    if len(cells) != 1:
+        return {"answer": ABSTENTION, "evidence": [], "abstained": True}
+    value, page = next(iter(cells.items()))
+    model = next(iter(requested))
+    support = "지원합니다" if value == "예" else "지원하지 않습니다"
+    return {"answer": f"{model}의 PC-FAX 수신 기능은 {labels[system]}에서 {support}.",
+            "evidence": [{key: page[key] for key in ("document_id", "pdf_page")}], "abstained": False}
+
+
 def fax_receive_evidence(question, context, grounding):
     """Identify the applicable PC-FAX section already present in generation context."""
     if grounding is None or grounding["unknown_models"] or len(grounding["requested_models"]) != 1:
@@ -358,6 +402,9 @@ def validate_answer(output, question, context, draft, grounding, *, explicit_mod
     if cap := ink_tank_cap_answer(question, context.values()):
         record_evaluation_event("ink_tank_cap_unverified" if cap["abstained"] else "ink_tank_cap_verified")
         return {**cap, "retrieved_chunk_ids": list(context)}
+    if fax_support := fax_receive_os_answer(question, context):
+        record_evaluation_event("fax_receive_os_unverified" if fax_support["abstained"] else "fax_receive_os_verified")
+        return {**fax_support, "retrieved_chunk_ids": list(context)}
     answer = output["answer"].strip()
     direct = None
     if grounding is not None and answer and not output["abstained"]:
