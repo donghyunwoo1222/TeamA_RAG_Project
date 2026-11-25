@@ -3,7 +3,7 @@ import re
 from contextvars import ContextVar
 from functools import lru_cache
 
-from .claim_evidence import MARGIN_LABEL, selected_citations
+from .claim_evidence import MARGIN_LABEL, TONER_STOP_ASK, selected_citations, toner_status_task
 from .settings import get_setting
 from .setup_guide import qsg_limited_answer
 
@@ -386,6 +386,11 @@ def validate_answer(output, question, context, draft, grounding, *, explicit_mod
                     citations = [source]
                     record_evaluation_event("fax_software_requirement_answer_rebuilt")
             checked_answer = MARGIN_LABEL.sub("", answer) if direct else answer
+            if (direct and output["limitation"] is None and TONER_STOP_ASK.search(question)
+                    and toner_status_task(question, original_question) == ("부족", "print")):
+                # This answers whether to stop printing. The continuation claim
+                # has already been checked against the matching message row.
+                checked_answer = NEGATIVE_LEAD.sub("", checked_answer, count=1)
             if (fax_kind == "timing" and output["limitation"] is None
                     and FAX_SOFTWARE.search(answer) and FAX_AUTO.search(answer)):
                 # The cited section makes software execution a prerequisite. This

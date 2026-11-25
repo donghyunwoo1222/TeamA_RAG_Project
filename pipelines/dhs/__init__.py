@@ -593,6 +593,9 @@ def hybrid_search(question, client, *, items=()):
     supplement_mode = get_setting("DH_SEARCH_SUPPLEMENT", "off")
     if supplement_mode not in {"off", "on"}:
         raise ValueError("DH_SEARCH_SUPPLEMENT must be off or on")
+    rewrite_mode = get_setting("DH_LLM_QUERY_REWRITE", "off")
+    if rewrite_mode not in {"off", "on"}:
+        raise ValueError("DH_LLM_QUERY_REWRITE must be off or on")
     index = read_index(official=True)
     vectors = index["vectors"]
     if index["embedding_model"] != EMBEDDING_MODEL or len(vectors) != len(index["chunks"]):
@@ -621,7 +624,12 @@ def hybrid_search(question, client, *, items=()):
     pages.extend(procedure_candidates(index, question, pages))
     pages.extend(received_fax_candidates(index, question, pages))
     pages.extend(forwarded_fax_candidates(index, question, pages))
-    return search_context(index, question, pages, official=True), model
+    context = search_context(index, question, pages, official=True)
+    if rewrite_mode == "on":
+        from .query_rewrite import rewrite_pages
+
+        context.extend(rewrite_pages(index, question, context, client))
+    return context, model
 
 
 def quiet_mode_answer(text, model):
@@ -814,7 +822,7 @@ def answer(question):
             row_index = read_row_index() if manual_table_mode() == "rows" else {"chunks": []}
             requests = [
                 (item, pages, extracted_answer(item, pages),
-                 generation_grounding(item, pages, row_index, include_manual_catalog=True))
+                 generation_grounding(item, pages, row_index, include_manual_catalog=True, original_question=question))
                 for item, (_, pages) in zip(items, contexts, strict=True)
             ]
             return generate_compound(client, question, requests, embedding_model)
@@ -825,9 +833,9 @@ def answer(question):
 
             from .manual_facts import (
                 grounded_fact, manual_procedure, missing_requested_fact, regional_starter_yield,
-                scoped_feature, wlan_icon_status,
+                repair_manual_feed_jam, scoped_feature, wlan_icon_status,
             )
-            from .manual_rows import capacity_answer, missing_item, specification_answer, verify_values
+            from .manual_rows import capacity_answer, fax_group_table_answer, missing_item, specification_answer, verify_values
 
             grounding = generation_grounding(question, results, read_row_index())
             result = generate(client, question, results, draft, embedding_model, grounding=grounding)
@@ -840,6 +848,14 @@ def answer(question):
                                                   if (page["document_id"], page["pdf_page"]) in cited]):
                 record_evaluation_event("requested_fact_not_supported")
                 return {**result, "answer": ABSTENTION, "evidence": [], "abstained": True}
+            if repair := repair_manual_feed_jam(question, result, results, grounding):
+                answer_text, evidence = repair
+                record_evaluation_event("manual_feed_jam_citation_rechecked")
+                return {**result, "answer": answer_text or ABSTENTION, "evidence": evidence,
+                        "abstained": not evidence}
+            if group_limit := fax_group_table_answer(question, results, grounding):
+                record_evaluation_event("fax_group_table_missing" if group_limit["abstained"] else "fax_group_table_verified")
+                return {**result, **group_limit}
             if fact := (grounded_fact(question, results, read_row_index())
                         or regional_starter_yield(question, results) or scoped_feature(question, results)
                         or wlan_icon_status(question, results) or manual_procedure(question, results)):
