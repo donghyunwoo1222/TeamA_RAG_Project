@@ -1,0 +1,73 @@
+# 예상 질문 검증 오류
+
+- EXP-A01: invalid evidence_form 'multi_page'
+- EXP-A02: invalid evidence_form 'multi_page'
+- EXP-A03: invalid evidence_form 'multi_page'
+- EXP-A04: invalid evidence_form 'multi_page'
+- EXP-A05: invalid evidence_form 'multi_page'
+- EXP-A06: invalid evidence_form 'multi_page'
+- EXP-A07: invalid evidence_form 'multi_page'
+- EXP-A08: invalid evidence_form 'multi_page'
+- EXP-A09: invalid evidence_form 'multi_page'
+- EXP-A12: invalid evidence_form 'multi_page'
+- EXP-A13: invalid evidence_form 'multi_page'
+- EXP-A14: invalid evidence_form 'multi_page'
+- EXP-B01: invalid evidence_form 'table'
+- EXP-B02: invalid evidence_form 'table'
+- EXP-B03: invalid evidence_form 'table'
+- EXP-B04: invalid evidence_form 'table'
+- EXP-B05: invalid evidence_form 'table'
+- EXP-B06: invalid evidence_form 'table'
+- EXP-B07: invalid evidence_form 'table'
+- EXP-B08: invalid evidence_form 'table'
+- EXP-B09: invalid evidence_form 'table'
+- EXP-B10: invalid evidence_form 'table'
+- EXP-B11: invalid evidence_form 'table'
+- EXP-B12: invalid evidence_form 'table'
+- EXP-B13: invalid evidence_form 'numeric'
+- EXP-B14: invalid evidence_form 'numeric'
+- EXP-B15: invalid evidence_form 'numeric'
+- EXP-B16: invalid evidence_form 'numeric'
+- EXP-B17: invalid evidence_form 'numeric'
+- EXP-B18: invalid evidence_form 'numeric'
+- EXP-B19: invalid evidence_form 'numeric'
+- EXP-B20: invalid evidence_form 'numeric'
+- EXP-B21: invalid evidence_form 'conditional'
+- EXP-B22: invalid evidence_form 'conditional'
+- EXP-B23: invalid evidence_form 'conditional'
+- EXP-B24: invalid evidence_form 'conditional'
+- EXP-B25: invalid evidence_form 'multi_page'
+- EXP-B26: invalid evidence_form 'conditional'
+- EXP-B27: invalid evidence_form 'false_premise'
+- EXP-B28: invalid evidence_form 'false_premise'
+- EXP-B29: invalid evidence_form 'false_premise'
+- EXP-B30: invalid evidence_form 'false_premise'
+- EXP-B31: invalid evidence_form 'undeterminable'
+- EXP-B32: invalid evidence_form 'undeterminable'
+- EXP-B33: invalid evidence_form 'undeterminable'
+- EXP-B34: invalid evidence_form 'undeterminable'
+- EXP-C11: item 1 anchor not in ('QSG-INKJET-CVT830', 3): '[Set up using LCD (LCD를사용해 설정)]을 선택하고 OK를 누릅니다.'
+- EXP-C17: item 1 anchor not in ('MAN-INKJET-CVT830', 372): '남아 있는 잉크 레벨이 최소 보급 표시 아래 최소 라인'
+- EXP-C19: item 1 anchor not in ('MAN-LASER-CVL2508', 476): '토너 절약 모드를 비활성화하십시오.'
+- EXP-C30: item 1 anchor not in ('QSG-INKJET-CVT830', 4): '조심스럽게 병을 분리했다가 다시 삽입하십시오.'
+- EXP-C34: item 1 anchor not in ('MAN-INKJET-CVT830', 298): '제품을 끄고 플러그를 뽑아서 몇 분 정도 기다렸다가 플러그를 꽂고 다시 켭니다.'
+- distribution: valid questions 49/100
+- distribution: compound 2/14
+- distribution: table_cell 0/12
+- distribution: numeric 0/8
+- distribution: conditional 0/6
+- distribution: false_premise 0/4
+- distribution: undeterminable 0/4
+- distribution: figure 13/14
+- distribution: hard_answerable 3/5
+- distribution: single 5/7
+- distribution: DCP-L2605DW 4 (target 8-14)
+- distribution: DCP-L2640DW 5 (target 8-14)
+- distribution: DCP-T530DW 5 (target 8-14)
+- distribution: DCP-T730DW 6 (target 8-14)
+- distribution: DCP-T830DW 5 (target 8-14)
+- distribution: DCP-T835DW 6 (target 8-14)
+- distribution: MFC-L2805DW 5 (target 8-14)
+- distribution: MFC-L2885DW 7 (target 8-14)
+
+유효 문항: 49 / 합계 초안: 100

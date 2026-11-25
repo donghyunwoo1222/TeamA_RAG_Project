@@ -167,6 +167,75 @@ def scan_qsg(doc_id: str) -> list[dict]:
     return rows
 
 
+# ---------------- Step 1-B: Day-3 구조 신호 (build_pool_day3.py가 import, 파일로 남기지 않음) ----------------
+UNIT = r"(?:mm|cm|kg|g/m2|gsm|W|dB\s*\(A\)|dB|dpi|ppm|°C|%|매|장|쪽|페이지|면/분|초|분|시간|자|개|회|MB|GB)"
+NUM_RE = re.compile(rf"(?:(?:약|최대|최소)\s*)?\d[\d,.]*(?:\s*[-~x×]\s*\d[\d,.]*)?\s*{UNIT}(?:\s*(?:미만|이상|이하|까지))?")
+BOUND_RE = re.compile(r"미만|이상|이하|최대|최소|약")
+
+
+def _near(m: str) -> bool:
+    """대상 밖이면서 대상 모델과 같은 계열·끝자리 하나 차이인 모델 (예: DCP-T735DW, MFC-L2800DW)."""
+    if m in TARGET_MODELS:
+        return False
+    for t in TARGET_MODELS:
+        if m[:5] == t[:5] and len(m) == len(t) and sum(a != b for a, b in zip(m, t)) <= 2:
+            return True
+    return False
+
+
+def day3_signals(doc_id: str) -> list[dict]:
+    """쪽마다 표 머리글·수치·유사 모델·그림 신호."""
+    d = fitz.open(DATA / f"{doc_id}.pdf")
+    out = []
+    for i in range(d.page_count):
+        page = d[i]
+        text = page.get_text()
+        lines = [norm(l) for l in text.splitlines() if l.strip()]
+        sig: dict = {}
+        # 표: 열 머리 2개 이상(행 머리 칸 제외)
+        if table_like(page)[0]:
+            tabs = []
+            for tb in page.find_tables().tables:
+                heads = [norm(h or "") for h in tb.header.names]
+                heads = [h for h in heads if h and not h.startswith("Col")]
+                ext = tb.extract()
+                if len(heads) < 3 and ext:  # 머리글 미인식(사양 표 등) → 첫 행을 머리글로
+                    heads = [norm(h or "") for h in ext[0] if h and norm(h)]
+                rows = [norm(r[0] or "") for r in ext[1:] if r and r[0]]
+                if len(heads) >= 3 and rows:
+                    tabs.append({"heads": [h[:30] for h in heads], "rows": [r[:30] for r in rows[:8]],
+                                 "n_rows": tb.row_count, "models": targets_in(" ".join(heads + rows))})
+            if tabs:
+                sig["table_heads"] = tabs
+        # 수치: 단위 붙은 수 + 경계 표현
+        nums = [norm(m) for m in NUM_RE.findall(text.replace("\n", " "))]
+        bounded = [n for n in dict.fromkeys(nums) if BOUND_RE.search(n)]
+        if nums:
+            sig["numeric"] = {"n": len(nums), "bounded": bounded[:10]}
+        # 유사 모델: 같은 줄(표 행)·괄호 목록에 대상과 대상 밖 유사 모델이 함께
+        groups = lines + [norm(p) for p in re.findall(r"\(([^()]{8,200})\)", text)]
+        near = []
+        for g in groups:
+            ms = set(MODEL_RE.findall(g.replace(" ", "")))
+            tg, nr = [m for m in TARGET_MODELS if m in ms], sorted(m for m in ms if _near(m))
+            if tg and nr:
+                near.append({"text": g[:120], "targets": tg, "near": nr})
+        if near:
+            sig["near_model"] = list({n["text"]: n for n in near}.values())[:6]
+        # 그림: 이미지 + 번호 설명·캡션 줄
+        n_img = len(page.get_images())
+        if not n_img and doc_id.startswith("QSG") and len(page.get_drawings()) > 200:
+            n_img = -1  # QSG 그림은 벡터 도형 — 도형이 많은 쪽을 그림 쪽으로 (렌더링 없음)
+        if n_img:
+            # 번호만 있는 줄("1")은 다음 줄과 합쳐 "1 설명"으로
+            merged = [f"{l} {lines[j + 1]}" if re.fullmatch(r"\d{1,2}|[a-h]", l) and j + 1 < len(lines) else l
+                      for j, l in enumerate(lines)]
+            cap = [l[:60] for l in merged if re.match(r"^(?:\d{1,2}|[a-h])[.)]?\s+\S", l) or re.search(r"LED|아이콘|표시등|그림", l)]
+            sig["figure"] = {"images": n_img, "captions": cap[:10]}
+        out.append({"document_id": doc_id, "pdf_page": i + 1, "models": targets_in(text), "day3": sig})
+    return out
+
+
 # ---------------- 이미 쓴 쪽 수집 ----------------
 EVAL = ROOT / "eval"
 
