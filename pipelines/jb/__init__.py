@@ -156,8 +156,15 @@ DEFAULTS = {
     # default (large lines, question text); JB_LLM_LOG=on also turns it on. Read per answer() call; excluded
     # from the answer-cache config hash (it does not change answers).
     "llm_log": False,
+    # Page reported for a CITED parent (cited_first only; EXP-012 laser value p.623 / evidence p.622, EXP-022
+    # inkjet p.33 / p.32). "start" = as before (with_pages: the best small chunk's start page). "answer_match"
+    # (default off): when the cited parent spans 2+ PDF pages, the page of its small chunk that shares the most
+    # answer numbers (with unit, then bare) and key words with the answer text (answer_page); no overlap ->
+    # "start". Page dedup and the EVIDENCE_K cap unchanged. Read at answer time; logged as evidence_page.
+    "evidence_page": "start",
 }
 EVIDENCE_ORDERS = ("retrieval", "cited_first")
+EVIDENCE_PAGE_RULES = ("start", "answer_match")
 MANUAL_CHUNKS_FILE = ARTIFACTS / "chunks.jsonl"
 MANUAL_PARENTS_FILE = ARTIFACTS / "chunks_B.jsonl"
 QSG_ARTIFACTS = ARTIFACTS / "qsg"
@@ -260,6 +267,8 @@ def check_defaults():
         problems.append(f"PROMPT_VERSION {PROMPT_VERSION!r} not in {gen.PROMPT_VERSIONS}")
     if DEFAULTS.get("evidence_order", "retrieval") not in EVIDENCE_ORDERS:
         problems.append(f"evidence_order {DEFAULTS.get('evidence_order')!r} not in {EVIDENCE_ORDERS}")
+    if DEFAULTS.get("evidence_page", "start") not in EVIDENCE_PAGE_RULES:
+        problems.append(f"evidence_page {DEFAULTS.get('evidence_page')!r} not in {EVIDENCE_PAGE_RULES}")
     from pipelines.jb import rewrite as rw
 
     problems += rw.check_config(DEFAULTS.get("rewrite"))
@@ -1091,6 +1100,92 @@ def cited_evidence(evidence, llm_evidence, numbers, limit=EVIDENCE_K):
     return merge_evidence(cited, evidence, limit)
 
 
+# ---------------------------------------------------------------- answer-matched page (DEFAULTS["evidence_page"])
+# A number with its unit as the answer writes it ("470 W", "20매", "1.5 m"); compared without spaces.
+ANSWER_NUMBER = re.compile(r"(?<![\d.,])(\d+(?:[.,]\d+)*)\s*([A-Za-z%°㎜㎝㎏]+|매|쪽|초|분|시간|개|장|줄|자|회|단계|ppm|dpi)?")
+ANSWER_WORD = re.compile(r"[가-힣]{2,}|[A-Za-z][A-Za-z0-9-]+")
+ANSWER_PARTICLE = re.compile(r"(?:은|는|이|가|을|를|의|에|에서|으로|로|와|과|도|만|까지|부터|입니다|이며|이고|합니다|됩니다)$")
+ANSWER_STOPWORDS = {"설명서", "확인되지", "않습니다", "있습니다", "입니다", "합니다", "됩니다", "경우", "다음", "해당",
+                    "모델", "최대", "최소", "가능", "사용", "근거"}
+
+
+def _squash(text):
+    return re.sub(r"\s+", "", text or "")
+
+
+def answer_keys(text):
+    """(numbers with unit, bare numbers, key words) of an answer text, each a set (spaces removed)."""
+    with_unit, bare = set(), set()
+    for match in ANSWER_NUMBER.finditer(text or ""):
+        bare.add(match[1])
+        if match[2]:
+            with_unit.add(match[1] + match[2])
+    words = set()
+    for word in ANSWER_WORD.findall(text or ""):
+        if re.fullmatch(r"[가-힣]+", word):
+            stem = ANSWER_PARTICLE.sub("", word)
+            word = stem if len(stem) >= 2 else word
+        if word not in ANSWER_STOPWORDS and not re.fullmatch(r"(?:DCP|MFC|HL)-.*", word, re.I):
+            words.add(word)
+    return with_unit, bare, words
+
+
+def _has_number(squashed, number):
+    return re.search(rf"(?<![\d.,]){re.escape(number)}(?![\d])", squashed) is not None
+
+
+def overlap_score(keys, text):
+    """(numbers with unit, bare numbers, key words) of the answer found in `text`."""
+    with_unit, bare, words = keys
+    squashed = _squash(text)
+    return (sum(_has_number(squashed, n) for n in with_unit), sum(_has_number(squashed, n) for n in bare),
+            sum(word in squashed for word in words))
+
+
+def answer_page(item, answer_text, index, texts=None):
+    """Page of the small chunk of item's parent that best overlaps the answer, or None (single-page parent,
+    no small chunk text, or no overlap). Ties keep the earliest page. `texts`: {chunk_id: text} for
+    chunks without inline text (the index payload keeps none; child_texts)."""
+    parent = index.parents.get(item.get("parent_chunk_id"))
+    if not parent:
+        return None
+    start, end = parent.get("pdf_page_start"), parent.get("pdf_page_end") or parent.get("pdf_page_start")
+    if start is None or end is None or end - start < 1:
+        return None
+    keys = answer_keys(answer_text)
+    if not any(keys):
+        return None
+    best, best_score = None, (0, 0, 0)
+    children = [c for c in index.chunks if c.get("parent_chunk_id") == parent["chunk_id"]]
+    for child in sorted(children, key=lambda c: c.get("pdf_page_start") or 0):
+        text = child.get("text") or (texts or {}).get(child["chunk_id"]) or ""
+        score = overlap_score(keys, text)
+        if score > best_score and child.get("pdf_page_start") is not None:
+            best, best_score = child.get("pdf_page_start"), score
+    return best
+
+
+def match_cited_pages(llm_evidence, numbers, answer_text, index):
+    """(llm_evidence with the cited items' pdf_page moved to answer_page where found, log info)."""
+    texts = None
+    if any(c.get("parent_chunk_id") and not c.get("text") for c in index.chunks):
+        try:
+            texts = child_texts(index)
+        except Exception:  # noqa: BLE001  no texts -> start pages
+            texts = None
+    out, moved = list(llm_evidence), []
+    for n in numbers:
+        if not 1 <= n <= len(out):
+            continue
+        item = out[n - 1]
+        page = answer_page(item, answer_text, index, texts)
+        if page is not None and page != item.get("pdf_page"):
+            moved.append({"number": n, "parent_chunk_id": item.get("parent_chunk_id"),
+                          "from": item.get("pdf_page"), "to": page})
+            out[n - 1] = {**item, "pdf_page": page, "printed_page": None}
+    return out, {"rule": "answer_match", "moved": moved}
+
+
 # ---------------------------------------------------------------- answer
 
 _LOG_LOCK = threading.Lock()
@@ -1543,7 +1638,14 @@ def _answer(question, request_id, started, state):
                     order = {"mode": "cited_first", "applied": False,
                              "retrieval_pages": [[e["document_id"], e["pdf_page"]] for e in evidence]}
                     if generated.get("cited"):
-                        evidence = cited_evidence(evidence, llm_evidence, generated["cited"])
+                        cited_from = llm_evidence
+                        if DEFAULTS.get("evidence_page", "start") == "answer_match":
+                            try:
+                                cited_from, record["evidence_page"] = match_cited_pages(
+                                    llm_evidence, generated["cited"], text, index)
+                            except Exception as error:  # noqa: BLE001  keep the start pages
+                                record["evidence_page"] = {"rule": "answer_match", "error": error_text(error)}
+                        evidence = cited_evidence(evidence, cited_from, generated["cited"])
                         order["applied"] = True
                     record["evidence_order"] = order
             else:

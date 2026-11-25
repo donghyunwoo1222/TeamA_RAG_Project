@@ -561,6 +561,68 @@ class JbAnswerTest(unittest.TestCase):
         with patch.dict(jb.DEFAULTS, {"evidence_order": "cited"}), self.assertRaises(ValueError):
             jb.check_defaults()
 
+    # ------------------------------------------------------------ evidence_page "answer_match" (EXP-012 / EXP-022)
+
+    def two_page_result(self):
+        """[1] = a parent over PDF p.622-623 whose 470 W row is on p.623, [2] = a one-page parent (p.630)."""
+        doc = "MAN-LASER-L2000"
+        wide = {**parent("L#p622#01", 622, "소비 전력", doc=doc), "pdf_page_end": 623}
+        single = parent("L#p630#01", 630, "용지 용량", doc=doc)
+        children = [
+            {"chunk_id": "L#p622#01-c1", "document_id": doc, "parent_chunk_id": "L#p622#01",
+             "pdf_page_start": 622, "pdf_page_end": 622, "text": "소비 전력 | 대기 | 6.5 W"},
+            {"chunk_id": "L#p622#01-c2", "document_id": doc, "parent_chunk_id": "L#p622#01",
+             "pdf_page_start": 623, "pdf_page_end": 623, "text": "| 인쇄 중 | 470 W |"},
+            {"chunk_id": "L#p630#01-c1", "document_id": doc, "parent_chunk_id": "L#p630#01",
+             "pdf_page_start": 630, "pdf_page_end": 630, "text": "용지함 250매 인쇄 중 470 W"},
+        ]
+        index = FakeIndex([wide, single])
+        index.chunks += children
+        return fake_result(index, [(0, 0.05), (1, 0.04)])
+
+    def answer_match(self, text, rule="answer_match"):
+        with patch.object(jb, "NEIGHBOR", {"enabled": False}), \
+                patch.dict(jb.DEFAULTS, {"evidence_order": "cited_first", "evidence_page": rule}):
+            return self.run_answer(self.two_page_result(), generation=True, llm=FakeLLM(text))
+
+    def test_answer_match_moves_to_value_page(self):
+        response = self.answer_match("인쇄 중 소비 전력은 470 W입니다.\n근거: [1]")
+        # value page first; the retrieval-order fill still lists the parent start (another page, dedup as before)
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [623, 622, 630])
+        self.assertEqual(self.logged[0]["evidence_page"]["moved"],
+                         [{"number": 1, "parent_chunk_id": "L#p622#01", "from": 622, "to": 623}])
+        response = self.answer_match("인쇄 중 소비 전력은 470 W입니다.\n근거: [1]", rule="start")   # off: as before
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [622, 630])
+        self.assertNotIn("evidence_page", self.logged[0])
+
+    def test_answer_match_without_overlap_keeps_start(self):
+        response = self.answer_match("제어판에서 변경할 수 있습니다.\n근거: [1]")
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [622, 630])
+        self.assertEqual(self.logged[0]["evidence_page"]["moved"], [])
+        index = self.two_page_result()["index"]
+        item = {"parent_chunk_id": "L#p622#01", "pdf_page": 622}
+        self.assertIsNone(jb.answer_page(item, "70 W입니다.", index))        # 70 W is not 470 W / 6.5 W
+        self.assertEqual(jb.answer_page(item, "6.5 W입니다.", index), 622)
+
+    def test_answer_match_single_page_parent_unchanged(self):
+        response = self.answer_match("용지함에는 250매를 넣을 수 있습니다.\n근거: [2]")
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [630, 622])
+        self.assertEqual(self.logged[0]["evidence_page"]["moved"], [])
+        index = self.two_page_result()["index"]
+        index.chunks[-1] = {**index.chunks[-1], "pdf_page_start": 631}       # even a stray child page
+        self.assertIsNone(jb.answer_page({"parent_chunk_id": "L#p630#01"}, "250매", index))
+
+    def test_answer_match_refusal_has_no_evidence(self):
+        for text in ("[NO_ANSWER]\n근거: [1]", "설명서에서 확인되지 않습니다.\n근거: [1]"):
+            response = self.answer_match(text)
+            self.assertTrue(response["abstained"], text)
+            self.assertEqual(response["evidence"], [])
+            self.assertNotIn("evidence_page", self.logged[0])
+
+    def test_evidence_page_is_checked(self):
+        with patch.dict(jb.DEFAULTS, {"evidence_page": "answer"}), self.assertRaises(ValueError):
+            jb.check_defaults()
+
 
 class MergePageTablesTest(unittest.TestCase):
     """parse.py --merge-page-tables: rules for a table continued on the next page."""
