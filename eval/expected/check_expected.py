@@ -86,7 +86,7 @@ def main() -> None:
                 seen_questions.add(q)
             if row.get("structure") not in STRUCTURES:
                 errors.append(f"{rid}: invalid structure {row.get('structure')!r}")
-            if row.get("evidence_form") not in {"table_cell", "table_row", "footnote", "page_split", "figure", "body"}:
+            if row.get("evidence_form") not in {"table_cell", "table_row", "footnote", "page_split", "figure", "body", "multi_page"}:
                 errors.append(f"{rid}: invalid evidence_form {row.get('evidence_form')!r}")
             models = row.get("models")
             if not isinstance(models, list) or not models:
