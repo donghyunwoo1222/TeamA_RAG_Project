@@ -3,6 +3,7 @@
 import re
 from collections import defaultdict
 
+from .manual_facts import INK_MANUAL
 from .manual_tables import GROUP, MODEL, Table, appendix_tables
 from .official import ABSTENTION
 
@@ -29,6 +30,7 @@ FAX_GROUP_ROW = re.compile(
     r"\s+(?P<groups>\d+)[ \t]+(?P<numbers>\d+)[ \t]*(?:\n|$)",
     re.I | re.ASCII,
 )
+INK_GROUP_NUMBER_LIMIT = re.compile(r"큰\s*그룹에\s*최대\s*(\d+)\s*개의\s*번호를\s*할당할\s*수\s*있습니다")
 FAX_GROUP_MEMBERS = re.compile(r"그룹\s*(?:당|내|안|(?:한|1|하나의)\s*개(?:당|에|의)?|하나(?:당|에)?)")
 FAX_GROUP_COUNT = re.compile(r"최대\s*그룹\s*수|그룹\s*수[^?\n]{0,20}(?:최대|한도|몇)")
 
@@ -490,7 +492,7 @@ def fax_group_table_values(text):
 
 
 def fax_group_table_answer(question, pages, grounding):
-    """Resolve the requested column from the direct, model-specific table."""
+    """Resolve the group limit from a model-specific table or inkjet procedure."""
     if not re.search(r"최대|몇|용량|한도|얼마", question) or re.search(r"릴레이|도메인", question):
         return None
     numbers = bool(FAX_GROUP_MEMBERS.search(question) and re.search(r"번호|연락처", question))
@@ -504,7 +506,14 @@ def fax_group_table_answer(question, pages, grounding):
         key = f"{page['document_id']}#p{page['pdf_page']}"
         if grounding["unknown_models"] or not set(requested) <= set(grounding["source_models"].get(key, ())):
             continue
-        values = fax_group_table_values(page["text"])
+        text = page["text"]
+        if (numbers and len(requested) == 1 and page["document_id"] == INK_MANUAL
+                and re.search(r"^동보 전송 그룹 설정$", text, re.M)
+                and (scope := RELATED_MODELS.search(text)) and requested[0] in MODEL.findall(scope[1])
+                and (limit := INK_GROUP_NUMBER_LIMIT.search(text, scope.end()))):
+            return {"answer": f"{requested[0]}에서는 큰 그룹 하나에 번호를 최대 {limit[1]}개 할당할 수 있습니다.",
+                    "evidence": [page_reference(key)], "abstained": False}
+        values = fax_group_table_values(text)
         if not set(requested) <= values.keys():
             continue
         column = int(numbers)
