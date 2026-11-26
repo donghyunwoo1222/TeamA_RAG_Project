@@ -32,21 +32,23 @@ DH_LLM_QUERY_REWRITE=on
 
 ## 토큰 절감 옵션
 
-두 옵션 모두 기본값은 `off`이며 `.env`에서 켭니다. `off`일 때는 기존 동작과 요청 내용이 같습니다.
+세 옵션 모두 기본값은 `off`이며 `.env`에서 켭니다. `off`일 때는 기존 동작과 요청 내용이 같습니다.
 
 | 설정 | `on`일 때 |
 | --- | --- |
 | `DH_RULE_FIRST` | 단일 질문(`DH_MANUAL_TABLES=rows`)에서 생성 답을 쓰지 않는 결정 규칙(용지 무게, 급지 슬롯, Legal 복사, ADF 적재, QSG 전화 범위, 팩스 그룹, 검증된 설명서 사실, 주소록 길이, 사양·용량, 항목 없음)을 생성 호출 전에 확인합니다. 규칙이 답을 정하면 LLM을 호출하지 않고 `usage.llm_skipped=true`, 토큰 0으로 반환합니다. 기본 순서와 달리 이 규칙들이 생성 답의 근거 검사(`missing_requested_fact`, 수동 급지 걸림 근거 재확인)보다 먼저 실행됩니다. |
 | `DH_LEAN_PROMPT` | 보내는 페이지에 표 행 근거(`grounding.rows`)가 없으면 행 관련 지시와 `row_claims` 스키마를, 빠른 설정 가이드 페이지가 없으면 가이드 관련 지시를 뺍니다. 복합 질문은 한 항목이라도 필요한 지시는 공통 지시에 남깁니다. 제한 인용(`limitation`) 지시와 스키마는 항상 보냅니다. |
+| `DH_EVIDENCE_DEDUP` | 표 행 근거(`grounding.rows`)로 이미 전달되는 복원 행의 `행 요약:` 줄을 페이지 발췌에서 뺍니다. 원문 행과 `grounding.rows`는 그대로 보냅니다. |
 
 ```dotenv
 DH_RULE_FIRST=on
 DH_LEAN_PROMPT=on
+DH_EVIDENCE_DEDUP=on
 ```
 
 ## 예약 설정 키
 
-`DH_EVIDENCE_DEDUP`, `DH_EVIDENCE_RERANK`, `DH_INDEX_VERSION`(`v2`/`v3`), `DH_EMBED_CACHE`는 [작업 분할 문서](../../docs/2026-11-26-dhs-retrieval-token-workstreams.md)의 작업 B·C·E·A2가 구현할 키입니다. 지금은 값 검증만 하고 동작에 영향이 없습니다.
+`DH_EVIDENCE_RERANK`, `DH_INDEX_VERSION`(`v2`/`v3`), `DH_EMBED_CACHE`는 [작업 분할 문서](../../docs/2026-11-26-dhs-retrieval-token-workstreams.md)의 작업 C·E·A2가 구현할 키입니다. 지금은 값 검증만 하고 동작에 영향이 없습니다.
 
 ## 설정 확인과 LLM 호출 로그
 
