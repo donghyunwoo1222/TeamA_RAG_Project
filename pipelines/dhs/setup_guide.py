@@ -82,8 +82,17 @@ def ink_phone_model(question):
     return None
 
 
+def asks_phone_step(question):
+    """Context only (not the rule answer): any inkjet model plus the phone-line setup step,
+    including two-model and compound questions that ink_phone_model leaves out."""
+    models = set(re.findall(r"\b(?:DCP|MFC|HL)-[A-Z0-9]+\b", question.upper(), re.ASCII))
+    return bool(models and models <= set(MODELS[INK].split())
+                and re.search(r"전화선.{0,20}(?:연결|단계|포트)|(?:설치|단계).{0,20}전화선", question)
+                and "어떻게" not in question)  # a how-to question wants the procedure, not the scope line
+
+
 def include_phone_scope(context, question):
-    if not ink_phone_model(question):
+    if not asks_phone_step(question):
         return context
     excerpt = f"빠른 설정 가이드 3단계 · 전화선 코드 연결\n{INK_PHONE_SCOPE}"
     for i, page in enumerate(context):
