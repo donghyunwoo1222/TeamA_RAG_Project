@@ -60,6 +60,25 @@ class LimitationEvidenceTest(unittest.TestCase):
                                "작동 온도는 10–35 °C입니다.", None)
         self.assertIs(positive["abstained"], False)
 
+    def test_no_to_proposed_method_is_not_unsupported_feature_claim(self):
+        source = "처음 사용할 때는 네트워크 설정을 완료한 다음 인쇄합니다."
+        question = "MFC-L2885DW에서 연결만 하면 바로 인쇄할 수 있나요?"
+        for supplied in (None, "제한 문장으로 잘못 표시된 텍스트"):
+            with self.subTest(supplied=supplied):
+                result = self.answer(question, source,
+                                     "아니요. 먼저 네트워크 설정을 완료해야 합니다.", supplied)
+                self.assertFalse(result["abstained"])
+                self.assertEqual(result["evidence"], [
+                    {"document_id": self.document, "pdf_page": 120},
+                ])
+
+    def test_bare_no_and_unsupported_feature_still_abstain(self):
+        source = "다른 모델의 자동 양면 스캔 절차입니다."
+        question = "MFC-L2885DW에서 자동 양면 스캔이 되나요?"
+        for answer in ("아니요.", "아니요. 안 됩니다.", "불가", "아니요. 자동 양면 스캔을 지원하지 않습니다."):
+            with self.subTest(answer=answer):
+                self.assertTrue(self.answer(question, source, answer, None)["abstained"])
+
 
 if __name__ == "__main__":
     unittest.main()

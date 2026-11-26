@@ -102,9 +102,10 @@ def resolve_grounded_citations(output, grounding):
 
 # A positive model list is not evidence that other models lack the feature.
 NEGATIVE_ANSWER = re.compile(
-    r"^\s*(?:아니요|불가)|지원(?:되|하)지\s*않|(?:사용|연결|스캔|인쇄|복사|작동)(?:할|될)\s*수\s*없"
+    r"^\s*(?:아니요\s*[.!?]?\s*$|불가|아니요\s*[.!?,]?\s*안\s*됩)"
+    r"|지원(?:되|하)지\s*않|(?:사용|연결|스캔|인쇄|복사|작동)(?:할|될)\s*수\s*없"
     r"|(?:불가(?:합니다|입니다|하다|[.!?])|불가능|미지원)|지원\s*대상(?:이|은|에)?\s*(?:아니|아닙|해당하지\s*않)|(?:용지함|인터페이스|포트|기능)(?:은|는|이|가)?\s*없"
-    r"|(?:되|작동하지)\s*않",
+    r"|(?:되|작동하지)\s*않|[\w)](?:에서)?만\s*(?:사용|지원|작동|해당|가능|이용)",
 )
 EXPLICIT_LIMIT = re.compile(
     r"지원(?:되|하)지\s*않|(?:사용|연결|스캔|인쇄|복사|작동)(?:할|될)\s*수\s*없|작동하지\s*않"
@@ -120,8 +121,12 @@ SCOPED_FEATURES = (
 
 
 def limitation_supported(question, answer, limitation, citations, context):
+    # A negative answer to a proposed method is not necessarily a claim that
+    # the product lacks a feature. Check explicit limitations only for such claims.
+    if not NEGATIVE_ANSWER.search(re.sub(r"[*_]", "", answer)):
+        return True
     if limitation is None:
-        return not NEGATIVE_ANSWER.search(re.sub(r"[*_]", "", answer))
+        return False
 
     key = limitation["page"]
     if key not in citations or key not in context:
@@ -498,7 +503,8 @@ def validate_answer(output, question, context, draft, grounding, *, explicit_mod
             if abstained:
                 rule = "negative_without_explicit_limit" if output["limitation"] is None else "unsupported_limitation"
                 record_evaluation_event(rule)
-            if not abstained and explicit_model_limit and output["limitation"]:
+            if (not abstained and explicit_model_limit and output["limitation"]
+                    and NEGATIVE_ANSWER.search(re.sub(r"[*_]", "", checked_answer))):
                 abstained = not limitation_matches_models(question, output["limitation"], context)
                 if abstained:
                     record_evaluation_event("limitation_model_scope")
