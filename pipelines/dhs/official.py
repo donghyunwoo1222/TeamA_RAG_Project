@@ -137,7 +137,7 @@ def numbers(text):
     return {value.replace(",", "") for value in VALUE.findall(text)}
 
 
-def grounded_negative(question, answer, limitation, citations, context):
+def grounded_negative(question, answer, limitation, citations, context, parent=None):
     """DH_ANSWER_POLICY=v2: accept a negative answer only when the cited pages ground it.
 
     G1  a cited page has an explicit limit sentence (EXPLICIT_LIMIT) sharing wording with the answer;
@@ -164,7 +164,9 @@ def grounded_negative(question, answer, limitation, citations, context):
                 return True
     in_pages = set().union(*(numbers(text) for text in pages))
     claimed = numbers(plain)
-    if claimed and claimed <= in_pages | numbers(question) and claimed & in_pages:
+    # A compound item ("잉크젯은 최상의 품질 조건도…") may compare against a number that only the
+    # original question states ("34°C"), so the parent question's numbers count as given too.
+    if claimed and claimed <= in_pages | numbers(question) | numbers(parent or "") and claimed & in_pages:
         return True
     return bool(PREMISE_QUESTION.search(question))
 
@@ -181,9 +183,9 @@ def quote_split(text, quote):
     return before, bool(match)
 
 
-def limitation_supported(question, answer, limitation, citations, context):
+def limitation_supported(question, answer, limitation, citations, context, parent=None):
     if answer_policy() == "v2" and not _v1_limitation_supported(question, answer, limitation, citations, context):
-        return grounded_negative(question, answer, limitation, citations, context)
+        return grounded_negative(question, answer, limitation, citations, context, parent)
     return _v1_limitation_supported(question, answer, limitation, citations, context)
 
 
@@ -571,7 +573,8 @@ def validate_answer(output, question, context, draft, grounding, *, explicit_mod
                 # The cited section makes software execution a prerequisite. This
                 # specific denial describes an insufficient action, not feature absence.
                 checked_answer = POWER_ONLY_DENIAL.sub("", answer, count=1)
-            abstained = not limitation_supported(question, checked_answer, output["limitation"], citations[:5], context)
+            abstained = not limitation_supported(question, checked_answer, output["limitation"], citations[:5], context,
+                                                 original_question)
             if abstained:
                 rule = "negative_without_explicit_limit" if output["limitation"] is None else "unsupported_limitation"
                 record_evaluation_event(rule)
