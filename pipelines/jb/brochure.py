@@ -17,7 +17,10 @@ pymupdf get_text("dict")의 줄 bbox만으로 표를 다시 짠다.
   못 찾으면 표시를 그대로 두고 검토표에 적는다. 행 이름의 각주는 그 행의 모든 값에 붙는다
   (단 "미지원" 값에는 설명을 붙이지 않고 footnotes 필드에만 남긴다).
 
-실행: .venv/Scripts/python.exe -m pipelines.jb.brochure
+실행: .venv/Scripts/python.exe -m pipelines.jb.brochure [--merge | --merge-only]
+  --merge: 빌드 뒤 합본도 쓴다. chunks_Dp_qsg_bro.jsonl = qsg/chunks_Dp_qsg.jsonl + chunks_bro.jsonl,
+           chunks_B_qsg_bro.jsonl = qsg/chunks_B_qsg.jsonl + chunks_bro_B.jsonl (두 파일의 바이트를 그대로 이어 붙임).
+  --merge-only: PDF를 읽지 않고 기존 chunks_bro*.jsonl로 합본만 쓴다.
 """
 from __future__ import annotations
 
@@ -1004,11 +1007,61 @@ def write_jsonl(path, records):
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
 
+QSG_DIR = ROOT / "pipelines" / "jb" / "artifacts" / "qsg"
+# Merged chunking "Dp_qsg_bro" (brochure Step 4): {merged name: (base file, brochure file name)}.
+MERGED = {
+    "chunks_Dp_qsg_bro.jsonl": (QSG_DIR / "chunks_Dp_qsg.jsonl", "chunks_bro.jsonl"),
+    "chunks_B_qsg_bro.jsonl": (QSG_DIR / "chunks_B_qsg.jsonl", "chunks_bro_B.jsonl"),
+}
+
+
+def merge_files(base_path, extra_path, out_path):
+    """out = base bytes + extra bytes, both copied unchanged (like qsg.merge_file). Both must end with a
+    newline and the merged chunk_ids must stay unique. Written to a temp name, then renamed. Returns
+    (base records, extra records)."""
+    base, extra = Path(base_path).read_bytes(), Path(extra_path).read_bytes()
+    for path, data in ((base_path, base), (extra_path, extra)):
+        if not data or not data.endswith(b"\n"):
+            raise BrochureError(f"{path} is empty or does not end with a newline")
+    ids = [json.loads(line)["chunk_id"] for line in (base + extra).decode("utf-8").splitlines() if line.strip()]
+    dup = sorted(i for i, n in Counter(ids).items() if n > 1)
+    if dup:
+        raise BrochureError(f"{out_path}: duplicate chunk_id after merge, e.g. {dup[:3]}")
+    out_path = Path(out_path)
+    tmp = out_path.with_name(f"{out_path.stem}.building{out_path.suffix}")
+    try:
+        tmp.write_bytes(base + extra)
+        tmp.replace(out_path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    n_base = sum(1 for line in base.decode("utf-8").splitlines() if line.strip())
+    return n_base, len(ids) - n_base
+
+
+def merge(out_dir=OUT_DIR):
+    """Write the two merged files of chunking "Dp_qsg_bro" into out_dir from the brochure files there."""
+    out_dir = Path(out_dir)
+    for name, (base, extra) in MERGED.items():
+        n_base, n_extra = merge_files(base, out_dir / extra, out_dir / name)
+        print(f"  wrote {(out_dir / name).as_posix()}: {base.name} {n_base} + {extra} {n_extra} = {n_base + n_extra}")
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out-dir", "--out", dest="out", type=Path, default=OUT_DIR)
+    ap.add_argument("--merge", action="store_true",
+                    help="after building, also write chunks_Dp_qsg_bro.jsonl / chunks_B_qsg_bro.jsonl")
+    ap.add_argument("--merge-only", action="store_true",
+                    help="only merge the existing brochure chunk files with the QSG merged files (no PDF read)")
     args = ap.parse_args(argv)
     sys.stdout.reconfigure(encoding="utf-8")
+    if args.merge_only:
+        try:
+            return merge(args.out)
+        except BrochureError as e:
+            print(f"중단: {e}", file=sys.stderr)
+            return 1
     try:
         pages = convert()
     except BrochureError as e:
@@ -1030,6 +1083,12 @@ def main(argv=None):
     (args.out / "chunk_review.md").write_text(render_chunk_review(children, excluded, review),
                                               encoding="utf-8", newline="\n")
     print(json.dumps(chunk_summary(children, parents, excluded, review), ensure_ascii=False, indent=1))
+    if args.merge:
+        try:
+            return merge(args.out)
+        except BrochureError as e:
+            print(f"중단: {e}", file=sys.stderr)
+            return 1
     return 0
 
 

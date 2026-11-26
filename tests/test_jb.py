@@ -3094,5 +3094,137 @@ class DocHintTest(unittest.TestCase):
         self.assertEqual(record["doc_hint"]["reason"], "no_candidates_of_source")
 
 
+class BrochureMergedChunkingTests(unittest.TestCase):
+    """Brochure Step 4: chunking "Dp_qsg_bro" = Dp_qsg files + brochure chunk files (bytes unchanged)."""
+
+    def test_chunkings_and_defaults(self):
+        self.assertEqual(jb.DEFAULTS["chunking"], "Dp_qsg")
+        self.assertEqual((jb.CHUNKS_FILE, jb.PARENTS_FILE), jb.CHUNKINGS["Dp_qsg"])
+        self.assertEqual([p.name for p in jb.chunking_files("Dp_qsg_bro")],
+                         ["chunks_Dp_qsg_bro.jsonl", "chunks_B_qsg_bro.jsonl"])
+        with self.assertRaises(ValueError):
+            jb.chunking_files("nope")
+        jb.check_defaults()
+
+    def test_check_defaults_accepts_bro_and_rejects_unknown(self):
+        files = jb.CHUNKINGS["Dp_qsg_bro"]
+        with patch.object(jb, "CHUNKING", "Dp_qsg_bro"), patch.object(jb, "CHUNKS_FILE", files[0]), \
+                patch.object(jb, "PARENTS_FILE", files[1]):
+            jb.check_defaults()
+        with patch.object(jb, "CHUNKING", "Dp_qsg_bro"):  # files still the Dp_qsg pair
+            with self.assertRaisesRegex(ValueError, "Dp_qsg_bro"):
+                jb.check_defaults()
+        with patch.object(jb, "CHUNKING", "Dx"):
+            with self.assertRaisesRegex(ValueError, "not in"):
+                jb.check_defaults()
+
+    def test_index_files_follow_index_chunking(self):
+        index = FakeIndex([])
+        self.assertEqual(jb.index_files(index), (jb.CHUNKS_FILE, jb.PARENTS_FILE))
+        index.meta = {"config": {"chunking": "Dp_qsg_bro"}}
+        self.assertEqual(jb.index_files(index), jb.CHUNKINGS["Dp_qsg_bro"])
+        index.meta = {"config": {"chunking": "unknown"}}
+        self.assertEqual(jb.index_files(index), (jb.CHUNKS_FILE, jb.PARENTS_FILE))
+
+    def test_merge_files_copies_bytes_and_rejects_duplicates(self):
+        import tempfile
+        from pathlib import Path
+
+        from pipelines.jb import brochure
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            base = b'{"chunk_id": "a",  "text": "x"}\n{"chunk_id": "b"}\n'  # odd spacing must survive
+            extra = '{"chunk_id": "BRO-1", "text": "브로슈어"}\n'.encode("utf-8")
+            (tmp / "base.jsonl").write_bytes(base)
+            (tmp / "extra.jsonl").write_bytes(extra)
+            counts = brochure.merge_files(tmp / "base.jsonl", tmp / "extra.jsonl", tmp / "out.jsonl")
+            self.assertEqual(counts, (2, 1))
+            self.assertEqual((tmp / "out.jsonl").read_bytes(), base + extra)
+            (tmp / "dup.jsonl").write_bytes(b'{"chunk_id": "a"}\n')
+            with self.assertRaisesRegex(brochure.BrochureError, "duplicate"):
+                brochure.merge_files(tmp / "base.jsonl", tmp / "dup.jsonl", tmp / "out2.jsonl")
+            self.assertFalse((tmp / "out2.jsonl").exists())
+            (tmp / "nonl.jsonl").write_bytes(b'{"chunk_id": "c"}')
+            with self.assertRaisesRegex(brochure.BrochureError, "newline"):
+                brochure.merge_files(tmp / "base.jsonl", tmp / "nonl.jsonl", tmp / "out3.jsonl")
+
+    def test_merged_artifacts_are_base_plus_brochure(self):
+        from pipelines.jb import brochure
+
+        for name, (base, extra) in brochure.MERGED.items():
+            merged = brochure.OUT_DIR / name
+            if not merged.is_file():
+                self.skipTest(f"{name} not generated (python -m pipelines.jb.brochure --merge-only)")
+            self.assertEqual(merged.read_bytes(), base.read_bytes() + (brochure.OUT_DIR / extra).read_bytes())
+
+    def test_load_or_build_reuses_base_cache_and_embeds_only_new(self):
+        import tempfile
+        from pathlib import Path
+
+        import numpy as np
+
+        from pipelines.jb import embed as emb
+
+        class Embedder:
+            name, dim, usd_per_1m, input_format = "fake", 2, 0.02, None
+
+            def __init__(self):
+                self.calls, self.last_tokens = [], 0
+
+            def embed_documents(self, texts):
+                self.calls.append(list(texts))
+                self.last_tokens = 10 * len(texts)
+                return np.array([[float(len(t)), 1.0] for t in texts], dtype=np.float32)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            base_chunks = [{"chunk_id": "a", "embed_text": "aa"}, {"chunk_id": "b", "embed_text": "bb"}]
+            base_path = tmp / "base.jsonl"
+            base_path.write_text("".join(json.dumps(c) + "\n" for c in base_chunks), encoding="utf-8")
+            embedder = Embedder()
+            base_matrix, _meta, built = emb.load_or_build(embedder, base_chunks, base_path, "Dp_qsg", cache_dir=tmp)
+            self.assertTrue(built)
+            # b's text changed -> re-embedded; c is new; a is copied from the base cache
+            chunks = [{"chunk_id": "a", "embed_text": "aa"}, {"chunk_id": "b", "embed_text": "bbb"},
+                      {"chunk_id": "c", "embed_text": "c"}]
+            path = tmp / "merged.jsonl"
+            path.write_text("".join(json.dumps(c) + "\n" for c in chunks), encoding="utf-8")
+            reuse = {"chunking": "Dp_qsg", "chunks_path": base_path, "chunks": base_chunks}
+            matrix, meta, built = emb.load_or_build(embedder, chunks, path, "Dp_qsg_bro", cache_dir=tmp, reuse=reuse)
+            self.assertTrue(built)
+            self.assertEqual(embedder.calls[-1], ["bbb", "c"])
+            self.assertEqual(meta["reused"], {"from": "Dp_qsg", "count": 1, "embedded": 2})
+            self.assertEqual(meta["tokens"], 20)
+            np.testing.assert_array_equal(matrix[0], base_matrix[0])
+            self.assertEqual(matrix[1].tolist(), [3.0, 1.0])
+            # second call: own cache hit, nothing embedded
+            _m, _meta, built = emb.load_or_build(embedder, chunks, path, "Dp_qsg_bro", cache_dir=tmp, reuse=reuse)
+            self.assertFalse(built)
+            self.assertEqual(len(embedder.calls), 2)
+            # base cache stale (base file changed) -> no reuse, everything embedded
+            base_path.write_text(base_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+            for p in emb.cache_paths("fake", "Dp_qsg_bro", tmp):
+                p.unlink()
+            _m, meta, _b = emb.load_or_build(embedder, chunks, path, "Dp_qsg_bro", cache_dir=tmp, reuse=reuse)
+            self.assertNotIn("reused", meta)
+            self.assertEqual(embedder.calls[-1], ["aa", "bbb", "c"])
+
+    def test_chunk_view_reads_chosen_chunking(self):
+        from pipelines.jb import chunk_view
+
+        files = jb.CHUNKINGS["Dp_qsg_bro"]
+        if not all(p.is_file() for p in files):
+            self.skipTest("Dp_qsg_bro files not generated")
+        import io
+        from contextlib import redirect_stdout
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            chunk_view.main(["--chunking", "Dp_qsg_bro", "--stats"])
+        self.assertIn("chunks_Dp_qsg_bro.jsonl", out.getvalue())
+        self.assertIn("BRO-INKJET-T830", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

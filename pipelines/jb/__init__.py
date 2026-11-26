@@ -250,10 +250,37 @@ EVIDENCE_PAGE_RULES = ("start", "answer_match")
 MANUAL_CHUNKS_FILE = ARTIFACTS / "chunks.jsonl"
 MANUAL_PARENTS_FILE = ARTIFACTS / "chunks_B.jsonl"
 QSG_ARTIFACTS = ARTIFACTS / "qsg"
-CHUNKS_FILE = QSG_ARTIFACTS / "chunks_Dp_qsg.jsonl"       # Manual D′ + reviewed QSG step chunks (supplement off)
-PARENTS_FILE = QSG_ARTIFACTS / "chunks_B_qsg.jsonl"       # Manual B + reviewed QSG step parents
+BROCHURE_ARTIFACTS = ARTIFACTS / "brochure"
+# DEFAULTS["chunking"] -> (small chunks file, parents file). The embedding cache of a chunking listed in
+# CHUNKING_BASE is reused for the chunks it shares with its base (same chunk_id and text), so only new chunks
+# are embedded (embed.load_or_build reuse=).
+CHUNKINGS = {
+    "Dp_qsg": (QSG_ARTIFACTS / "chunks_Dp_qsg.jsonl",              # Manual D′ + reviewed QSG step chunks
+               QSG_ARTIFACTS / "chunks_B_qsg.jsonl"),              # Manual B + reviewed QSG step parents
+    "Dp_qsg_bro": (BROCHURE_ARTIFACTS / "chunks_Dp_qsg_bro.jsonl",  # Dp_qsg + brochure chunks (brochure Step 4)
+                   BROCHURE_ARTIFACTS / "chunks_B_qsg_bro.jsonl"),  # B_qsg + brochure parents
+}
+CHUNKING_BASE = {"Dp_qsg_bro": "Dp_qsg"}
 RETRIEVER = DEFAULTS["retriever"]               # "vector" (search A) or "hybrid" (search B)
 CHUNKING = DEFAULTS["chunking"]               # embedding cache slug: data/.indexes/jb/emb_{model}_{CHUNKING}.npy
+CHUNKS_FILE, PARENTS_FILE = CHUNKINGS.get(CHUNKING, CHUNKINGS["Dp_qsg"])  # check_defaults rejects unknown names
+
+
+def chunking_files(chunking=None):
+    """(chunks file, parents file) of a chunking name; None = the module's CHUNKS_FILE / PARENTS_FILE."""
+    if chunking is None:
+        return CHUNKS_FILE, PARENTS_FILE
+    if chunking not in CHUNKINGS:
+        raise ValueError(f"chunking {chunking!r} not in {tuple(CHUNKINGS)}")
+    return CHUNKINGS[chunking]
+
+
+def index_files(index):
+    """(chunks file, parents file) the index was built from (its meta config chunking), else the defaults."""
+    chunking = ((getattr(index, "meta", None) or {}).get("config") or {}).get("chunking")
+    if chunking == CHUNKING or chunking not in CHUNKINGS:
+        return CHUNKS_FILE, PARENTS_FILE
+    return CHUNKINGS[chunking]
 EMBEDDER = DEFAULTS["embedder"]                 # embed.make_embedder key: text-embedding-3-small, 1,536 dims
 HYBRID = DEFAULTS["hybrid"]                     # = retrieve.STEP4_HYBRID
 RERANK = DEFAULTS["rerank"]                     # None: Hybrid order (search B); run_search reads DEFAULTS
@@ -334,7 +361,11 @@ def check_defaults():
     problems = []
     if RETRIEVER not in RETRIEVERS:
         problems.append(f"RETRIEVER {RETRIEVER!r} not in {RETRIEVERS}")
-    manual_chunking = CHUNKING.removesuffix("_qsg")
+    if CHUNKING not in CHUNKINGS:
+        problems.append(f"CHUNKING {CHUNKING!r} not in {tuple(CHUNKINGS)}")
+    elif (CHUNKS_FILE, PARENTS_FILE) != CHUNKINGS[CHUNKING]:
+        problems.append(f"CHUNKS_FILE / PARENTS_FILE {CHUNKS_FILE.name} / {PARENTS_FILE.name} != {CHUNKING!r} files")
+    manual_chunking = CHUNKING.removesuffix("_bro").removesuffix("_qsg")
     if chunk.DEFAULT_STRATEGY != manual_chunking:
         problems.append(f"chunk.DEFAULT_STRATEGY {chunk.DEFAULT_STRATEGY!r} != manual chunking {manual_chunking!r}")
     if {**rt.STEP4_HYBRID, "weights": list(rt.STEP4_HYBRID["weights"])} != HYBRID:
@@ -487,8 +518,9 @@ def _write_then_swap(final, run):
         tmp_excluded.unlink(missing_ok=True)
 
 
-def ensure_chunks(data_dir):
-    """Ensure the manual pair exists, then deterministically merge reviewed QSG chunks (no supplements)."""
+def ensure_chunks(data_dir, chunking=None):
+    """Ensure the manual pair exists, then deterministically merge reviewed QSG chunks (no supplements).
+    chunking "Dp_qsg_bro" also merges the existing brochure chunk files (brochure.merge, bytes unchanged)."""
     from pipelines.jb import chunk, parse
 
     if not (MANUAL_CHUNKS_FILE.is_file() and MANUAL_PARENTS_FILE.is_file()):
@@ -511,6 +543,17 @@ def ensure_chunks(data_dir):
     print("jb: merge reviewed QSG step chunks (supplement off)")
     qsg.main(["--supplement", "off", "--merge", "--out-dir", str(QSG_ARTIFACTS),
               "--manual-children", str(MANUAL_CHUNKS_FILE), "--manual-parents", str(MANUAL_PARENTS_FILE)])
+    if (chunking or CHUNKING) == "Dp_qsg_bro":
+        from pipelines.jb import brochure
+
+        missing = [name for name in ("chunks_bro.jsonl", "chunks_bro_B.jsonl")
+                   if not (BROCHURE_ARTIFACTS / name).is_file()]
+        if missing:
+            print("jb: brochure chunks missing -> brochure (spec tables + chunks)")
+            if brochure.main(["--out-dir", str(BROCHURE_ARTIFACTS)]):
+                raise ValueError("jb: brochure chunk generation failed")
+        print("jb: merge brochure chunks into Dp_qsg_bro")
+        brochure.merge(BROCHURE_ARTIFACTS)
 
 
 def compact_chunk(chunk, with_text=False):
@@ -531,7 +574,9 @@ def package_version(name):
         return None
 
 
-def build_index(data_dir):
+def build_index(data_dir, chunking=None):
+    """Build data/.indexes/jb/ from DEFAULTS["chunking"], or from `chunking` (a CHUNKINGS name) when given.
+    The chunking is recorded in the index meta; answer() picks the chunk files by it (index_files)."""
     import numpy as np
 
     from pipelines.jb import embed as emb
@@ -539,12 +584,15 @@ def build_index(data_dir):
 
     data_dir = Path(data_dir)
     check_defaults()
+    chunking = chunking or CHUNKING
+    chunks_file, parents_file = chunking_files(chunking)
     check_pdfs(data_dir)
-    ensure_chunks(data_dir)
-    chunks_sha, parents_sha = sha256_file(CHUNKS_FILE), sha256_file(PARENTS_FILE)
-    print(f"jb: {CHUNKS_FILE.name} sha256 {chunks_sha}")
-    print(f"jb: {PARENTS_FILE.name} sha256 {parents_sha}")
-    chunks, parents = rt.load_chunks(CHUNKS_FILE, PARENTS_FILE)
+    ensure_chunks(data_dir, chunking)
+    chunks_sha, parents_sha = sha256_file(chunks_file), sha256_file(parents_file)
+    print(f"jb: chunking {chunking}")
+    print(f"jb: {chunks_file.name} sha256 {chunks_sha}")
+    print(f"jb: {parents_file.name} sha256 {parents_sha}")
+    chunks, parents = rt.load_chunks(chunks_file, parents_file)
 
     tokenizer, reason = rt.make_bm25_tokenizer()
     if tokenizer is None:
@@ -557,14 +605,28 @@ def build_index(data_dir):
     if embedder is None:
         raise ValueError(f"jb: embedding backend {EMBEDDER} unavailable: {reason}")
     index_dir = data_dir / ".indexes" / "jb"
-    matrix, emb_meta, built = emb.load_or_build(embedder, chunks, CHUNKS_FILE, CHUNKING, cache_dir=index_dir)
-    state = "embedded now" if built else f"cache reused ({emb_meta['created_at']})"
+    reuse = None
+    base = CHUNKING_BASE.get(chunking)
+    if base:
+        base_file = chunking_files(base)[0]
+        if base_file.is_file():
+            reuse = {"chunking": base, "chunks_path": base_file, "chunks": rt.read_jsonl(base_file)}
+    matrix, emb_meta, built = emb.load_or_build(embedder, chunks, chunks_file, chunking, cache_dir=index_dir,
+                                                reuse=reuse)
+    if not built:
+        state = f"cache reused ({emb_meta['created_at']})"
+    elif emb_meta.get("reused"):
+        r = emb_meta["reused"]
+        state = (f"reused {r['count']} vectors from emb_{embedder.name}_{r['from']}, embedded {r['embedded']} new "
+                 f"chunks now ({emb_meta.get('tokens')} tokens, ${emb_meta.get('cost_usd')})")
+    else:
+        state = f"embedded now ({emb_meta.get('tokens')} tokens)"
     print(f"jb: {embedder.name} {matrix.shape[0]}x{matrix.shape[1]}, {state}")
 
     config = {
         "format": INDEX_FORMAT,
         "retriever": RETRIEVER,
-        "chunking": CHUNKING,
+        "chunking": chunking,
         "hybrid": HYBRID,
         "bm25": {"text": "embed_text", "tokenizer": "model codes + kiwipiepy NN*/VV*/VA*/SL/SN",
                  "kiwipiepy": package_version("kiwipiepy"), "rank_bm25": package_version("rank_bm25")},
@@ -577,9 +639,9 @@ def build_index(data_dir):
     meta = {
         "index_run_id": hashlib.sha256(run_source.encode("utf-8")).hexdigest()[:12],
         "created_at": datetime.now().isoformat(timespec="seconds"),
-        "chunks_file": CHUNKS_FILE.name,
+        "chunks_file": chunks_file.name,
         "chunks_sha256": chunks_sha,
-        "parents_file": PARENTS_FILE.name,
+        "parents_file": parents_file.name,
         "parents_sha256": parents_sha,
         "chunks": len(chunks),
         "parents": len(used_parents),
@@ -1187,10 +1249,11 @@ def chunk_texts(path, _modified_ns):
 
 
 def child_texts(index):
-    """{chunk_id: text} when CHUNKS_FILE is the file the index was built from, else None."""
-    if not CHUNKS_FILE.is_file():
+    """{chunk_id: text} when the index's chunks file (index_files) is the file it was built from, else None."""
+    chunks_file = index_files(index)[0]
+    if not chunks_file.is_file():
         return None
-    sha, texts = chunk_texts(CHUNKS_FILE, CHUNKS_FILE.stat().st_mtime_ns)
+    sha, texts = chunk_texts(chunks_file, chunks_file.stat().st_mtime_ns)
     return texts if sha == index.meta.get("chunks_sha256") else None
 
 
@@ -1457,10 +1520,11 @@ def attach_neighbors(evidence, index, max_added):
     """(LLM evidence with attached parents, attached evidence items, log info). Attached parents go right
     before the parent they precede; a parent already in the evidence is not attached again."""
     info = {"enabled": True, "max_added": max_added, "added": []}
-    if not PARENTS_FILE.is_file():
+    parents_file = index_files(index)[1]
+    if not parents_file.is_file():
         info["skipped"] = "parents_file_missing"
         return evidence, [], info
-    sha, previous, records = parent_order(PARENTS_FILE, PARENTS_FILE.stat().st_mtime_ns)
+    sha, previous, records = parent_order(parents_file, parents_file.stat().st_mtime_ns)
     if sha != index.meta.get("parents_sha256"):
         info["skipped"] = "parents_file_differs_from_index"
         return evidence, [], info

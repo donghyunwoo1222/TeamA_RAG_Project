@@ -349,28 +349,71 @@ def cache_paths(model_slug, chunking, cache_dir=CACHE_DIR):
     return cache_dir / f"{stem}.npy", cache_dir / f"{stem}.json"
 
 
-def load_or_build(embedder, chunks, chunks_path, chunking, text_field="embed_text", cache_dir=CACHE_DIR):
+def _cache_matches(meta, embedder, text_field, file_hash):
+    return (meta.get("chunks_sha256") == file_hash and meta.get("model") == embedder.name
+            and meta.get("dim") == embedder.dim and meta.get("text_field") == text_field
+            and meta.get("input_format") == getattr(embedder, "input_format", None))
+
+
+def reusable_vectors(embedder, chunks, text_field, reuse, cache_dir=CACHE_DIR):
+    """{position in chunks: vector} taken from another chunking's valid cache (reuse = {"chunking",
+    "chunks_path", "chunks"}): a chunk is reused only when the same chunk_id has the same embed text there.
+    {} when that cache is missing or no longer matches its chunks file."""
+    npy, meta_path = cache_paths(embedder.name, reuse["chunking"], cache_dir)
+    if not (npy.exists() and meta_path.exists()):
+        return {}
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    base_chunks = reuse["chunks"]
+    base_ids = [c["chunk_id"] for c in base_chunks]
+    if not _cache_matches(meta, embedder, text_field, sha256_file(reuse["chunks_path"])) or meta.get("chunk_ids") != base_ids:
+        return {}
+    base = np.load(npy)
+    if base.shape != (len(base_ids), embedder.dim):
+        return {}
+    text = {c["chunk_id"]: (pos, c.get(text_field) or c.get("text") or "") for pos, c in enumerate(base_chunks)}
+    out = {}
+    for pos, c in enumerate(chunks):
+        hit = text.get(c["chunk_id"])
+        if hit is not None and hit[1] == (c.get(text_field) or c.get("text") or ""):
+            out[pos] = base[hit[0]]
+    return out
+
+
+def load_or_build(embedder, chunks, chunks_path, chunking, text_field="embed_text", cache_dir=CACHE_DIR, reuse=None):
     """Return (matrix (n, dim) float32 normalised, meta dict, built: bool).
 
     The cache is reused when model, dim, text field, chunk_id order and the chunk file SHA-256
-    all match; otherwise every chunk is embedded again. meta also keeps the build time, tokens
-    and estimated cost of the run that made the cache.
+    all match; otherwise the chunks are embedded again. With `reuse` ({"chunking", "chunks_path",
+    "chunks"} of another chunking, e.g. Dp_qsg for Dp_qsg_bro), vectors of chunks with the same chunk_id
+    and text in that chunking's valid cache are copied and only the rest is embedded; meta["reused"] =
+    {"from", "count", "embedded"}. meta keeps the build time, tokens and estimated cost of the
+    embedding call of the run that made the cache (new chunks only when reused).
     """
     npy, meta_path = cache_paths(embedder.name, chunking, cache_dir)
     file_hash = sha256_file(chunks_path)
     ids = [c["chunk_id"] for c in chunks]
     if npy.exists() and meta_path.exists():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if (meta.get("chunks_sha256") == file_hash and meta.get("model") == embedder.name
-                and meta.get("dim") == embedder.dim and meta.get("text_field") == text_field
-                and meta.get("input_format") == getattr(embedder, "input_format", None)
-                and meta.get("chunk_ids") == ids):
+        if _cache_matches(meta, embedder, text_field, file_hash) and meta.get("chunk_ids") == ids:
             matrix = np.load(npy)
             if matrix.shape == (len(ids), embedder.dim):
                 return matrix, meta, False
     texts = [c.get(text_field) or c.get("text") or "" for c in chunks]
+    old = reusable_vectors(embedder, chunks, text_field, reuse, cache_dir) if reuse else {}
+    todo = [pos for pos in range(len(chunks)) if pos not in old]
     start = time.perf_counter()
-    matrix = embedder.embed_documents(texts)
+    if old:
+        matrix = np.zeros((len(chunks), embedder.dim), dtype=np.float32)
+        for pos, vec in old.items():
+            matrix[pos] = vec
+        if todo:
+            new = embedder.embed_documents([texts[pos] for pos in todo])
+            for row, pos in enumerate(todo):
+                matrix[pos] = new[row]
+        else:
+            embedder.last_tokens = 0
+    else:
+        matrix = embedder.embed_documents(texts)
     seconds = time.perf_counter() - start
     price = embedder.usd_per_1m
     tokens = int(embedder.last_tokens or 0) if price is not None and getattr(embedder, "tokens_reported", True) else None
@@ -391,6 +434,8 @@ def load_or_build(embedder, chunks, chunks_path, chunking, text_field="embed_tex
         "count": len(ids),
         "chunk_ids": ids,
     }
+    if old:
+        meta["reused"] = {"from": reuse["chunking"], "count": len(old), "embedded": len(todo)}
     cache_dir.mkdir(parents=True, exist_ok=True)
     np.save(npy, matrix.astype(np.float32))
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
