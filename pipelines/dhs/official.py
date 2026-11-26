@@ -108,7 +108,7 @@ NEGATIVE_ANSWER = re.compile(
 )
 EXPLICIT_LIMIT = re.compile(
     r"지원(?:되|하)지\s*않|(?:사용|연결|스캔|인쇄|복사|작동)(?:할|될)\s*수\s*없|작동하지\s*않"
-    r"|(?:선택|설치|연결|적용|작동|사용|수신|송신|인쇄|스캔)(?:하지|되지)\s*않"
+    r"|(?:선택|설치|연결|적용|작동|사용|수신|송신|인쇄|스캔|전환|진입)(?:하지|되지)\s*않"
     r"|(?:불가능|비지원|미지원|지원\s*안\s*함)|[\w)](?:에서)?만\s*(?:사용|지원|작동|해당|가능|이용)",
 )
 MODEL_ID = re.compile(r"\b(?:DCP|MFC|HL)-[A-Z0-9]+\b", re.I | re.ASCII)
@@ -155,7 +155,7 @@ def grounded_negative(question, answer, limitation, citations, context):
         page = context.get(limitation["page"])
         quote = " ".join(limitation["quote"].split())
         if limitation["page"] not in citations or page is None or not quote \
-                or quote not in " ".join(page["text"].split()):
+                or not quote_split(page["text"], quote)[1]:
             return False
     answer_words = set(WORD.findall(plain))
     for text in pages:
@@ -167,6 +167,18 @@ def grounded_negative(question, answer, limitation, citations, context):
     if claimed and claimed <= in_pages | numbers(question) and claimed & in_pages:
         return True
     return bool(PREMISE_QUESTION.search(question))
+
+
+def quote_split(text, quote):
+    """(text before the quote, found) for a verbatim quote in page text.
+
+    PDF extraction can break a Korean word across lines ("Wi-Fi Direct 또\\n는 전화선"), which
+    whitespace-normalizes to "또 는" while the model quotes "또는"; retry with all whitespace removed.
+    """
+    before, match, _ = " ".join(text.split()).partition(" ".join(quote.split()))
+    if not match:
+        before, match, _ = re.sub(r"\s+", "", text).partition(re.sub(r"\s+", "", quote))
+    return before, bool(match)
 
 
 def limitation_supported(question, answer, limitation, citations, context):
@@ -185,7 +197,7 @@ def _v1_limitation_supported(question, answer, limitation, citations, context):
     quote = " ".join(limitation["quote"].split())
     if not quote or not EXPLICIT_LIMIT.search(quote):
         return False
-    before, match, _ = " ".join(context[key]["text"].split()).partition(quote)
+    before, match = quote_split(context[key]["text"], quote)
     if not match:
         return False
     scope = re.search(r"\(([^()]*)\)\s*:\s*$", before)
@@ -595,7 +607,7 @@ def limitation_matches_models(question, limitation, context, grounding=None):
         return True
     original = context[limitation["page"]]["text"]
     quote = " ".join(limitation["quote"].split())
-    nearby = " ".join(original.split()).partition(quote)[0]
+    nearby = quote_split(original, quote)[0]
     scoped = re.search(r"\(([^()]*)\)\s*:\s*$", nearby)
     models = set(MODEL_ID.findall(quote.upper() + (scoped[1].upper() if scoped else "")))
     if not models:
