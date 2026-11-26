@@ -430,7 +430,9 @@ def paper_weight_request(question):
     amounts = PAPER_WEIGHT.findall(question)
     if (len(models) == len(amounts) == 1 and models <= CATALOG[LASER_MANUAL]
             and PAPER_WEIGHT_ROUTES.search(question) and "용지" in question
-            and not re.search(r"양면|ADF|원본|원고|복사|스캔", question, re.I)):
+            and not re.search(r"양면|ADF|원본|원고|복사|스캔", question, re.I)
+            # A sheet count ("260매를 적재") asks for tray capacity, which this weight-only rule never answers.
+            and not re.search(r"\d+\s*매|용량|적재", question)):
         return next(iter(models)), Decimal(amounts[0])
     return None
 

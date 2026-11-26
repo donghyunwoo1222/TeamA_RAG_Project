@@ -67,6 +67,18 @@ class AnswerPolicyTest(unittest.TestCase):
         answer = "아니요. DCP-L2605DW는 ADF 적용 모델 목록에 없으므로 자동 문서 공급을 지원하지 않습니다."
         self.assertFalse(supported("v2", question, answer, None, LIST_KEY, LIST_PAGE))
 
+    def test_g2_counts_numbers_from_the_parent_question(self):
+        # Compound item: "34°C" is only in the original question, not in the item text.
+        key, page = "MAN-INKJET-CVT830#p458", "온도 작동 시 10 - 35°C\n최상의 인쇄 품질 20 - 33°C"
+        item = "잉크젯은 최상의 품질 조건도 만족하나요"
+        parent = "사무실 온도가 34°C까지 오릅니다. DCP-T830DW는 작동 범위 안인가요? " + item
+        answer = "아니요. DCP-T830DW의 최상의 인쇄 품질 온도 범위는 20~33°C이므로 34°C에서는 만족하지 않습니다."
+        limit = {"page": key, "quote": "최상의 인쇄 품질 20 - 33°C"}
+        with patch.dict(os.environ, {"DH_ANSWER_POLICY": "v2"}):
+            pages = context((key, page))
+            self.assertFalse(official.limitation_supported(item, answer, limit, [key], pages))
+            self.assertTrue(official.limitation_supported(item, answer, limit, [key], pages, parent))
+
     def test_compound_model_scope_uses_trusted_page_map(self):
         # RSN-24/25: a page without its own model line takes its scope from grounding.source_models.
         key = "MAN-INKJET-CVT830#p51"
