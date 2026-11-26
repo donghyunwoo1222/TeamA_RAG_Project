@@ -130,10 +130,32 @@ def model_branches(text, models):
     from . import MODEL
 
     kept = []
-    for start, end in zip(starts, [*starts[1:], len(lines)]):
+    ends = [*starts[1:], len(lines)]
+    for start, end in zip(starts, ends):
         if models.intersection(model.upper() for model in MODEL.findall(lines[start])):
             kept.extend(lines[start:end])
+    if kept and not models.intersection(model.upper() for model in MODEL.findall(lines[starts[-1]])):
+        kept.extend(common_tail([lines[start:end] for start, end in zip(starts, ends)]))
     return ("\n".join(lines[:starts[0]]), "\n".join(kept)) if kept else None
+
+
+def common_tail(branches):
+    """Lines the last branch adds after the result lines every branch ends with.
+
+    A page-wide note ("보고서가 인쇄되지 않으면…") follows the last branch only. Every branch must
+    end its steps with the same non-empty lines, so a branch's own wrapped step never qualifies.
+    """
+    tails = []
+    for branch in branches:
+        last = max((index for index, line in enumerate(branch) if STEP.match(line)), default=None)
+        if last is None:
+            return []
+        tails.append(branch[last + 1:])
+    *earlier, final = tails
+    shared = earlier[0]
+    if not shared or any(tail != shared for tail in earlier) or final[:len(shared)] != shared:
+        return []
+    return final[len(shared):]
 
 
 def relevant_excerpt(text, question, score):
