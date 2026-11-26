@@ -921,6 +921,95 @@ class NeighborTest(unittest.TestCase):
         with patch.object(jb, "LLM_EVIDENCE_K", 8):                      # never below k
             self.assertEqual(jb.ask_llm_k("A? B?", 1, cfg), (8, 2))
 
+    def test_procedure_head(self):
+        """11/26 D4-09: part 2+ of a page starting at step 2+ gets the previous part (same section)."""
+        sec = ["네트워크", "WPS"]
+        parents = {
+            "D#p247#01": {"text": "WPS PIN 방법\nDCP-T730DW\n1. Wi-Fi을 누릅니다.", "section_path": sec,
+                          "applicable_models": ["DCP-T730DW"]},
+            "D#p247#02": {"text": "WPS PIN 방법\nDCP-T730DW\n4. LCD에 8자리 PIN이 표시됩니다.", "section_path": sec,
+                          "applicable_models": ["DCP-T730DW"]},
+            "D#p300#01": {"text": "다른 절\n본문", "section_path": ["다른"], "applicable_models": []},
+            "D#p300#02": {"text": "다른 절\n4. 단계", "section_path": ["또 다른"], "applicable_models": []},
+        }
+        with patch.object(jb, "body_lines", side_effect=lambda p: p["text"].split("\n")[2:]):
+            self.assertEqual(jb.procedure_head("D#p247#02", parents), ("D#p247#01", "procedure_head"))
+            self.assertEqual(jb.procedure_head("D#p247#01", parents), (None, None))      # first part
+            self.assertEqual(jb.procedure_head("D#p300#02", parents), (None, None))      # other section
+
+    def test_restore_power_icon(self):
+        """11/26 D4-22: '1. 을 길게 눌러 제품을 끕니다.' -> '1. 전원 버튼을 길게 눌러 제품을 끕니다.'"""
+        self.assertEqual(jb.restore_power_icon("1. 을 길게 눌러 제품을 끕니다. 열이 식도록"),
+                         "1. 전원 버튼을 길게 눌러 제품을 끕니다. 열이 식도록")
+        self.assertEqual(jb.restore_power_icon("• 를 길게 눌러 제품을 끕니다.\n6.\n을 눌러 제품을 켭니다."),
+                         "• 전원 버튼을 길게 눌러 제품을 끕니다.\n6.\n전원 버튼을 눌러 제품을 켭니다.")
+        for same in ("[설정]을 눌러 제품을 켭니다.", "을 눌러 준비 모드로 돌아갑니다.", "용지를 넣습니다."):
+            self.assertEqual(jb.restore_power_icon(same), same)
+
+    def test_shared_tails(self):
+        """11/26 D4-07: the note after model-group steps is shared with the earlier group's parent."""
+        sec = ["네트워크", "WLAN 보고서"]
+        parents = {
+            "L#p299#01": {"text": "WLAN 보고서 인쇄\n1. 메뉴를 누릅니다. 2. 시작을 누릅니다. 제품에서 WLAN 보고서를 인쇄합니다.",
+                          "section_path": sec, "applicable_models": ["HL-L2464DW"]},
+            "L#p299#02": {"text": "WLAN 보고서 인쇄\n1. [설정]을 누릅니다. 제품에서 WLAN 보고서를 인쇄합니다. "
+                                  "WLAN 보고서가 인쇄되지 않으면 1분 정도 기다렸다가 다시 인쇄해 보십시오.",
+                          "section_path": sec, "applicable_models": ["MFC-L2885DW"]},
+            "L#p300#01": {"text": "다른 절 본문입니다. 끝 문장입니다.", "section_path": ["a"], "applicable_models": ["A"]},
+            "L#p300#02": {"text": "다른 절 본문입니다. 끝 문장입니다. MFC-L2885DW 전용 안내입니다.",
+                          "section_path": ["a"], "applicable_models": ["B"]},
+        }
+        tails = jb.shared_tails(parents)
+        self.assertEqual(tails["L#p299#01"],
+                         ("L#p299#02", "WLAN 보고서가 인쇄되지 않으면 1분 정도 기다렸다가 다시 인쇄해 보십시오."))
+        self.assertNotIn("L#p300#01", tails)          # tail names a model code: group-specific
+        self.assertNotIn("L#p299#02", tails)          # the last parent is the source
+
+    def test_router_routes_and_slots(self):
+        """11/26 soft router: QSG / brochure words route; routed parents get slots, top-1 stays."""
+        self.assertEqual(jb.DEFAULTS["router"], {"routes": ["qsg", "brochure"], "per_route": 1})
+        self.assertEqual(jb.route_names("빠른 설정 가이드는 설정 실패 시 무엇을 하라고 하나요?"), ["qsg"])
+        self.assertEqual(jb.route_names("브로슈어 기준 인쇄 속도는?"), ["brochure"])
+        self.assertEqual(jb.route_names("복사 매수는 어떻게 지정하나요?"), [])
+        self.assertEqual(jb.route_names("메뉴 경로는?", {"routes": ["menu"]}), ["menu"])
+        chunks = [{"chunk_id": "MAN#p1#01", "document_id": "MAN", "parent_chunk_id": "MAN#p1#01"},
+                  {"chunk_id": "QSG#s7-b1", "document_id": "QSG-LASER", "parent_chunk_id": "QSG#s7"}]
+        self.assertEqual(jb.route_mask("qsg", chunks), [False, True])
+        parents = {"MAN#p1#01": {"chunk_id": "MAN#p1#01", "document_id": "MAN", "pdf_page_start": 1},
+                   "QSG#s7": {"chunk_id": "QSG#s7", "document_id": "QSG-LASER", "pdf_page_start": 2}}
+        cands = [{"parent_chunk_id": "MAN#p1#01"}, {"parent_chunk_id": "X"}, {"parent_chunk_id": "Y"}]
+        with patch("pipelines.jb.retrieve.parent_of", side_effect=lambda c, p: p[c["parent_chunk_id"]]):
+            out, info = jb.route_slots(cands, {"qsg": [1]}, chunks, parents, 2)
+        self.assertEqual([c["parent_chunk_id"] for c in out[:2]], ["MAN#p1#01", "QSG#s7"])
+        self.assertEqual(info["added"], ["QSG#s7"])
+        self.assertEqual(jb.route_slots(cands, {}, chunks, parents, 2), (cands, {}))
+
+    def test_ask_segments(self):
+        """11/26 D4-05: ask segments split after '?', only pieces with a question word."""
+        self.assertEqual(jb.ask_segments("전화선을 연결하고, 응답기도 답니다. 단자는 어디인가요? 벨은 몇 번인가요?"),
+                         ["전화선을 연결하고, 응답기도 답니다. 단자는 어디인가요?", "벨은 몇 번인가요?"])
+        q = "PC-FAX로 팩스를 보냅니다. 이 번호는 어디에 입력하나요? 또 다시 걸기를 누르면 최근 몇 개의 번호가 표시되나요?"
+        self.assertEqual(jb.ask_segments(q), ["PC-FAX로 팩스를 보냅니다. 이 번호는 어디에 입력하나요?",
+                                              "또 다시 걸기를 누르면 최근 몇 개의 번호가 표시되나요?"])
+        self.assertEqual(jb.ask_segments("복사 매수는 어떻게 지정하나요?"), [])
+
+    def test_ask_slots_keeps_top1_and_adds_ask_tops(self):
+        class FakeBM25:
+            def search(self, text, _mask, _k):
+                return [(2, 1.0)] if "다시 걸기" in text else [(1, 1.0)]
+        class FakeIndex:
+            chunks = [{"chunk_id": "c0", "parent_chunk_id": "P0"}, {"chunk_id": "c1", "parent_chunk_id": "P1"},
+                      {"chunk_id": "c9", "parent_chunk_id": "P9"}]
+            bm25 = FakeBM25()
+        cands = [{"parent_chunk_id": p} for p in ("P0", "P1", "P2", "P3", "P4", "P9")]
+        q = "번호는 어디에 입력하나요? 또 다시 걸기를 누르면 몇 개가 표시되나요?"
+        with patch("pipelines.jb.retrieve.model_mask", return_value=None):
+            out, info = jb.ask_slots(q, cands, FakeIndex(), ["MFC-T930DW"], 3)
+        self.assertEqual([c["parent_chunk_id"] for c in out[:3]], ["P0", "P1", "P9"])   # top-1 + both ask tops
+        self.assertEqual(info["moved"], [5])
+        same, none = jb.ask_slots("복사 매수는?", cands, FakeIndex(), [], 3)
+        self.assertEqual((same, none), (cands, {}))
+
     def test_balance_by_model(self):
         """11/26 D4-09: 2+ question models -> each model's best per_model parents inside the first k."""
         parents = {"L1": {"applicable_models": ["HL-L2464DW"]}, "L2": {"applicable_models": ["HL-L2464DW"]},
@@ -975,7 +1064,7 @@ class NeighborTest(unittest.TestCase):
         self.assertEqual(d["prompt_version"], "v6")                         # 11/26: compact v5 rules
         self.assertIs(d["abstain"]["text_rule"], True)
         self.assertEqual(d["abstain"]["threshold"], 0.0261)
-        self.assertEqual(d["llm_evidence"], {"k": 4, "per_ask": 2, "max": 6, "per_model": 2})  # 11/26
+        self.assertEqual(d["llm_evidence"], {"k": 4, "per_ask": 2, "max": 6, "per_model": 2, "ask_slots": True})
         self.assertIsNone(d["evidence_clip"])                                # off since 11/26 (D4-07/20/21)
         self.assertEqual(d["evidence_order"], "cited_first")
         self.assertIsNone(d["rewrite"])                                     # off since 11/26 (token budget)

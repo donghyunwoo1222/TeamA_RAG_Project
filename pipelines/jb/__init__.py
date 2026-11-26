@@ -181,7 +181,12 @@ DEFAULTS = {
     # "per_model" (11/26, D4-09: bge put three laser p.283 parents first, so the inkjet DCP-T730DW part got one
     # parent and was answered "확인되지 않습니다"): with 2+ question models, each model first gets its best
     # per_model parents (parent applicable_models), then the slots left follow the rank order. k is unchanged.
-    "llm_evidence": {"k": 4, "per_ask": 2, "max": 6, "per_model": 2},
+    # "ask_slots" (11/26, D4-05): a one-model question with 2+ asks is cut into ask segments (ask_segments);
+    # each segment's BM25 top parent that is already among the candidates gets a slot (the ranking's top-1
+    # always stays). On D4 the answer page of the second ask (p.224 "마지막 5개") came 1st this way while it
+    # sat 13th in the whole-question ranking.
+    # k unchanged; BM25 only (no API call). False = off.
+    "llm_evidence": {"k": 4, "per_ask": 2, "max": 6, "per_model": 2, "ask_slots": True},
     # Evidence clip (11/26, token budget): a parent longer than "tokens" (o200k) is sent as its first "head"
     # tokens (section start, table header) + " … " + a window around the small chunk the search matched
     # (starting "before" tokens above it). Parents within the limit are sent whole. None = whole parent (up to
@@ -192,6 +197,25 @@ DEFAULTS = {
     # (p.628 "WPA2-PSK") and D4-21 (p.284 "네 자리") for about 80 tokens saved per question. Option kept:
     # {"tokens": 400, "head": 60, "before": 40}.
     "evidence_clip": None,
+    # Shared tail (11/26, D4-07): a page whose procedure is split into model-group parents (#01 HL-L2464DW ...,
+    # #02 MFC-L2885DW ...) keeps the note after the steps ("WLAN 보고서가 인쇄되지 않으면 ... 1분 정도 기다렸다가")
+    # only in the last group's parent, so the other groups never see it. When an earlier group's parent ends
+    # with a sentence the last parent also has, the text after it in the last parent (no model codes, not a
+    # step) is appended to that parent in the answer prompt (shared_tails). 2 parents of the current index:
+    # laser p.299 (WLAN report), inkjet p.416 (sleep mode). Answer side only; no rebuild. False = off.
+    "shared_tail": True,
+    # Soft router (11/26): a question that names a source or asks for a menu path also gets a search limited to
+    # that route's chunks (BM25 + Vector with the question vector already computed; no API call), and the top
+    # "per_route" parents of each route get LLM evidence slots (the whole-question top-1 always stays, k
+    # unchanged). The whole-question search is not replaced, so a wrong route costs at most one slot.
+    #   qsg       QSG_ROUTE words (new_normal's QSG_KEYWORDS: 10/10 QSG questions, 0 false routes) -> QSG-*
+    #   brochure  "브로슈어 / 브로셔 / 카탈로그 / 제품 소개서" -> BRO-* (needs the Dp_qsg_bro index)
+    #   menu      MENU_ROUTE words ("메뉴 경로", "어느 메뉴" ...) -> sections under ROUTE_MENU_SECTIONS
+    # D4: QSG s7 (D4-07) was outside the whole-question candidates. "menu" is not on by default: offline on the
+    # 11/26 22:30 D4 run it pushed D4-04's answer page p.176 out for a settings-table page and fetched p.603,
+    # not D4-06's p.549. QSG on D4 (BM25 side): D4-07 and D4-08 routed, no LLM parent pushed out.
+    # Read at answer time; logged as record["route"]. None = off.
+    "router": {"routes": ["qsg", "brochure"], "per_route": 1},
     # Response evidence order (stage-4 Step 3, D1-07 / D1-30: the answer parent was 7th-8th of the LLM's 8,
     # outside the 5 scored pages). "retrieval" = top EVIDENCE_K distinct pages in rank order (unchanged).
     # "cited_first" = the LLM evidence is numbered [1]..[N], the model ends with "근거: [2][7]" (removed from
@@ -848,6 +872,7 @@ def run_search(question, request_id=None):
         pool.shutdown(wait=False)
     embed_info = {}
     vector, seconds, error = embed_question(index, question, embed_info)
+    result["query_vector"] = vector                      # in memory only (router); never logged
     record["timings_ms"]["embed_query"] = round(seconds * 1000, 3)
     if "cache_hit" in embed_info:
         record["embedding"]["cache_hit"] = embed_info["cache_hit"]
@@ -1462,6 +1487,152 @@ def ask_llm_k(question, n_models=0, config=None):
     return max(LLM_EVIDENCE_K, min(cap, asks * int(per_ask))), asks
 
 
+QSG_ROUTE = re.compile(
+    r"빠른\s*설정\s*가이드|퀵\s*가이드|처음\s*(?:설치|설정)|초기\s*(?:설치|설정|잉크|청소|사용\s*언어)|"
+    r"설치\s*(?:할|하는|시|중)|포장\s*재|보호\s*(?:테이프|필름)|잉크\s*탱크.{0,12}채우|인쇄\s*정렬|"
+    r"간편\s*설정|(?:화면|LCD|사용)\s*언어|수동\s*(?:으로\s*)?무선\s*설정")
+BROCHURE_ROUTE = re.compile(r"브로슈어|브로셔|카탈로그|제품\s*소개서")
+MENU_ROUTE = re.compile(r"메뉴\s*경로|어느\s*메뉴|어떤\s*메뉴|메뉴에서\s*(?:어떻게|설정|바꾸|변경)|설정\s*메뉴\s*표|"
+                        r"(?:터치스크린|제어판)에서\s*(?:설정|변경|바꾸)")
+ROUTE_MENU_SECTIONS = ("제어판에서 제품 설정 변경", "설정 및 기능 표")
+
+
+def route_names(question, config=None):
+    """Routes (in config order) whose words the question has (see DEFAULTS["router"])."""
+    config = DEFAULTS.get("router") if config is None else config
+    if not config:
+        return []
+    words = {"qsg": QSG_ROUTE, "brochure": BROCHURE_ROUTE, "menu": MENU_ROUTE}
+    return [name for name in config.get("routes") or () if name in words and words[name].search(question or "")]
+
+
+def route_mask(name, chunks):
+    """Chunks of a route: document id prefix (qsg / brochure) or section path (menu)."""
+    if name == "qsg":
+        return [str(c.get("document_id") or c["chunk_id"]).startswith("QSG-") for c in chunks]
+    if name == "brochure":
+        return [str(c.get("document_id") or c["chunk_id"]).startswith("BRO-") for c in chunks]
+    if name == "menu":
+        def section(c):
+            path = c.get("section_path")
+            return " > ".join(path) if isinstance(path, (list, tuple)) else str(path or "")
+        return [any(s in section(c) for s in ROUTE_MENU_SECTIONS) for c in chunks]
+    return [False] * len(chunks)
+
+
+def route_search(question, index, targets, query_vector, config=None):
+    """{route: [chunk index, ...]} - BM25 and (with a question vector) Vector top hits inside each route's chunks
+    and the question models, best first, at most per_route x 2 per route. No API call."""
+    from pipelines.jb import retrieve as rt
+
+    config = DEFAULTS.get("router") if config is None else config
+    names = route_names(question, config)
+    if not names:
+        return {}
+    chunks = index.chunks
+    models = rt.model_mask(chunks, targets)
+    per_route = int((config or {}).get("per_route", 1))
+    out = {}
+    for name in names:
+        mask = route_mask(name, chunks)
+        if models is not None:
+            mask = [a and b for a, b in zip(mask, models)]
+        if not any(mask):
+            out[name] = []
+            continue
+        hits = []
+        for i, _score in index.bm25.search(question, mask, per_route):
+            hits.append(i)
+        if query_vector is not None and getattr(index, "vector", None) is not None:
+            for i, _score in index.vector.search(question, mask, per_route, query_vector=query_vector):
+                if i not in hits:
+                    hits.append(i)
+        out[name] = hits
+    return out
+
+
+def route_slots(candidates, route_hits, chunks, parents, k):
+    """(candidates with the routed parents inside the first k, log info). Routed parents missing from the
+    candidates are added as evidence items; the candidates' top-1 always stays."""
+    from pipelines.jb import retrieve as rt
+
+    if not route_hits or not candidates or not k:
+        return list(candidates), {}
+    items = list(candidates)
+    position = {item.get("parent_chunk_id"): pos for pos, item in enumerate(items)}
+    routed, added = [], []
+    for name, hits in route_hits.items():
+        for i in hits:
+            pid = rt.parent_of(chunks[i], parents)["chunk_id"]
+            if pid not in position:
+                extra, _ids = rt.to_evidence([(i, 0.0)], chunks, parents, 1, 1)
+                items.append({**extra[0], "routed": name})
+                position[pid] = len(items) - 1
+                added.append(pid)
+            if position[pid] not in routed:
+                routed.append(position[pid])
+    chosen = [0] + [p for p in routed if p != 0]
+    chosen = chosen[:k]
+    for pos in range(len(items)):
+        if len(chosen) >= k:
+            break
+        if pos not in chosen:
+            chosen.append(pos)
+    picked = sorted(chosen)
+    rest = [i for i in range(len(items)) if i not in set(picked)]
+    return ([items[i] for i in picked + rest],
+            {"routes": list(route_hits), "parents": [items[p]["parent_chunk_id"] for p in routed],
+             "added": added, "moved": [p for p in picked if p >= k]})
+
+
+ASK_SEGMENT = re.compile(r"(?<=[?？])\s*")
+ASK_WORD = re.compile(r"어떻게|무엇|몇|어디|어느|언제|왜|인가요|나요|습니까|할까요|되나요")
+
+
+def ask_segments(question):
+    """Ask segments of a question: pieces split after "?" (9+ characters) that hold a question word. Splitting
+    at "...며," / "...고," too changed the LLM parents of 9 of the 30 D4 questions (background clauses);
+    this way 4 change, D4-05 gets p.224, D4-02 does not get p.234."""
+    parts = [p.strip() for p in ASK_SEGMENT.split(question or "") if p and len(p.strip()) > 8]
+    parts = [p for p in parts if ASK_WORD.search(p)]
+    return parts if len(parts) >= 2 else []
+
+
+def ask_slots(question, candidates, index, targets, k):
+    """(candidates reordered so that the first k hold the ranking's top-1 and each ask segment's BM25 top
+    parent among the candidates, log info) - see DEFAULTS["llm_evidence"]["ask_slots"]."""
+    from pipelines.jb import retrieve as rt
+
+    segments = ask_segments(question)
+    if len(segments) < 2 or not candidates or not k:
+        return list(candidates), {}
+    chunks = index.chunks
+    position = {}
+    for pos, item in enumerate(candidates):
+        position.setdefault(item.get("parent_chunk_id"), pos)
+    mask = rt.model_mask(chunks, targets)
+    reserved, picks = [], []
+    for segment in segments:
+        for i, _score in index.bm25.search(segment, mask, 10):
+            pid = chunks[i].get("parent_chunk_id") or chunks[i]["chunk_id"]
+            if pid in position:
+                picks.append(position[pid])
+                if position[pid] not in reserved:
+                    reserved.append(position[pid])
+                break
+    chosen = [0] + [p for p in reserved if p != 0]
+    chosen = chosen[:k]
+    for pos in range(len(candidates)):
+        if len(chosen) >= k:
+            break
+        if pos not in chosen:
+            chosen.append(pos)
+    picked = sorted(chosen)
+    rest = [i for i in range(len(candidates)) if i not in set(picked)]
+    return ([candidates[i] for i in picked + rest],
+            {"segments": len(segments), "picks": picks, "moved": [p for p in picked if p >= k]})
+
+
 def balance_by_model(candidates, parents, targets, k, per_model=None):
     """(candidates reordered so that the first k hold each target model's best per_model parents, models
     filled) - only for 2+ targets; otherwise the list as is. Kept picks stay in rank order; the rest follow."""
@@ -1615,6 +1786,31 @@ def parent_order(path, _modified_ns):
     return sha256_file(path), previous, records
 
 
+# Procedure head (11/26, D4-09): a page split into parents #01, #02 ... repeats the section title, so a later
+# part whose body starts at step 2+ ("4. LCD에 8자리 PIN이 ...") lost steps 1-3 ("1. Wi-Fi을 누릅니다") when
+# only it reached the LLM. Such a part gets the previous part of the same page and section attached (same
+# max_added budget as the page-continuation rule). 58 parents of the index start this way.
+PART_ID = re.compile(r"^(?P<base>.+#p\d+#)(?P<n>\d+)$")
+STEP_START = re.compile(r"^(?:[2-9]|1\d)\.\s")
+
+
+def procedure_head(pid, parents):
+    """(previous part id, "procedure_head") when `pid` is part 2+ of a page whose body starts at step 2+ and
+    the previous part of the same page has the same section path; else (None, None)."""
+    match = PART_ID.match(pid or "")
+    if not match or int(match.group("n")) < 2:
+        return None, None
+    width = len(match.group("n"))
+    prev_id = f"{match.group('base')}{int(match.group('n')) - 1:0{width}d}"
+    parent, prev = parents.get(pid), parents.get(prev_id)
+    if not parent or not prev or section_label(parent) != section_label(prev):
+        return None, None
+    body = body_lines(parent)
+    if not body or not STEP_START.match(body[0]):
+        return None, None
+    return prev_id, "procedure_head"
+
+
 def attach_neighbors(evidence, index, max_added):
     """(LLM evidence with attached parents, attached evidence items, log info). Attached parents go right
     before the parent they precede; a parent already in the evidence is not attached again."""
@@ -1647,6 +1843,18 @@ def attach_neighbors(evidence, index, max_added):
                     present.add(prev_id)
                     info["added"].append({"parent_chunk_id": prev_id, "before": pid, "reason": reason,
                                           "pdf_page": extra["pdf_page"]})
+        head_id, head_reason = procedure_head(pid, parents)
+        if len(added) < max_added and head_id and head_id not in present:
+            prev = parents[head_id]
+            extra = {"chunk_id": None, "parent_chunk_id": head_id, "document_id": prev["document_id"],
+                     "pdf_page": prev.get("pdf_page_start"), "printed_page": None,
+                     "parent_pdf_page": prev.get("pdf_page_start"), "neighbor_of": pid,
+                     "neighbor_reason": head_reason, "_record": prev}
+            llm_evidence.append(extra)
+            added.append(extra)
+            present.add(head_id)
+            info["added"].append({"parent_chunk_id": head_id, "before": pid, "reason": head_reason,
+                                  "pdf_page": extra["pdf_page"]})
         llm_evidence.append(item)
     return llm_evidence, added, info
 
@@ -2105,6 +2313,72 @@ def clip_evidence(text, child_text=None, config=None):
     return encoding.decode(tokens[:head]) + " … " + encoding.decode(tokens[start:start + width]), True
 
 
+# Lost power-button icon (11/26, D4-22): the PDF text has "1. 을 길게 눌러 제품을 끕니다." - the icon before
+# 을/를 is gone, and the answer dropped "전원 버튼을 길게 눌러". In the answer prompt a 을/를 that starts a phrase
+# "(길게) 눌러 제품을 켜/끄/껐" gets "전원 버튼" back (about 30 places in the manuals, all power on/off).
+LOST_POWER_ICON = re.compile(r"(^|[\s.•])[을를](\s*(?:길게\s*)?눌러\s*제품을\s*(?:켜|켭|끄|끕|껐))", re.M)
+
+
+def restore_power_icon(text):
+    """`text` with "전원 버튼" put back where the power icon was lost (see LOST_POWER_ICON)."""
+    return LOST_POWER_ICON.sub(lambda m: f"{m.group(1)}전원 버튼을{m.group(2)}", text or "")
+
+
+TAIL_PART = re.compile(r"^(?P<base>.+#p\d+#)(?P<n>\d+)$")
+TAIL_SENTENCE_END = re.compile(r"(?<=[.다요])\s+")
+TAIL_MODEL_CODE = re.compile(r"\b(?:DCP|MFC|HL)-[A-Z]?\d")
+
+
+def _last_sentence(text):
+    parts = [s.strip() for s in TAIL_SENTENCE_END.split((text or "").strip()) if s.strip()]
+    return parts[-1] if parts else ""
+
+
+def shared_tails(parents):
+    """{parent id: (source parent id, tail text)} - see DEFAULTS["shared_tail"]."""
+    groups = {}
+    for pid in parents:
+        match = TAIL_PART.match(pid)
+        if match:
+            groups.setdefault(match.group("base"), []).append((int(match.group("n")), pid))
+    tails = {}
+    for items in groups.values():
+        if len(items) < 2:
+            continue
+        items.sort()
+        last_id = items[-1][1]
+        last_parent = parents[last_id]
+        last = last_parent.get("text") or ""
+        for _n, pid in items[:-1]:
+            parent = parents[pid]
+            if section_label(parent) != section_label(last_parent):
+                continue
+            if set(parent.get("applicable_models") or ()) == set(last_parent.get("applicable_models") or ()):
+                continue
+            end = _last_sentence(parent.get("text"))
+            at = last.rfind(end) if len(end) >= 10 else -1
+            if at < 0:
+                continue
+            tail = last[at + len(end):].strip()
+            if len(tail) < 15 or TAIL_MODEL_CODE.search(tail) or re.match(r"^\d+\.\s", tail):
+                continue
+            if tail not in (parent.get("text") or ""):
+                tails[pid] = (last_id, tail)
+    return tails
+
+
+_TAILS = {}
+
+
+def index_tails(index):
+    """shared_tails() of an index, computed once per index_run_id."""
+    key = (index.meta or {}).get("index_run_id") or id(index)
+    if key not in _TAILS:
+        _TAILS.clear()
+        _TAILS[key] = shared_tails(index.parents)
+    return _TAILS[key]
+
+
 def section_label(parent):
     path = parent.get("section_path")
     if isinstance(path, (list, tuple)):
@@ -2125,7 +2399,13 @@ def build_messages(question, evidence, parents, targets, asks=None, owners=None)
     if header:
         system = gen.compound_prompt(system)
     owners = (owners or {}) if header else {}
-    blocks, clipped = [], 0
+    blocks, clipped, tailed = [], 0, []
+    tails = {}
+    if DEFAULTS.get("shared_tail"):
+        try:
+            tails = index_tails(current_index())
+        except Exception:  # noqa: BLE001  no index (tests) or unreadable: no tails
+            tails = {}
     for pos, item in enumerate(evidence, 1):
         parent = item.get("_record") or parents[item["parent_chunk_id"]]   # _record: attached neighbor
         raw_text = (parent.get("text") or "").strip()
@@ -2133,6 +2413,11 @@ def build_messages(question, evidence, parents, targets, asks=None, owners=None)
         capped = (count > EVIDENCE_TOKEN_CAP) if count is not None else (text != raw_text)
         text, cut = clip_evidence(text, item.get("_child_text"))
         clipped += bool(capped or cut)
+        text = restore_power_icon(text)
+        tail = tails.get(item.get("parent_chunk_id"))
+        if tail:
+            text = f"{text}\n{tail[1]}"
+            tailed.append(item["parent_chunk_id"])
         manual = MANUAL_LABELS.get(item["document_id"], "")
         models = ", ".join(parent.get("applicable_models") or []) or "표시 없음"
         label = f"[{pos}]" if cite else f"[근거 {pos}]"
@@ -2149,7 +2434,7 @@ def build_messages(question, evidence, parents, targets, asks=None, owners=None)
     chars = len(system) + len(user)
     encoding = token_encoding()
     # prompt_tokens_tiktoken is a local count for the log only; usage always carries the SDK numbers.
-    info = {"evidence": len(blocks), "evidence_clipped": clipped, "prompt_chars": chars,
+    info = {"evidence": len(blocks), "evidence_clipped": clipped, "shared_tail": tailed, "prompt_chars": chars,
             "prompt_version": PROMPT_VERSION, "cite": cite, "answer_parts": len(asks) if header else 0,
             "prompt_tokens_tiktoken": (len(encoding.encode(system)) + len(encoding.encode(user))
                                        if encoding else None)}
@@ -2437,8 +2722,24 @@ def _answer(question, request_id, started, state):
                 llm_k, n_asks = ask_llm_k(question, len(result.get("targets") or ()))
                 record["llm_k"] = {"asks": n_asks, "k": llm_k}
             llm_candidates = candidates
+            route_hits = {}
+            if not compound and DEFAULTS.get("router") and llm_k:
+                try:
+                    route_hits = route_search(question, index, result.get("targets") or (),
+                                              result.get("query_vector"))
+                except Exception as error:  # noqa: BLE001  the router must not break the answer
+                    record["route"] = {"error": error_text(error)}
+            if route_hits:
+                llm_candidates, routed = route_slots(candidates, route_hits, chunks, parents, llm_k)
+                record["route"] = routed
+            if (not compound and len(result.get("targets") or ()) < 2 and llm_k
+                    and (DEFAULTS.get("llm_evidence") or {}).get("ask_slots")):
+                llm_candidates, slots = ask_slots(question, llm_candidates, index, result.get("targets") or (),
+                                                  llm_k)
+                if slots:
+                    record["llm_k"]["ask_slots"] = slots
             if not compound and len(result.get("targets") or ()) >= 2:
-                llm_candidates, balance = balance_by_model(candidates, parents, result["targets"], llm_k)
+                llm_candidates, balance = balance_by_model(llm_candidates, parents, result["targets"], llm_k)
                 if balance:
                     record["llm_k"]["balance"] = balance
             llm_evidence = llm_parents(llm_candidates, chunks, parents, llm_k)
