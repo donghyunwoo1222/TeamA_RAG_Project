@@ -8,6 +8,7 @@ Rows with errors are listed and left out. Merged ids are renumbered EXP-001.. an
 original id is kept as draft_id.
 
 Usage: .venv/Scripts/python.exe eval/expected/check_expected.py [--data DIR]
+       .venv/Scripts/python.exe eval/expected/check_expected.py --check eval/expected/brochure-20.jsonl
 """
 from __future__ import annotations
 
@@ -27,7 +28,8 @@ except ImportError:  # pragma: no cover
 ROOT = Path(__file__).resolve().parents[2]
 OUT = Path(__file__).resolve().parent
 DRAFTS = ["draft_a.jsonl", "draft_b.jsonl", "draft_c.jsonl"]
-DOCS = {"MAN-INKJET-CVT830", "MAN-LASER-CVL2508", "QSG-INKJET-CVT830", "QSG-LASER-CVL2480"}
+DOCS = {"MAN-INKJET-CVT830", "MAN-LASER-CVL2508", "QSG-INKJET-CVT830", "QSG-LASER-CVL2480",
+        "BRO-INKJET-T830", "BRO-LASER-L2805"}
 MODELS = [
     "DCP-T530DW", "DCP-T730DW", "DCP-T830DW", "DCP-T835DW", "MFC-T930DW",
     "HL-L2464DW", "DCP-L2605DW", "DCP-L2640DW", "MFC-L2805DW", "MFC-L2885DW",
@@ -37,6 +39,12 @@ STRUCTURES = {
     "numeric": 8, "conditional": 6, "false_premise": 4, "undeterminable": 4,
     "figure": 14, "hard_answerable": 5, "unanswerable": 8, "single": 7,
 }
+# brochure-20.jsonl (docs/jb-brochure-chunking-tasks.md Step 5), checked with --check
+BRO_STRUCTURES = {
+    "spec_condition": 5, "same_item_conditions": 2, "column_trap": 3, "unsupported_cell": 2,
+    "promo_figure": 3, "manual_brochure": 3, "out_of_scope_model": 2,
+}
+BRO_MODELS = ["DCP-T730DW", "DCP-T830DW", "MFC-T930DW", "MFC-L2805DW"]
 REQUIRED = ("id", "question", "structure", "models", "answerable", "gold", "items",
             "evidence_form", "answer_hint")
 ITEM_REQUIRED = ("ask", "gold", "hint", "anchor")
@@ -84,21 +92,22 @@ def check_ref(ref, where: str, errs: list[str]) -> tuple[str, int] | None:
     return doc, page
 
 
-def check_row(row: dict, pages: Pages) -> list[str]:
+def check_row(row: dict, pages: Pages, structures: dict = STRUCTURES,
+              models_allowed: list[str] = MODELS) -> list[str]:
     errs: list[str] = []
     missing = [k for k in REQUIRED if k not in row]
     if missing:
         errs.append(f"missing fields: {', '.join(missing)}")
-    if "structure" in row and row["structure"] not in STRUCTURES:
+    if "structure" in row and row["structure"] not in structures:
         errs.append(f"invalid structure {row['structure']!r}")
     if "models" in row:
         models = row["models"]
         if not isinstance(models, list):
             errs.append("models is not a list")
         else:
-            bad = [m for m in models if m not in MODELS]
+            bad = [m for m in models if m not in models_allowed]
             if bad:
-                errs.append(f"models outside target 10: {bad}")
+                errs.append(f"models outside target {len(models_allowed)}: {bad}")
             if not models and row.get("answerable") is not False:
                 errs.append("models is empty")
     for ref in row.get("gold") or []:
@@ -134,16 +143,48 @@ def check_row(row: dict, pages: Pages) -> list[str]:
     return errs
 
 
+def check_only(path: Path, pages: Pages) -> None:
+    """Validate one question-set file (brochure structures); writes nothing."""
+    rows = load(path)
+    id_count = Counter(r.get("id") for r in rows)
+    errors: list[str] = []
+    for row in rows:
+        rid = row.get("id")
+        errs = check_row(row, pages, BRO_STRUCTURES, BRO_MODELS)
+        if not isinstance(rid, str) or not rid.strip():
+            errs.insert(0, "id missing or empty")
+        elif id_count[rid] > 1:
+            errs.insert(0, f"duplicate id (x{id_count[rid]})")
+        errors += [f"{rid}: {e}" for e in errs]
+    struct_counts = Counter(r.get("structure") for r in rows)
+    model_counts = Counter(m for r in rows for m in r.get("models") or [])
+    print(f"{path.name}: rows={len(rows)} errors={len(errors)}")
+    print("\n## 오류 목록")
+    print("\n".join(f"- {e}" for e in errors) or "- 없음")
+    print("\n## 구조별 개수 (실제/목표)")
+    print("\n".join(f"- {s}: {struct_counts[s]}/{t}" for s, t in BRO_STRUCTURES.items()))
+    print("\n## 모델별 개수")
+    print("\n".join(f"- {m}: {model_counts[m]}" for m in BRO_MODELS))
+    print(f"- (models 빈 문항): {sum(1 for r in rows if not r.get('models'))}")
+    if errors:
+        sys.exit(1)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data", type=Path, default=Path(os.getenv("DH_DATA_DIR", ROOT / "data")))
     parser.add_argument("--output", type=Path, default=OUT / "expected-100.jsonl")
     parser.add_argument("--errors", type=Path, default=OUT / "check-errors.md")
+    parser.add_argument("--check", type=Path, default=None,
+                        help="validate only this file (e.g. brochure-20.jsonl); no merge, no output files")
     args = parser.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
     pages = Pages(args.data)
+    if args.check is not None:
+        check_only(args.check, pages)
+        return
     rows: list[tuple[str, dict]] = []
     for name in DRAFTS:
         rows += [(name, r) for r in load(OUT / name)]
