@@ -507,22 +507,529 @@ def summarize(pages):
     return out
 
 
+# ---------- 청크 (Step 2) ----------
+#
+# 사양표: 작은 청크 = 대상 모델 열 1개 x 분류 1개, 부모 = 같은 쪽·분류의 대상 열만 담은 Markdown 표.
+# 홍보 쪽: 줄을 정렬(왼쪽·가운데·오른쪽 끝 중 하나가 WRAP_ALIGN 안)과 세로 간격으로 묶는다.
+#   제목 줄(SIZE_HEAD 이상, Light/Thin 글꼴 아님)이 새 묶음을 시작하고, 아래 본문이 붙는다.
+#   본문 없는 큰 제목(SIZE_SECTION 이상) = 아래 묶음의 상위 제목. 제목 없는 짧은 묶음(아이콘 설명,
+#   배지)은 쪽마다 "주요 특징 표시" 청크 하나로 모은다. 1쪽(표지)은 쪽 전체를 청크 하나로 한다.
+#   모델명 + 글머리표 목록 = 모델별 특징 목록(대상 모델만 청크). 그 밖의 모델명 줄 = 그 쪽의 모델 태그.
+# 각주 표시(*, **, ***, #, ^, +)는 본문에 남기고 설명을 청크 끝에 "* A4 전용"처럼 붙인다.
+
+TARGETS = {"BRO-LASER-L2805": ["MFC-L2805DW"],
+           "BRO-INKJET-T830": ["DCP-T730DW", "DCP-T830DW", "MFC-T930DW"]}
+PROMO_PAGES = {"BRO-LASER-L2805": [1, 2, 3, 4], "BRO-INKJET-T830": [1, 2, 3, 4, 5]}
+OTHER_PAGES = {"BRO-LASER-L2805": [6], "BRO-INKJET-T830": [8]}
+SECTION_SLUG = {
+    "": "main", "일반": "general", "컬러 인쇄 기능": "print", "복사 기능": "copy",
+    "컬러 복사 기능": "copy", "스캔 기능": "scan", "컬러 스캔 기능": "scan", "팩스 기능": "fax",
+    "연결/네트워크": "network", "용지 사용": "paper", "지원되는 OS 및 소프트웨어": "os",
+    "기타": "misc", "소모품": "supplies", "크기 및 무게": "size", "크기[W X D X H(무게)]": "size"}
+MAIN_SECTION = "주요 사양"
+SPEC_LABEL = "제품 브로슈어 사양표"
+PROMO_LABEL = "제품 브로슈어"
+EXTRA_CHUNK_FIELDS = ("doc_type", "content_kind", "footnotes")
+WARN_TOKENS = 400
+# 표지 배지처럼 줄 순서가 깨지는 곳의 고친 글(검토표에 남김)
+TEXT_FIXES = {("BRO-INKJET-T830", 1): [
+    ("7,500매# 5,000매# 최대 인쇄 매수흑백 컬러", "최대 인쇄 매수 흑백 7,500매#, 컬러 5,000매#")]}
+
+SIZE_HEAD = 11.5
+SIZE_SECTION = 18.0
+WRAP_ALIGN = 5.0
+WRAP_GAP = 8.0       # 다음 줄 y0 - 앞 줄 y1 (pymupdf 줄 상자는 위아래로 넉넉해 보통 음수)
+BADGE_WIDTH = 20.0
+SHORT_TEXT = 40
+NOTE_LINE = re.compile(r"(\*{1,3}|#|\^|\+)\s*(\S.*)")
+# "A5+, A6+"의 +도 각주 표시다(p.6 각주 "+ 일부 모델만 해당", 사용자 확인 2026-11-26).
+PROMO_MARK = re.compile(r"(?<=[0-9A-Za-z가-힣%])(\*{1,3}|#|\^|\+)(?![0-9A-Za-z*])")
+PAGE_NO = re.compile(r"\d{2}")
+OTHER_RULES = [("템플릿 안내", ("템플릿",)), ("상표", ("상표",)),
+               ("면책", ("예고 없이", "권장합니다", "청구될", "예시용", "발행 당시")),
+               ("환경 활동 소개", ("5R", "SBTi", "글로벌 콤팩트", "이산화탄소", "brotherearth",
+                              "better environment")),
+               ("연락처", ("Tel", "고객센터", "brother-korea.com", "(주)", "서울특별시"))]
+
+
+@dataclass(eq=False)
+class PLine(Line):
+    head: bool = False
+
+
+def promo_lines(page):
+    out = []
+    for block in page.get_text("dict")["blocks"]:
+        for ln in block.get("lines", []):
+            text = "".join(s["text"] for s in ln["spans"]).strip()
+            if not text:
+                continue
+            size = max(s["size"] for s in ln["spans"])
+            font = ln["spans"][0]["font"]
+            light = any(k in font for k in ("Lt", "Light", "Thin", "Th"))
+            out.append(PLine(text, *ln["bbox"], size=size, head=size >= SIZE_HEAD and not light))
+    return out
+
+
+def merge_inline(lines):
+    """같은 높이에 맞붙은 줄("AirPrint" + "®")과 좁은 세로 배지("최대"/"34"/"ppm")를 합친다."""
+    lines = sorted(lines, key=lambda l: (l.x0, l.y0))
+    out = []
+    for l in lines:
+        for o in out:
+            if abs(o.y0 - l.y0) <= 2 and -2 <= l.x0 - o.x1 <= 3:
+                o.text += l.text.strip()
+                o.x1 = max(o.x1, l.x1)
+                break
+        else:
+            out.append(l)
+    badges = [l for l in out if l.x1 - l.x0 <= BADGE_WIDTH]
+    used = set()
+    for l in sorted(badges, key=lambda l: l.y0):
+        if id(l) in used:
+            continue
+        stack = [l]
+        for o in sorted(badges, key=lambda l: l.y0):
+            if id(o) not in used and o is not l and o.y0 > stack[-1].y0 and o.y0 - stack[-1].y0 <= 14 \
+                    and min(o.x1, l.x1) > max(o.x0, l.x0):
+                stack.append(o)
+        if len(stack) > 1:
+            for o in stack[1:]:
+                used.add(id(o))
+            l.text = " ".join(o.text for o in stack)
+            l.y1 = stack[-1].y1
+            l.head = False
+    return [l for l in out if id(l) not in used]
+
+
+def aligned(a, b):
+    return min(abs(a.x0 - b.x0), abs(a.cx - b.cx), abs(a.x1 - b.x1)) <= WRAP_ALIGN
+
+
+def cluster(lines):
+    """[{"head": [줄], "body": [줄]}] — 제목 줄이 새 묶음을 시작한다."""
+    groups = []
+    for l in sorted(lines, key=lambda l: (l.y0, l.x0)):
+        target = None
+        for g in reversed(groups):
+            last = (g["head"] + g["body"])[-1]
+            if aligned(last, l) and l.y0 - last.y1 <= WRAP_GAP and l.y0 >= last.y0:
+                target = g
+                break
+        if target is not None and (not l.head or not target["body"]):
+            target["body" if not l.head else "head"].append(l)
+        else:
+            groups.append({"head": [l] if l.head else [], "body": [] if l.head else [l]})
+    return groups
+
+
+def joined(lines):
+    out = ""
+    for l in lines:
+        out = join_text(out, l.text)
+    return out
+
+
+def note_footer(text, lookup, review, where):
+    """본문의 각주 표시 → (붙일 설명 줄들, footnotes)."""
+    lines, notes = [], []
+    for mark in dict.fromkeys(m.group(1) for m in PROMO_MARK.finditer(text)):
+        hit = lookup(mark)
+        if hit:
+            lines.append(f"{mark} {hit[0]}")
+            notes.append({"mark": mark, "text": hit[0], "page": hit[1]})
+        else:
+            notes.append({"mark": mark, "text": None, "page": None})
+            review.append(f"{where}: 각주 표시 `{mark}` 설명 없음")
+    return lines, notes
+
+
+def page_parts(doc_id, pno, lines):
+    """한 홍보 쪽 → (blocks, model_lists, page_models, notes, review)."""
+    review = []
+    lines = [l for l in lines if l.text != "•" and not (PAGE_NO.fullmatch(l.text) and l.y0 < 60)]
+    notes, note_lines, body = {}, [], []
+    for l in lines:
+        m = NOTE_LINE.fullmatch(l.text)
+        if m and l.size <= 11:
+            notes[m.group(1)] = m.group(2).strip()
+            note_lines.append(l)
+        else:
+            body.append(l)
+    model_heads = [l for l in body if re.fullmatch(MODEL_ONE, l.text)]
+    list_heads = [h for h in model_heads if h.size >= 12 and any(
+        o.y0 > h.y0 and o.y0 - h.y0 < 40 and o is not h and o not in model_heads
+        and h.x0 - 80 <= o.x0 <= h.x1 for o in body)]
+    page_models = list(dict.fromkeys(h.text for h in model_heads))
+    rest = [l for l in body if l not in model_heads]
+    model_lists = []
+    if list_heads:
+        top = min(h.y0 for h in list_heads)
+        items = [l for l in rest if l.y0 > top]
+        rest = [l for l in rest if l.y0 <= top]
+        for h in sorted(list_heads, key=lambda h: h.x0):
+            mine = [l for l in items if min(list_heads, key=lambda k: abs(k.x0 - l.x0)) is h]
+            model_lists.append((h, sorted(mine, key=lambda l: l.y0)))
+    if pno == 1:
+        text = " ".join(l.text for l in sorted(rest, key=lambda l: (round(l.y0), l.x0)))
+        for old, new in TEXT_FIXES.get((doc_id, pno), []):
+            if old in text:
+                text = text.replace(old, new)
+                review.append(f"p.{pno} 표지: 줄 순서가 깨진 배지를 고침 `{old}` → `{new}`")
+        blocks = [{"title": "표지", "section": None, "body": text, "y0": 0, "kind": "cover"}]
+        return blocks, model_lists, page_models, notes, note_lines, review
+    groups = cluster(rest)
+    sections = [g for g in groups if g["head"] and not g["body"]
+                and max(l.size for l in g["head"]) >= SIZE_SECTION]
+    blocks, small = [], []
+    for g in groups:
+        y0 = (g["head"] + g["body"])[0].y0
+        if g in sections and any(o is not g and (o["head"] + o["body"])[0].y0 > y0 for o in groups) \
+                or g in sections and any(h.y0 > y0 for h, _ in model_lists):
+            continue
+        if not g["head"] and len(joined(g["body"])) < SHORT_TEXT:
+            small.append(g)
+            continue
+        above = [s for s in sections if s["head"][0].y0 < y0 and s is not g]
+        sec = joined(max(above, key=lambda s: s["head"][0].y0)["head"]) if above else None
+        blocks.append({"title": joined(g["head"]) if g["head"] else None, "section": sec,
+                       "body": joined(g["body"]), "y0": y0, "kind": "promo"})
+        if not g["head"]:
+            review.append(f"p.{pno}: 제목 없는 문단 `{joined(g['body'])[:30]}…`")
+    if small:
+        blocks.append({"title": "주요 특징 표시", "section": None, "kind": "features",
+                       "body": " / ".join(joined(g["body"]) for g in sorted(
+                           small, key=lambda g: (g["body"][0].y0, g["body"][0].x0))),
+                       "y0": min(g["body"][0].y0 for g in small)})
+    secs_for_lists = [s for s in sections if any(h.y0 > s["head"][0].y0 for h, _ in model_lists)]
+    for i, (h, items) in enumerate(model_lists):
+        above = [s for s in secs_for_lists if s["head"][0].y0 < h.y0]
+        model_lists[i] = (h, items, joined(max(above, key=lambda s: s["head"][0].y0)["head"])
+                          if above else None)
+    return blocks, model_lists, page_models, notes, note_lines, review
+
+
+def chunk_record(*, chunk_id, doc_id, parent_id, title, section_path, page, models, text,
+                 split_method, kind, footnotes=(), part=(1, 1)):
+    rec = {
+        "chunk_id": chunk_id, "strategy": "brochure", "document_id": doc_id,
+        "document_type": "brochure", "source_url": None, "version": None, "collected_at": None,
+        "dataset_version": None, "block_id": parent_id or chunk_id, "merged_block_ids": [],
+        "parent_chunk_id": parent_id, "section_path": section_path, "title": title,
+        "pdf_page_start": page, "pdf_page_end": page, "printed_page_start": None,
+        "applicable_models": list(models), "raw_models": list(models),
+        "model_source": "brochure_column" if kind == "spec" else "brochure_page",
+        "split_method": split_method, "part_index": part[0], "part_count": part[1],
+        "text": text, "embed_text": text, "tokens": count_tokens(text),
+        "related_sections": [PROMO_LABEL],
+        "doc_type": "brochure", "content_kind": kind, "footnotes": list(footnotes)}
+    return rec
+
+
+def count_tokens(text):
+    from pipelines.jb.chunk import count_tokens as ct
+    return ct(text)
+
+
+def is_target(doc_id, models):
+    return any(m in TARGETS[doc_id] for m in models)
+
+
+def build_spec_chunks(records):
+    """spec_rows 레코드 → (children, parents, excluded)."""
+    children, parents, excluded = [], [], []
+    by_page = {}
+    for r in records:
+        by_page.setdefault((r["document_id"], r["pdf_page"]), []).append(r)
+    for (doc_id, pno), rows in by_page.items():
+        cols = list(dict.fromkeys(tuple(r["column_models"]) for r in rows))
+        for col in cols:
+            if not is_target(doc_id, col):
+                mine = [r for r in rows if tuple(r["column_models"]) == col]
+                excluded.append({"document_id": doc_id, "pdf_page": pno, "kind": "spec_column",
+                                 "column_models": list(col), "reason": "대상이 아닌 모델 열",
+                                 "rows": len(mine),
+                                 "text": " / ".join(f"{r['label']}: {r['value']}" for r in mine)})
+        keep = [c for c in cols if is_target(doc_id, c)]
+        sections = list(dict.fromkeys(r["section"] for r in rows))
+        for sec in sections:
+            if sec not in SECTION_SLUG:
+                raise BrochureError(f"{doc_id} p.{pno} 분류 slug 없음: {sec!r}")
+            name = sec or MAIN_SECTION
+            pid = f"{doc_id}#p{pno}#{SECTION_SLUG[sec]}"
+            srows = [r for r in rows if r["section"] == sec]
+            labels = list(dict.fromkeys(r["label"] for r in srows))
+            cell = {(r["label"], tuple(r["column_models"])): r for r in srows}
+            kids = []
+            for n, col in enumerate(keep, start=1):
+                vals = [cell[(lb, col)] for lb in labels if (lb, col) in cell]
+                if not vals:
+                    continue
+                name_col = col_name(col)
+                text = (f"[{name_col} {SPEC_LABEL}] {name} — "
+                        + " / ".join(f"{r['label']}: {r['value']}" for r in vals))
+                notes = [dict(f, label=r["label"]) for r in vals for f in r["footnotes"]]
+                kids.append(chunk_record(
+                    chunk_id=f"{pid}#{name_col}", doc_id=doc_id, parent_id=pid, title=name,
+                    section_path=[SPEC_LABEL, name], page=pno, models=col, text=text,
+                    split_method="brochure_spec_column", kind="spec", footnotes=notes,
+                    part=(n, len(keep))))
+            if not kids:
+                continue
+            head = "| 항목 | " + " | ".join(md(col_name(c)) for c in keep) + " |"
+            table = [head, "|---|" + "---|" * len(keep)]
+            for lb in labels:
+                vs = [cell.get((lb, c)) for c in keep]
+                if any(vs):
+                    table.append(f"| {md(lb)} | "
+                                 + " | ".join(md(v["value"]) if v else "" for v in vs) + " |")
+            ptext = f"[{SPEC_LABEL} · {doc_id} p.{pno}] {name}\n" + "\n".join(table)
+            models = [m for c in keep for m in c]
+            parents.append(chunk_record(
+                chunk_id=pid, doc_id=doc_id, parent_id=None, title=name,
+                section_path=[SPEC_LABEL, name], page=pno, models=models, text=ptext,
+                split_method="brochure_spec_table", kind="spec",
+                footnotes=[f for k in kids for f in k["footnotes"]]))
+            children += kids
+    return children, parents, excluded
+
+
+def models_label(models):
+    return ", ".join(models)
+
+
+def build_promo_page(doc_id, pno, lines, doc_notes):
+    """한 홍보 쪽 → (children, parent | None, excluded, review)."""
+    blocks, lists, page_models, notes, _, review = page_parts(doc_id, pno, merge_inline(lines))
+    lookup = make_lookup([(pno, notes)] + doc_notes)
+    targets = TARGETS[doc_id]
+    tagged = [m for m in page_models if m in targets]
+    if doc_id == "BRO-LASER-L2805":
+        models, src = targets, "문서 대상 모델"
+    elif pno == 1:
+        # 표지 그림 아래 모델명은 예시 사진 설명일 뿐이다. 표지 수치(BTD100 흑백 7,500매/컬러 5,000매)는
+        # 사양표 p.6·p.7 "잉크" 행에서 대상 3종 공통이므로 문서 대상 모델 전부로 태그한다.
+        models, src = targets, f"표지 → 문서 대상 모델 전부(그림 설명 모델 {tagged}은 태그에 쓰지 않음)"
+    elif tagged:
+        models, src = tagged, f"쪽에 나온 대상 모델 {tagged}"
+    else:
+        models, src = targets, "쪽에 대상 모델 표기 없음 → 3종 모두"
+    if models == tagged and len(tagged) < len(targets) and blocks:
+        review.append(f"p.{pno}: 모델명 없는 블록을 {tagged}로만 태그함(그 쪽 모델명 줄 기준)")
+    pid = f"{doc_id}#p{pno}"
+    children, excluded, used_notes = [], [], set()
+    items = sorted(blocks, key=lambda b: b["y0"])
+    for n, b in enumerate(items, start=1):
+        title = " > ".join(t for t in (b["section"], b["title"]) if t) or "본문"
+        body = b["body"]
+        foot, fn = note_footer(f"{b['title'] or ''} {body}", lookup, review, f"p.{pno} {title[:20]}")
+        used_notes |= {f["mark"] for f in fn}
+        text = (f"[{models_label(models)} {PROMO_LABEL}] {title}" + (f"\n{body}" if body else "")
+                + "".join(f"\n{x}" for x in foot))
+        children.append(chunk_record(
+            chunk_id=f"{pid}#b{n}", doc_id=doc_id, parent_id=pid, title=title,
+            section_path=[PROMO_LABEL, title], page=pno, models=models, text=text,
+            split_method=f"brochure_{b['kind']}", kind=b["kind"], footnotes=fn))
+    for h, its, sec in lists:
+        body = " / ".join(l.text for l in its)
+        if h.text not in targets:
+            excluded.append({"document_id": doc_id, "pdf_page": pno, "kind": "model_features",
+                             "column_models": [h.text], "reason": "대상이 아닌 모델 특징 목록",
+                             "text": body})
+            continue
+        title = " > ".join(t for t in (sec, f"{h.text} 주요 특징") if t)
+        text = f"[{h.text} {PROMO_LABEL}] {title}\n{body}"
+        children.append(chunk_record(
+            chunk_id=f"{pid}#models#{h.text}", doc_id=doc_id, parent_id=pid, title=title,
+            section_path=[PROMO_LABEL, title], page=pno, models=[h.text], text=text,
+            split_method="brochure_model_features", kind="model_features"))
+    unused = {k: v for k, v in notes.items() if k not in used_notes}
+    if unused and children:
+        host = children[-1] if len(children) == 1 else max(
+            (c for c in children if c["content_kind"] == "promo"), key=lambda c: c["chunk_id"],
+            default=children[-1])
+        for k, v in unused.items():
+            host["text"] += f"\n{k} {v}"
+            host["embed_text"] = host["text"]
+            host["tokens"] = count_tokens(host["text"])
+            host["footnotes"].append({"mark": k, "text": v, "page": pno, "unreferenced": True})
+            review.append(f"p.{pno}: 본문에 표시 없는 각주 `{k} {v}`를 {host['chunk_id']}에 붙임")
+    if not children:
+        return [], None, excluded, review
+    for i, c in enumerate(children, start=1):
+        c["part_index"], c["part_count"] = i, len(children)
+    pmodels = list(dict.fromkeys(m for c in children for m in c["applicable_models"]))
+    ptext = f"[{models_label(pmodels)} {PROMO_LABEL} · {doc_id} p.{pno}]\n" + "\n\n".join(
+        c["text"].partition("] ")[2] for c in children)
+    parent = chunk_record(
+        chunk_id=pid, doc_id=doc_id, parent_id=None, title=f"{PROMO_LABEL} p.{pno}",
+        section_path=[PROMO_LABEL, f"p.{pno}"], page=pno, models=pmodels, text=ptext,
+        split_method="brochure_page", kind="promo_page",
+        footnotes=[f for c in children for f in c["footnotes"]])
+    review.insert(0, f"p.{pno}: 모델 태그 = {src}")
+    return children, parent, excluded, review
+
+
+def classify_other(text):
+    if len(text.strip()) <= 2:
+        return "조각"
+    for reason, keys in OTHER_RULES:
+        if any(k in text for k in keys):
+            return reason
+    return "미분류"
+
+
+def build_other_page(doc_id, pno, blocks, general=()):
+    """기타 쪽 블록 글 → (children, parent | None, excluded, review)."""
+    contact, excluded, review = [], [], []
+    for text in blocks:
+        reason = classify_other(text)
+        if reason == "연락처":
+            contact.append(text)
+            continue
+        excluded.append({"document_id": doc_id, "pdf_page": pno, "kind": "other",
+                         "reason": reason, "text": text})
+        if reason in ("미분류", "조각"):
+            review.append(f"p.{pno}: {reason} 블록 제외 `{text[:30]}`")
+    for text in general:
+        excluded.append({"document_id": doc_id, "pdf_page": pno, "kind": "spec_general",
+                         "reason": classify_other(text), "text": text})
+    if not contact:
+        return [], None, excluded, review
+    models = TARGETS[doc_id]
+    pid = f"{doc_id}#p{pno}"
+    body = " / ".join(contact)
+    text = f"[{models_label(models)} {PROMO_LABEL}] 브라더 연락처\n{body}"
+    child = chunk_record(chunk_id=f"{pid}#contact", doc_id=doc_id, parent_id=pid,
+                         title="브라더 연락처", section_path=[PROMO_LABEL, "연락처"], page=pno,
+                         models=models, text=text, split_method="brochure_contact", kind="contact")
+    parent = chunk_record(chunk_id=pid, doc_id=doc_id, parent_id=None, title="브라더 연락처",
+                          section_path=[PROMO_LABEL, "연락처"], page=pno, models=models,
+                          text=f"[{models_label(models)} {PROMO_LABEL} · {doc_id} p.{pno}] 브라더 연락처\n{body}",
+                          split_method="brochure_page", kind="contact")
+    return [child], parent, excluded, review
+
+
+def block_texts(page):
+    out = []
+    for block in page.get_text("dict")["blocks"]:
+        lines = [Line("".join(s["text"] for s in ln["spans"]).strip(), *ln["bbox"])
+                 for ln in block.get("lines", [])]
+        text = joined([l for l in lines if l.text])
+        if text:
+            out.append(text)
+    return out
+
+
+def build_chunks(records, pages, data_dir=DATA):
+    """→ (children, parents, excluded, review{doc: [str]})."""
+    children, parents, excluded = build_spec_chunks(records)
+    review = {}
+    general = {(pg["document_id"], pg["pdf_page"]): pg["review"]["general"] for pg in pages}
+    spec_notes = {}
+    for pg in pages:
+        spec_notes.setdefault(pg["document_id"], []).append((pg["pdf_page"], pg["review"]["notes"]))
+    for doc_id in DOCS:
+        pdf = pymupdf.open(data_dir / f"{doc_id}.pdf")
+        rv = review.setdefault(doc_id, [])
+        promo = {p: promo_lines(pdf[p - 1]) for p in PROMO_PAGES[doc_id]}
+        promo_notes = {p: page_parts(doc_id, p, merge_inline(promo_lines(pdf[p - 1])))[3]
+                       for p in promo}
+        for p, lines in promo.items():
+            doc_notes = [(q, promo_notes[q]) for q in promo if q != p] + spec_notes.get(doc_id, [])
+            c, par, ex, r = build_promo_page(doc_id, p, lines, doc_notes)
+            children += c
+            parents += [par] if par else []
+            excluded += ex
+            rv += r
+        for p in OTHER_PAGES[doc_id]:
+            c, par, ex, r = build_other_page(doc_id, p, block_texts(pdf[p - 1]))
+            children += c
+            parents += [par] if par else []
+            excluded += ex
+            rv += r
+        for (d, p), gen in general.items():
+            if d == doc_id:
+                for text in gen:
+                    excluded.append({"document_id": d, "pdf_page": p, "kind": "spec_general",
+                                     "reason": classify_other(text), "text": text})
+    ids = [c["chunk_id"] for c in children + parents]
+    dup = [k for k, v in Counter(ids).items() if v > 1]
+    if dup:
+        raise BrochureError(f"chunk_id 중복: {dup}")
+    for c in children + parents:
+        if c["tokens"] > WARN_TOKENS:
+            print(f"경고: {c['chunk_id']} {c['tokens']} tokens > {WARN_TOKENS}", file=sys.stderr)
+    return children, parents, excluded, review
+
+
+def chunk_summary(children, parents, excluded, review):
+    out = {"documents": {}, "excluded": dict(Counter(e["reason"] for e in excluded)),
+           "review": review}
+    for doc_id in DOCS:
+        c = [x["tokens"] for x in children if x["document_id"] == doc_id]
+        p = [x["tokens"] for x in parents if x["document_id"] == doc_id]
+        out["documents"][doc_id] = {
+            "children": len(c), "parents": len(p),
+            "children_tokens": {"max": max(c, default=0), "mean": round(statistics.fmean(c), 1) if c else 0},
+            "parents_tokens": {"max": max(p, default=0), "mean": round(statistics.fmean(p), 1) if p else 0},
+            "by_kind": dict(Counter(x["content_kind"] for x in children if x["document_id"] == doc_id))}
+    return out
+
+
+def render_chunk_review(children, excluded, review):
+    out = ["# 브로슈어 청크 검토표", "", "생성: `python -m pipelines.jb.brochure`.", ""]
+    for doc_id in DOCS:
+        out += [f"## {doc_id}", "", "### 판단이 필요한 블록", ""]
+        out += [f"- {md(r)}" for r in review.get(doc_id, [])] or ["없음"]
+        out += ["", "### 홍보·기타 쪽 청크", "", "| chunk_id | 모델 | 토큰 | 글 |", "|---|---|---|---|"]
+        out += [f"| {c['chunk_id']} | {', '.join(c['applicable_models'])} | {c['tokens']} | "
+                f"{md(c['text'][:120])} |" for c in children
+                if c["document_id"] == doc_id and c["content_kind"] != "spec"]
+        out += ["", "### 제외", "", "| 쪽 | 사유 | 글 |", "|---|---|---|"]
+        out += [f"| {e['pdf_page']} | {e['reason']} | {md(e['text'][:80])} |"
+                for e in excluded if e["document_id"] == doc_id]
+        out.append("")
+    return "\n".join(out)
+
+
+def read_jsonl(path):
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def write_jsonl(path, records):
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        for r in records:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--out", type=Path, default=OUT_DIR)
+    ap.add_argument("--out-dir", "--out", dest="out", type=Path, default=OUT_DIR)
     args = ap.parse_args(argv)
+    sys.stdout.reconfigure(encoding="utf-8")
     try:
         pages = convert()
     except BrochureError as e:
         print(f"중단: {e}", file=sys.stderr)
         return 1
     args.out.mkdir(parents=True, exist_ok=True)
-    with open(args.out / "spec_rows.jsonl", "w", encoding="utf-8", newline="\n") as f:
-        for pg in pages:
-            for r in pg["records"]:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    write_jsonl(args.out / "spec_rows.jsonl", [r for pg in pages for r in pg["records"]])
     (args.out / "spec_review.md").write_text(render_review(pages), encoding="utf-8", newline="\n")
     print(json.dumps(summarize(pages), ensure_ascii=False, indent=1))
+    try:
+        children, parents, excluded, review = build_chunks(
+            read_jsonl(args.out / "spec_rows.jsonl"), pages)
+    except BrochureError as e:
+        print(f"중단: {e}", file=sys.stderr)
+        return 1
+    write_jsonl(args.out / "chunks_bro.jsonl", children)
+    write_jsonl(args.out / "chunks_bro_B.jsonl", parents)
+    write_jsonl(args.out / "brochure_excluded.jsonl", excluded)
+    (args.out / "chunk_review.md").write_text(render_chunk_review(children, excluded, review),
+                                              encoding="utf-8", newline="\n")
+    print(json.dumps(chunk_summary(children, parents, excluded, review), ensure_ascii=False, indent=1))
     return 0
 
 

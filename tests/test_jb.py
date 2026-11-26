@@ -2799,5 +2799,133 @@ class BrochureSpecTableTest(unittest.TestCase):
         self.assertEqual(join_text("Photo-", "L(89x127mm)"), "Photo-L(89x127mm)")
 
 
+class BrochureChunkTest(unittest.TestCase):
+    """pipelines.jb.brochure 청크(Step 2): 가짜 레코드·줄로 확인(PDF 없이)."""
+
+    @staticmethod
+    def rec(doc, page, section, label, cols, value, shared=False, notes=()):
+        return {"document_id": doc, "pdf_page": page, "section": section, "label": label,
+                "column_models": cols, "value": value, "raw": value, "shared": shared,
+                "footnotes": list(notes)}
+
+    def spec_records(self):
+        L, T = "BRO-LASER-L2805", "BRO-INKJET-T830"
+        note = {"mark": "iii", "text": "ISO/IEC 19752 기준", "page": 5, "on": "label"}
+        return [
+            self.rec(L, 5, "팩스 기능", "모뎀 속도", ["MFC-L2805DW"], "33,600 bps"),
+            self.rec(L, 5, "팩스 기능", "모뎀 속도", ["HL-L2400D"], "미지원"),
+            self.rec(L, 5, "팩스 기능", "전송 속도", ["MFC-L2805DW"],
+                     "약 2.5 초 (ITU-T 테스트 차트, 표준 해상도, JBIG)"),
+            self.rec(L, 5, "소모품", "토너 출력 매수", ["MFC-L2805DW"], "약 1,200 매 (iii: ISO/IEC 19752 기준)",
+                     True, [note]),
+            self.rec(L, 5, "소모품", "토너 출력 매수", ["HL-L2400D"], "약 1,200 매 (iii: ISO/IEC 19752 기준)",
+                     True, [note]),
+            self.rec(T, 7, "팩스 기능", "모뎀 속도", ["DCP-T830DW"], "미지원"),
+            self.rec(T, 7, "팩스 기능", "모뎀 속도", ["MFC-T930DW", "MFC-T935DW"], "33,600 bps"),
+            self.rec(T, 6, "일반", "메모리", ["DCP-T236"], "64 MB"),
+            self.rec(T, 6, "일반", "메모리", ["DCP-T730DW"], "128 MB"),
+        ]
+
+    def test_spec_children_parents_and_excluded_columns(self):
+        from pipelines.jb.brochure import build_spec_chunks
+        from pipelines.jb.chunk import CHUNK_FIELDS
+        children, parents, excluded = build_spec_chunks(self.spec_records())
+        ids = {c["chunk_id"]: c for c in children}
+        fax = ids["BRO-LASER-L2805#p5#fax#MFC-L2805DW"]
+        self.assertEqual(fax["text"], "[MFC-L2805DW 제품 브로슈어 사양표] 팩스 기능 — 모뎀 속도: 33,600 bps / "
+                         "전송 속도: 약 2.5 초 (ITU-T 테스트 차트, 표준 해상도, JBIG)")
+        self.assertEqual(fax["parent_chunk_id"], "BRO-LASER-L2805#p5#fax")
+        self.assertEqual(fax["applicable_models"], ["MFC-L2805DW"])
+        self.assertEqual(tuple(fax)[:len(CHUNK_FIELDS)], CHUNK_FIELDS)
+        t930 = ids["BRO-INKJET-T830#p7#fax#MFC-T930DW/MFC-T935DW"]
+        self.assertEqual(t930["applicable_models"], ["MFC-T930DW", "MFC-T935DW"])
+        self.assertIn("BRO-INKJET-T830#p7#fax#DCP-T830DW", ids)
+        # 대상이 아닌 열은 작은 청크·부모 모두에 없다
+        all_text = "\n".join(c["text"] for c in children + parents)
+        self.assertNotIn("HL-L2400D", all_text)
+        self.assertNotIn("DCP-T236", all_text)
+        self.assertNotIn("64 MB", all_text)
+        self.assertEqual(sorted((e["column_models"][0], e["reason"]) for e in excluded),
+                         [("DCP-T236", "대상이 아닌 모델 열"), ("HL-L2400D", "대상이 아닌 모델 열")])
+        # 부모 = 대상 열만 담은 Markdown 표, 머리말에 출처
+        p = {x["chunk_id"]: x for x in parents}["BRO-INKJET-T830#p7#fax"]
+        self.assertTrue(p["text"].startswith("[제품 브로슈어 사양표 · BRO-INKJET-T830 p.7] 팩스 기능"))
+        self.assertIn("| 항목 | DCP-T830DW | MFC-T930DW/MFC-T935DW |", p["text"])
+        self.assertIn("| 모뎀 속도 | 미지원 | 33,600 bps |", p["text"])
+        # 공통 값의 조건·각주 보존
+        sup = ids["BRO-LASER-L2805#p5#supplies#MFC-L2805DW"]
+        self.assertIn("약 1,200 매 (iii: ISO/IEC 19752 기준)", sup["text"])
+        self.assertEqual(sup["footnotes"][0]["mark"], "iii")
+        main = {x["chunk_id"]: x for x in parents}["BRO-INKJET-T830#p6#general"]
+        self.assertEqual(main["applicable_models"], ["DCP-T730DW"])
+        ids_all = [c["chunk_id"] for c in children + parents]
+        self.assertEqual(len(ids_all), len(set(ids_all)))
+
+    def test_promo_page_notes_sections_and_model_lists(self):
+        from pipelines.jb.brochure import PLine, build_promo_page
+        H = lambda t, x, y, s=12: PLine(t, x, y, x + 8 * len(t), y + 20, size=s, head=True)
+        B = lambda t, x, y, s=9: PLine(t, x, y, x + 6 * len(t), y + 20, size=s)
+        lines = [H("자원 절감에 최적화", 45, 100, 20),
+                 H("인쇄는 두 배로", 111, 150), B("자동 양면 인쇄*로 최대 50%까지 줄입니다.", 111, 168),
+                 B("* A4 전용", 45, 400, 6.5), B("02", 540, 40, 10)]
+        children, parent, excluded, review = build_promo_page("BRO-LASER-L2805", 2, lines, [])
+        self.assertEqual(len(children), 1)
+        c = children[0]
+        self.assertEqual(c["title"], "자원 절감에 최적화 > 인쇄는 두 배로")
+        self.assertIn("자동 양면 인쇄*로 최대 50%까지", c["text"])
+        self.assertTrue(c["text"].endswith("\n* A4 전용"))
+        self.assertEqual(c["applicable_models"], ["MFC-L2805DW"])
+        self.assertEqual(parent["chunk_id"], "BRO-LASER-L2805#p2")
+        self.assertEqual(c["parent_chunk_id"], parent["chunk_id"])
+        # 모델별 특징 목록: 대상 모델만 청크, 나머지는 제외. # 설명은 문서 다른 쪽 각주에서 찾음
+        lines = [H("DCP-T236", 72, 667, 14), B("150매 표준 용지함", 43, 690, 11),
+                 H("DCP-T730DW", 257, 667, 14), B("150매 표준 용지함", 235, 690, 11),
+                 H("잉크 세트 제공", 43, 100, 15), B("흑백 7,500매#까지 인쇄", 43, 118, 8)]
+        children, parent, excluded, review = build_promo_page(
+            "BRO-INKJET-T830", 4, lines, [(6, {"#": "모델에 따라 제공 잉크 수량이 다릅니다."})])
+        ids = {c["chunk_id"]: c for c in children}
+        self.assertEqual(ids["BRO-INKJET-T830#p4#models#DCP-T730DW"]["applicable_models"], ["DCP-T730DW"])
+        self.assertNotIn("DCP-T236", parent["text"])
+        self.assertEqual([(e["column_models"], e["reason"]) for e in excluded],
+                         [(["DCP-T236"], "대상이 아닌 모델 특징 목록")])
+        ink = ids["BRO-INKJET-T830#p4#b1"]
+        self.assertEqual(ink["applicable_models"], ["DCP-T730DW"])  # 그 쪽에 나온 대상 모델
+        self.assertIn("# 모델에 따라 제공 잉크 수량이 다릅니다.", ink["text"])
+        self.assertEqual(ink["footnotes"][0]["page"], 6)
+
+    def test_cover_tags_all_targets_and_plus_after_paper_size(self):
+        from pipelines.jb.brochure import PLine, build_promo_page
+        H = lambda t, x, y, s=15: PLine(t, x, y, x + 8 * len(t), y + 20, size=s, head=True)
+        B = lambda t, x, y, s=8: PLine(t, x, y, x + 6 * len(t), y + 20, size=s)
+        notes = [(6, {"#": "모델에 따라 제공 잉크 수량이 다릅니다.", "+": "일부 모델만 해당"})]
+        # 표지: 그림 아래 모델명(DCP-T730DW)이 있어도 대상 3종 모두로 태그
+        cover = [H("대용량 작업도 확실하게 인쇄", 176, 72, 42), B("흑백 7,500매#", 410, 704, 18),
+                 B("DCP-T730DW", 182, 483, 9)]
+        children, parent, _, review = build_promo_page("BRO-INKJET-T830", 1, cover, notes)
+        self.assertEqual(children[0]["applicable_models"], ["DCP-T730DW", "DCP-T830DW", "MFC-T930DW"])
+        self.assertIn("# 모델에 따라 제공 잉크 수량이 다릅니다.", children[0]["text"])
+        # A5+, A6+의 +는 각주 표시
+        page = [H("다양한 크기의 출력물", 330, 43), B("A4, A5+, A6+, LTR, 포토 크기로 구현", 329, 70)]
+        children, _, _, review = build_promo_page("BRO-INKJET-T830", 5, page, notes)
+        self.assertTrue(children[0]["text"].endswith("\n+ 일부 모델만 해당"))
+        self.assertEqual([f["mark"] for f in children[0]["footnotes"]], ["+"])
+        self.assertFalse(any("불확실" in r for r in review))
+
+    def test_other_page_contact_and_exclusions(self):
+        from pipelines.jb.brochure import build_other_page
+        blocks = ["브라더인터내셔널코리아(주) 서울특별시 강남구 Tel: 02-572-4350 브라더 고객센터: 1577-3340",
+                  "가정용부터 비즈니스용까지 다양한 템플릿을 무료로 다운로드 받아보세요.",
+                  "이 자료에 언급된 Microsoft 제품은 Microsoft Corporation의 등록 상표입니다.",
+                  "브라더는 정품 브라더 소모품 사용을 권장합니다. 서비스 비용이 청구될 수 있습니다.",
+                  "2020년 2월, UN 글로벌 콤팩트 가입", "시"]
+        children, parent, excluded, review = build_other_page("BRO-INKJET-T830", 8, blocks)
+        self.assertEqual([c["chunk_id"] for c in children], ["BRO-INKJET-T830#p8#contact"])
+        self.assertIn("1577-3340", children[0]["text"])
+        self.assertEqual(children[0]["applicable_models"], ["DCP-T730DW", "DCP-T830DW", "MFC-T930DW"])
+        self.assertEqual([e["reason"] for e in excluded],
+                         ["템플릿 안내", "상표", "면책", "환경 활동 소개", "조각"])
+        self.assertNotIn("상표", parent["text"])
+
+
 if __name__ == "__main__":
     unittest.main()
