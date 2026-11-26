@@ -11,8 +11,8 @@ from pathlib import Path
 from . import llm_log
 from .compound import identify_items
 from .official import (
-    ABSTENTION, EMBEDDING_MODEL, EVALUATION_EVENTS, embed, generate, generate_compound, openai_client,
-    record_evaluation_event,
+    ABSTENTION, EMBEDDING_MODEL, EVALUATION_EVENTS, GENERATION_MODEL, embed, generate, generate_compound,
+    openai_client, record_evaluation_event,
 )
 from .settings import get_setting, settings_summary, validate_settings
 from .setup_guide import INK, LASER, PAGE_COUNTS, guide_chunks, include_phone_scope, phone_scope_answer, referenced_step
@@ -63,13 +63,18 @@ def rule_first():
 
 
 def no_generation_result(results, embedding_model):
-    """Base result when a deterministic rule answers before any generation call."""
+    """Base result when a deterministic rule answers before any generation call.
+
+    The official API v2 requires usage.model to be the official generation model on every
+    response; with no generation call the reported tokens are 0.
+    """
     return {
         "answer": ABSTENTION,
         "evidence": [],
         "abstained": True,
-        "retrieved_chunk_ids": list(dict.fromkeys(f"{page['document_id']}#p{page['pdf_page']}" for page in results)),
-        "usage": {"model": None, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+        "retrieved_chunk_ids": list(dict.fromkeys(
+            f"{page['document_id']}#p{page['pdf_page']}" for page in results))[:20],
+        "usage": {"model": GENERATION_MODEL, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
                   "embedding_model": embedding_model, "cache_hit": False, "llm_skipped": True},
     }
 

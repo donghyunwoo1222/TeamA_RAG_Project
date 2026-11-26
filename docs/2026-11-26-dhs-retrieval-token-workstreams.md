@@ -33,7 +33,7 @@
    | `DH_INDEX_VERSION` | `v2`/`v3` | E |
    | `DH_EMBED_CACHE` | `off`/`on` | A2 |
 
-3. **공통 `.env`:** 모든 환경은 아래 값으로 맞춥니다. API 키만 각자 넣습니다. 계획 3단계의 "같은 모델·색인·설정" 조건이 이것입니다.
+3. **공통 `.env` (`pipelines/dhs/.env`):** 모든 환경은 아래 값으로 맞춥니다. API 키만 각자 넣습니다. 계획 3단계의 "같은 모델·색인·설정" 조건이 이것입니다.
 
    ```dotenv
    DH_MODE=official
@@ -47,6 +47,14 @@
    DH_EVIDENCE_DEDUP=off
    DH_EVIDENCE_RERANK=off
    DH_INDEX_VERSION=v2
+   DH_EMBED_CACHE=off
+   OPENAI_API_KEY=본인_키
+   ```
+
+   **채점용 키 (저장소 맨 위 `.env`):** 채점 스크립트 `eval/grade_results.py`는 jb의 채점 코드를 그대로 써서, 키를 저장소 맨 위 `.env`에서 읽습니다. 그래서 저장소 맨 위에도 `.env`를 만들고 같은 키를 한 줄 넣습니다. 이 파일이 없으면 채점이 모두 "OPENAI_API_KEY not set"으로 실패합니다. 이 파일도 커밋하지 않습니다.
+
+   ```dotenv
+   OPENAI_API_KEY=본인_키
    ```
 
 4. **git에 없는 자료 배포:** `data/`는 git 추적 대상이 아닙니다. 공유 드라이브 등으로 아래 파일을 각 환경의 같은 경로에 복사합니다. 각 환경이 색인을 다시 빌드하면 임베딩 비용이 드므로 색인도 복사해서 씁니다.

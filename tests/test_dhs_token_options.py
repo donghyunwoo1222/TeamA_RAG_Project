@@ -94,7 +94,7 @@ class RuleFirstTest(unittest.TestCase):
             patch.object(dhs, "manual_table_mode", lambda: "rows"),
             patch.object(dhs, "openai_client", lambda: object()),
             patch.object(dhs, "compound_items", lambda question: ()),
-            patch.object(dhs, "hybrid_search", lambda question, client: ([page(number=626)], "emb")),
+            patch.object(dhs, "hybrid_search", lambda question, client: ([page(number=626)], "text-embedding-3-small")),
             patch.object(dhs, "extracted_answer", lambda question, results: DRAFT),
             patch.object(dhs, "read_row_index", lambda: {"chunks": []}),
             patch.object(dhs, "phone_scope_answer", none),
@@ -122,7 +122,12 @@ class RuleFirstTest(unittest.TestCase):
         self.assertEqual(result["answer"], self.SPEC["answer"])
         self.assertEqual(result["evidence"], self.SPEC["evidence"])
         self.assertTrue(result["usage"]["llm_skipped"])
-        self.assertEqual(result["usage"]["input_tokens"], 0)
+        # Official API v2: usage.model is always the official model; no generation call -> 0 tokens.
+        usage = result["usage"]
+        self.assertEqual(usage["model"], "gpt-6-luna")
+        self.assertEqual(usage["embedding_model"], "text-embedding-3-small")
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]), (0, 0, 0))
+        self.assertIs(usage["cache_hit"], False)
         self.assertEqual(result["retrieved_chunk_ids"], ["MAN-LASER-CVL2508#p626"])
 
     def test_off_calls_generation_and_rule_still_wins(self):
