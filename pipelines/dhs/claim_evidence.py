@@ -65,6 +65,11 @@ TONER_CODE_ROW = re.compile(
     rf"(?P<models>{MODEL_NAME.pattern}(?:/[ \t]*\n?[ \t]*{MODEL_NAME.pattern})*)[ \t]*$",
     re.M | re.ASCII,
 )
+DRUM_YIELD_ROW = re.compile(
+    rf"^약[ \t]+(?P<count>[\d,]+)페이지(?:[ \t]+\d+)*[ \t]+"
+    rf"(?P<models>{MODEL_NAME.pattern}(?:/[ \t]*\n?[ \t]*{MODEL_NAME.pattern})*)[ \t]*$",
+    re.M | re.ASCII,
+)
 STARTER_ROW = re.compile(r"^인박스\s*토너:\s*\n\(제품과 함께 제공됨\)\s*\n", re.M)
 COUNTRIES = re.compile(r"한국|호주|뉴질랜드|인도(?!네시아)|필리핀")
 REGION_INTENT = re.compile(r"국가|지역|국내|해외|기준|에서\s*(?:구입|구매|판매)|(?:구입|구매|판매)한")
@@ -149,6 +154,77 @@ def toner_codes_for_region(text, model, kind, region):
                         or scope == "기타 국가의 경우" and region not in named_options):
                     codes.add(code.upper().replace("-", ""))
     return codes
+
+
+def standard_toner_yields(text, model, code, region):
+    """Return page yields only for the requested region, model and toner code."""
+    headers = list(TONER_TABLE.finditer(text))
+    headings = [text[:header.start()].rstrip().rsplit("\n", 1)[-1] for header in headers]
+    named_regions = set().union(*(countries(heading) for heading in headings))
+    yields = set()
+    for i, (header, heading) in enumerate(zip(headers, headings, strict=True)):
+        other_countries = heading == "기타 국가의 경우"
+        if region not in countries(heading) and not (other_countries and region not in named_regions):
+            continue
+        end = headers[i + 1].start() if i + 1 < len(headers) else len(text)
+        for row in TONER_CODE_ROW.finditer(text, header.end(), end):
+            if row[1] != "표준" or model not in model_ids(row["models"]):
+                continue
+            options = TONER_CODE_LINE.findall(row["codes"])
+            named_options = set().union(*(countries(scope) for _, scope in options))
+            if not any(value.upper().replace("-", "") == code and
+                       (not scope or region in countries(scope) or
+                        scope == "기타 국가의 경우" and region not in named_options)
+                       for value, scope in options):
+                continue
+            values = PAGE_COUNT.findall(row.group(0))
+            if len(values) == 1:
+                yields.add(int(values[0].replace(",", "")))
+    return yields
+
+
+def drum_yields(text, model):
+    """Read the model-scoped drum table, not a nearby generic life estimate."""
+    _, marker, rows = text.partition("드럼 유니트:\n")
+    if not marker:
+        return set()
+    return {int(row["count"].replace(",", "")) for row in DRUM_YIELD_ROW.finditer(rows)
+            if model in model_ids(row["models"])}
+
+
+def consumables_count_citations(question, answer, cited, context, grounding, requested):
+    """Validate a starter-to-drum standard-cartridge calculation from cited tables."""
+    regions = countries(question)
+    codes = {code.upper().replace("-", "") for code in TONER_CODE.findall(question)}
+    claimed_codes = {code.upper().replace("-", "") for code in TONER_CODE.findall(answer)}
+    if (len(requested) != 1 or len(regions) != 1 or len(codes) != 1
+            or claimed_codes - codes or countries(answer) - regions):
+        return []
+    model, region, code = next(iter(requested)), next(iter(regions)), next(iter(codes))
+    starters, standards, drums = set(), set(), set()
+    proof = {}
+    for key in dict.fromkeys(cited):
+        if key not in context or not requested <= set(grounding["source_models"].get(key, ())):
+            continue
+        raw = context[key]["text"]
+        found = (starter_yield_rows(raw, model, regions),
+                 standard_toner_yields(raw, model, code, region), drum_yields(raw, model))
+        starter = {value for value, scope in found[0] if region in scope}
+        for kind, values in (("starter", starter), ("standard", found[1]), ("drum", found[2])):
+            if values:
+                proof.setdefault(kind, key)
+                {"starter": starters, "standard": standards, "drum": drums}[kind].update(values)
+    if not all(len(values) == 1 for values in (starters, standards, drums)):
+        return []
+    starter, standard, drum = next(iter(starters)), next(iter(standards)), next(iter(drums))
+    if standard <= 0 or drum <= starter:
+        return []
+    expected = (drum - starter + standard - 1) // standard
+    counts = {int(value.replace(",", "")) for value in NUMBER_COUNT.findall(answer)}
+    pages = {int(value.replace(",", "")) for value in PAGE_COUNT.findall(answer)}
+    if counts != {expected} or pages - {1, starter, standard, drum, drum - starter}:
+        return []
+    return list(dict.fromkeys(proof[kind] for kind in ("starter", "standard", "drum")))
 
 
 def starter_yield_rows(text, model, regions):
@@ -321,6 +397,9 @@ def selected_citations(question, original_question, answer, cited, context, grou
     requested = model_ids(question)
     if len(requested) != 1 or model_ids(answer) - requested or grounding["unknown_models"]:
         return []
+    if (toner and OTHER_TONER.search(question) and "드럼" in question
+            and re.search(r"몇\s*개|개를\s*더", question)):
+        return consumables_count_citations(question, answer, cited, context, grounding, requested)
     if margin:
         if len(media) != 1:
             return []
