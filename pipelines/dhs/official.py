@@ -128,6 +128,11 @@ PREMISE_QUESTION = re.compile(
     r"충분|해야\s*하(?:나요|는가|나|죠|ㄹ까)|바꿔야|판단해도|맞는가|맞나요|같은가|같나요|동일하게|묶어도"
     r"|바로\s*(?:써도|사용해도|쓸\s*수|사용할\s*수)|그대로\s*(?:넣어도|써도|계산)"
 )
+# G1 only: other explicit negatives a manual sentence can state ("보증 대상에 포함되지 않습니다").
+PAGE_NEGATIVE = re.compile(r"포함되지\s*않|해당(?:하|되)지\s*않|(?:하|되)지\s*마(?:십시오|세요)")
+# v2: an answer that leads with "cannot be confirmed" is an abstention.
+UNCONFIRMED_LEAD = re.compile(r"^\W*(?:원문에서\s*|제공된\s*(?:자료|원문)에서\s*|설명서에서\s*)?"
+                              r"(?:확인할\s*수\s*없|확인되지\s*않|명시되어\s*있지\s*않|나와\s*있지\s*않)")
 VALUE = re.compile(r"\d+(?:[.,]\d+)*")
 WORD = re.compile(r"[가-힣A-Za-z]{2,}")
 SENTENCE_BREAK = re.compile(r"(?<=[.!?。])\s+|\n")
@@ -160,7 +165,8 @@ def grounded_negative(question, answer, limitation, citations, context, parent=N
     answer_words = set(WORD.findall(plain))
     for text in pages:
         for sentence in SENTENCE_BREAK.split(text):
-            if EXPLICIT_LIMIT.search(sentence) and len(answer_words & set(WORD.findall(sentence))) >= 2:
+            explicit = EXPLICIT_LIMIT.search(sentence) or PAGE_NEGATIVE.search(sentence)
+            if explicit and len(answer_words & set(WORD.findall(sentence))) >= 2:
                 return True
     in_pages = set().union(*(numbers(text) for text in pages))
     claimed = numbers(plain)
@@ -543,6 +549,9 @@ def validate_answer(output, question, context, draft, grounding, *, explicit_mod
     else:
         citations = resolve_grounded_citations(output, grounding)
     abstained = output["abstained"] or not answer or not citations or any(key not in context for key in citations)
+    if not abstained and answer_policy() == "v2" and UNCONFIRMED_LEAD.search(re.sub(r"[*_`]", "", answer)):
+        abstained = True
+        record_evaluation_event("unconfirmed_answer")
     if not output["abstained"]:
         if not answer:
             record_evaluation_event("empty_answer")
@@ -656,6 +665,36 @@ def generate(client, question, pages, draft, embedding_model, *, grounding=None)
     return {**result, "retrieved_chunk_ids": list(context), "usage": usage(response, embedding_model)}
 
 
+def borrow_sibling_pages(output, offered, grounding, shared):
+    """v2: a compound item may cite a page that the same request sent for another item.
+
+    The page keeps its own excerpt and model scope; an item that names models needs the
+    page's trusted scope to cover them.
+    """
+    cited = list(output["citations"])
+    if output.get("limitation"):
+        cited.append(output["limitation"]["page"])
+    extra = [page for page in dict.fromkeys(cited) if page not in offered and page in shared]
+    if grounding is None or not extra:
+        # Without trusted page scopes (no row grounding) each item keeps to its own pages.
+        return offered, grounding
+    requested = set(grounding["requested_models"])
+    offered, scopes = dict(offered), {}
+    for page in extra:
+        source, source_grounding = shared[page]
+        if source_grounding is None:
+            continue
+        models = set(source_grounding["source_models"].get(page, ()))
+        if requested and not requested <= models:
+            continue
+        offered[page] = source
+        scopes[page] = sorted(models)
+    if not scopes:
+        return offered, grounding
+    record_evaluation_event("sibling_page_citation")
+    return offered, {**grounding, "source_models": {**grounding["source_models"], **scopes}}
+
+
 def generate_compound(client, question, requests, embedding_model):
     items, contexts, properties, sources = {}, {}, {}, {}
     needed = {"rows": False, "qsg": False}
@@ -696,9 +735,15 @@ def generate_compound(client, question, requests, embedding_model):
     )
     output, response = request_answer(client, request, schema, instructions, kind="compound_answer")
     lines, evidence_by_item, retrieved = [], [], {}
+    shared = {}
+    for (key, context), (_, _, _, grounding) in zip(contexts.items(), requests, strict=True):
+        for page, source_id in items[key]["pages"].items():
+            shared.setdefault(page, ({**context[page], "text": request["source_texts"][source_id]}, grounding))
     for (key, context), (item, _, draft, grounding) in zip(contexts.items(), requests, strict=True):
         offered = {page: {**context[page], "text": request["source_texts"][source_id]}
                    for page, source_id in items[key]["pages"].items()}
+        if answer_policy() == "v2":
+            offered, grounding = borrow_sibling_pages(output[key], offered, grounding, shared)
         result = validate_answer(output[key], item, offered, draft, grounding,
                                  explicit_model_limit=True, original_question=question)
         retrieved.update(dict.fromkeys(context))

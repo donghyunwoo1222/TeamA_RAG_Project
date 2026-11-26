@@ -443,6 +443,24 @@ def spec_ranking(index, query, limit):
     return [page for page, _ in scores.most_common() if applicable_chunk(index["chunks"][page], models)][:limit]
 
 
+GUIDE_NAMED = re.compile(r"빠른\s*설정\s*(?:가이드|안내서)")
+
+
+def named_guide_candidates(index, question, limit=2):
+    """The question names the quick setup guide: add its best steps for the requested model."""
+    if not GUIDE_NAMED.search(question):
+        return []
+    from .setup_guide import MODELS
+
+    requested = {model.upper() for model in MODEL.findall(question)}
+    documents = {doc for doc, scope in MODELS.items() if requested and requested <= set(scope.split())}
+    if not documents:
+        return []
+    chunks = index["chunks"]
+    ranked = lexical_ranking(index, question, len(chunks))
+    return [position for position in ranked if chunks[position]["document_id"] in documents][:limit]
+
+
 def extra_candidates(index, question, pages, cap=8):
     """Add lexical hits from alias/cue/per-item queries and from the specification pages."""
     extra = []
@@ -452,6 +470,7 @@ def extra_candidates(index, question, pages, cap=8):
             if position not in pages and position not in extra:
                 extra.append(position)
 
+    take(named_guide_candidates(index, question))
     queries = extra_queries(question)
     for query in queries:
         take(lexical_ranking(index, query, 8 if UNSUPPORTED_CUES in query else 3))

@@ -19,6 +19,7 @@ MARGIN_CONFLICT = re.compile(r"스캔|복사|양면|테두리\s*없|여백\s*없
 TONER_STATUS = re.compile(r"토너\s*(부족|교체)")
 TONER_ACTION = re.compile(r"할\s*일|해\s*둘\s*일|무엇을|뭘|어떻게|어떤\s*조치|준비")
 TONER_STOP_ASK = re.compile(r"멈춰|멈추|중단|정지")
+TONER_OTHER_TOPIC = re.compile(r"팩스|메모리")
 TONER_CONTINUES = re.compile(r"인쇄(?:를|는)?\s*계속할\s*수\s*있(?:습니다|다|어요|으며|고|지만|으나|는데)")
 TONER_STOPS = re.compile(
     r"인쇄(?:\s*작업)?(?:이|은|가)?\s*중단(?:됩(?:니다)?|되(?:지만|나|는데))"
@@ -269,6 +270,9 @@ def toner_status_task(question, original_question):
     if len(statuses) != 1:
         return None
     status = next(iter(statuses))
+    if TONER_OTHER_TOPIC.search(question):
+        # "인쇄가 멈췄습니다" is then the premise; the question asks about incoming faxes or memory.
+        return None
     if "인쇄" in question and (TONER_STOP_ASK.search(question) or "계속" in question):
         return status, "print"
     if status == "부족" and TONER_ACTION.search(question):

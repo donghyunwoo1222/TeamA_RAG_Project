@@ -77,7 +77,9 @@ def ink_phone_model(question):
     if (len(models) == 1 and models <= set(MODELS[INK].split())
             and re.search(r"전화선.*(?:연결|단계)|(?:연결|단계).*전화선", question)
             and re.search(r"해야|필요|대상|건너뛰|해야만|해야됩", question)
-            and not re.search(r"그리고|또한|드라이버|전원|어떻게|[?？]\s*\S", question)):
+            and not re.search(r"그리고|또한|드라이버|전원|어떻게|[?？]\s*\S", question)
+            # Which jack or how many rings is a different question from whether the step applies.
+            and not re.search(r"단자|포트|꽂|어디에|벨|울리", question)):
         return next(iter(models))
     return None
 

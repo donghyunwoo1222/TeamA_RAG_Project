@@ -19,6 +19,7 @@ STRUCTURED_TABLE = re.compile(
 FOOTNOTE = re.compile(r"^\d+[ \t]+[^\d\s]")
 STEP = re.compile(r"^\s*(?:\d+|[a-z])\.")
 NUMBER = re.compile(r"\d+(?:[.,]\d+)?\s*(?:mm|cm|dpi|°C|MB|kg|개|매|자|초|분|회|쪽|페이지|시간|g/m[²2])", re.I)
+STEP_ASK = re.compile(r"첫\s*단계|메뉴\s*(?:경로|까지)|들어가")
 QUESTIONS = re.compile(r"어떻게|무엇|얼마|몇|하나요|되나요|있습니까|있는가")
 
 
@@ -143,6 +144,11 @@ def relevant_excerpt(text, question, score):
     requested = set(MODEL.findall(question.upper()))
     if (STRUCTURED_TABLE.search(text) or len(requested) > 1
             and requested <= set(MODEL.findall(text)) and any(STEP.match(line) for line in lines)):
+        return text
+    if (evidence_rerank() and len(requested) > 1 and STEP_ASK.search(question)
+            and requested & set(MODEL.findall(text)) and any(STEP.match(line) for line in lines)):
+        # A cross-line comparison ("각 제품의 첫 단계") names a model from each manual, so one
+        # page never lists both; keep its procedure steps for the model it does cover.
         return text
     if len(text) <= 360 or len(lines) < 5:
         return text
