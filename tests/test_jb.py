@@ -881,7 +881,7 @@ class NeighborTest(unittest.TestCase):
             self.assertIn(words, cited)
         encoding = jb.token_encoding()
         if encoding:
-            self.assertLess(len(encoding.encode(cited)), 650)
+            self.assertLess(len(encoding.encode(cited)), 700)          # 11/26: + merge and no-guess rules
 
     def test_prompt_v5_already_done_rule(self):
         """v5 (D4-19) = v3 + one rule: a step the user says is already done is not given back as the fix."""
@@ -937,6 +937,20 @@ class NeighborTest(unittest.TestCase):
             self.assertEqual(jb.procedure_head("D#p247#01", parents), (None, None))      # first part
             self.assertEqual(jb.procedure_head("D#p300#02", parents), (None, None))      # other section
 
+    def test_restore_icons(self):
+        """11/26: lost button shapes (icons.py table) come back by page and preceding text."""
+        table = {"MAN-LASER-CVL2508": {"79": [{"prev": "2.[예]을누릅니다.3.", "icon": "홈 버튼"}]}}
+        parent = {"document_id": "MAN-LASER-CVL2508", "pdf_page_start": 79, "pdf_page_end": 79}
+        text = "1. [시험 인쇄]를 누릅니다.\n2. [예]을 누릅니다.\n3.\n를 누릅니다."
+        with patch("pipelines.jb.icons.load", return_value=table):
+            self.assertEqual(jb.restore_icons(text, parent),
+                             "1. [시험 인쇄]를 누릅니다.\n2. [예]을 누릅니다.\n3.\n홈 버튼을 누릅니다.")
+            self.assertEqual(jb.restore_icons(text, {**parent, "pdf_page_start": 80, "pdf_page_end": 80}), text)
+            other = "2. [아니요]을 누릅니다.\n3.\n를 누릅니다."
+            self.assertEqual(jb.restore_icons(other, parent), other)          # preceding text differs
+        with patch("pipelines.jb.icons.load", return_value={}):
+            self.assertEqual(jb.restore_icons(text, parent), text)
+
     def test_restore_power_icon(self):
         """11/26 D4-22: '1. 을 길게 눌러 제품을 끕니다.' -> '1. 전원 버튼을 길게 눌러 제품을 끕니다.'"""
         self.assertEqual(jb.restore_power_icon("1. 을 길게 눌러 제품을 끕니다. 열이 식도록"),
@@ -965,6 +979,31 @@ class NeighborTest(unittest.TestCase):
         self.assertNotIn("L#p300#01", tails)          # tail names a model code: group-specific
         self.assertNotIn("L#p299#02", tails)          # the last parent is the source
 
+    def test_answer_effort_default(self):
+        """11/26: the answer call runs with reasoning effort medium; other calls keep generate's default."""
+        self.assertEqual(jb.DEFAULTS["answer_effort"], "medium")
+
+    def test_qsg_trouble(self):
+        """11/26 D4-07: QSG failure questions; the QSG troubleshooting box is recognised by its text."""
+        self.assertTrue(jb.qsg_trouble_question("빠른 설정 가이드는 설정 실패 시 무엇을 하라고 하나요?"))
+        self.assertFalse(jb.qsg_trouble_question("빠른 설정 가이드의 전화선 연결 단자는?"))
+        self.assertFalse(jb.qsg_trouble_question("무선 설정이 실패합니다. 메뉴 경로는?"))       # no QSG words
+        self.assertFalse(jb.qsg_trouble_question("MFC-L2885DW에서 수동 무선 설정이 실패하면 어떤 조치를 하나요?"))  # EXP-007
+        self.assertTrue(jb.is_qsg_trouble({"document_id": "QSG-LASER-CVL2480", "text": "연결이 안\n됩니까? 라우터"}))
+        self.assertFalse(jb.is_qsg_trouble({"document_id": "MAN-LASER-CVL2508", "text": "연결이 안 됩니까?"}))
+
+    def test_followup_query(self):
+        """11/26 D4-06: a missing part + a bold key term absent from the question -> follow-up query."""
+        q = "MFC-L2885DW로 팩스에 표지를 붙이려면 먼저 무엇이 설정되어 있어야 하나요? 메뉴 경로는?"
+        a = "표지 기능이 작동하려면 먼저 **기지국 ID**를 설정해야 합니다. 기지국 ID 설정 경로는 확인되지 않습니다."
+        query, terms = jb.followup_query(q, a)
+        self.assertEqual(terms, ["기지국 ID"])
+        self.assertIn("기지국 ID 설정 경로는 확인되지 않습니다.", query)
+        self.assertEqual(jb.followup_query(q, "직접 교체하는 방법은 설명서에서 확인되지 않습니다."), (None, []))
+        self.assertEqual(jb.followup_query(q, "먼저 **기지국 ID**를 설정합니다."), (None, []))   # nothing missing
+        self.assertEqual(jb.followup_missing_count(a), 1)
+        self.assertEqual(jb.DEFAULTS["followup"], {"add": 2})
+
     def test_router_routes_and_slots(self):
         """11/26 soft router: QSG / brochure words route; routed parents get slots, top-1 stays."""
         self.assertEqual(jb.DEFAULTS["router"], {"routes": ["qsg", "brochure"], "per_route": 1})
@@ -980,8 +1019,12 @@ class NeighborTest(unittest.TestCase):
         cands = [{"parent_chunk_id": "MAN#p1#01"}, {"parent_chunk_id": "X"}, {"parent_chunk_id": "Y"}]
         with patch("pipelines.jb.retrieve.parent_of", side_effect=lambda c, p: p[c["parent_chunk_id"]]):
             out, info = jb.route_slots(cands, {"qsg": [1]}, chunks, parents, 2)
-        self.assertEqual([c["parent_chunk_id"] for c in out[:2]], ["MAN#p1#01", "QSG#s7"])
-        self.assertEqual(info["added"], ["QSG#s7"])
+        self.assertEqual([c["parent_chunk_id"] for c in out[:3]], ["MAN#p1#01", "X", "QSG#s7"])   # no QSG sent
+        qsg_sent = [{"parent_chunk_id": "QSG#s8", "document_id": "QSG-LASER"}, {"parent_chunk_id": "M2", "document_id": "MAN"}]
+        with patch("pipelines.jb.retrieve.parent_of", side_effect=lambda c, p: p[c["parent_chunk_id"]]):
+            out2, _ = jb.route_slots(qsg_sent, {"qsg": [1]}, chunks, parents, 2)
+        self.assertEqual([c["parent_chunk_id"] for c in out2[:3]], ["QSG#s8", "QSG#s7", "M2"])   # next to its document
+        self.assertEqual((info["added"], info["extra"]), (["QSG#s7"], 1))
         self.assertEqual(jb.route_slots(cands, {}, chunks, parents, 2), (cands, {}))
 
     def test_ask_segments(self):
@@ -1005,8 +1048,9 @@ class NeighborTest(unittest.TestCase):
         q = "번호는 어디에 입력하나요? 또 다시 걸기를 누르면 몇 개가 표시되나요?"
         with patch("pipelines.jb.retrieve.model_mask", return_value=None):
             out, info = jb.ask_slots(q, cands, FakeIndex(), ["MFC-T930DW"], 3)
-        self.assertEqual([c["parent_chunk_id"] for c in out[:3]], ["P0", "P1", "P9"])   # top-1 + both ask tops
-        self.assertEqual(info["moved"], [5])
+        # first k unchanged; the 2nd ask's parent (P9, not sent yet) is appended right after them
+        self.assertEqual([c["parent_chunk_id"] for c in out[:4]], ["P0", "P1", "P2", "P9"])
+        self.assertEqual(info["extra"], 1)
         same, none = jb.ask_slots("복사 매수는?", cands, FakeIndex(), [], 3)
         self.assertEqual((same, none), (cands, {}))
 
