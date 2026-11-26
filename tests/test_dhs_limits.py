@@ -1,11 +1,14 @@
 import json
+import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from pipelines.dhs import official
 
 
+# These cases pin the original (v1) answer policy, whatever the local pipelines/dhs/.env sets.
+@patch.dict(os.environ, {"DH_ANSWER_POLICY": "v1"})
 class LimitationEvidenceTest(unittest.TestCase):
     document = "MAN-LASER-CVL2508"
     key = document + "#p120"

@@ -15,6 +15,7 @@ SETTINGS = {
     "DH_LLM_LOG": ("meta", {"off", "meta", "full"}),
     "DH_RULE_FIRST": ("off", {"off", "on"}),
     "DH_LEAN_PROMPT": ("off", {"off", "on"}),
+    "DH_ANSWER_POLICY": ("v1", {"v1", "v2"}),  # v2: grounded negatives pass, partial answers, all sub-questions
     # Reserved for the 2026-11-26 workstreams (docs/2026-11-26-dhs-retrieval-token-workstreams.md);
     # each owner implements its behaviour. Until then the values are validated but unused.
     "DH_EVIDENCE_DEDUP": ("off", {"off", "on"}),  # B (implemented): drop row-summary lines already in grounding.rows

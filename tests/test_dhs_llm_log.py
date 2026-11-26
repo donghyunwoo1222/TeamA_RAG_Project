@@ -39,7 +39,7 @@ class LlmLogTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.patches = [patch.object(llm_log, "LOG_DIR", Path(self.dir.name)),
-                        patch.dict(os.environ, {"OPENAI_API_KEY": "sk-secret-value", "DH_LLM_LOG": "full"})]
+                        patch.dict(os.environ, {"OPENAI_API_KEY": "sk-secret-value", "DH_LLM_LOG": "full", "DH_ANSWER_POLICY": "v1"})]
         for item in self.patches:
             item.start()
 
