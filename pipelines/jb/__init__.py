@@ -21,6 +21,10 @@ answer(question); responses follow the Team Agent API (docs/project-plan.md sect
                 on its own and shares the LLM / response evidence slots between them (compound_search,
                 log "compound"); its "retry_missing" re-asks once with deeper parents for an item the answer
                 left as "확인되지 않습니다" (compound_retry, log "compound.retry")
+
+Current answer-side defaults: compound Step 6 (11/26) -> DEFAULTS["rewrite"] = {"mode": "expand"},
+DEFAULTS["compound"] = None. Evidence: artifacts/compound_summary.md (4 configs x 5 question sets x 3 runs,
+aggregation artifacts/compound_summary.py, runs data/.eval/stage4/s6_*).
 """
 
 import contextvars
@@ -84,6 +88,13 @@ QUIET_MODE = re.compile(r"인쇄\s*소음|(?:정숙|저소음)\s*모드|quiet\s*
 #   cache off                          stage4_cache.md (the official run asks each question once)
 #   llm_evidence k 3 (11/25)           round2 r2_k3 94.9 vs k 8 92.6, -1,890 input tokens/question
 #                                      (stage4_baseline.md: k 5 -5.0 before the re-ranking and cited_first)
+# Compound Step 6 (11/26, artifacts/compound_summary.md; runs data/.eval/stage4/s6_*, 3 runs each over
+# compound_eval / portal31 / answer key 50 / jb_eval / dev):
+#   rewrite expand                     answer key 50 + portal31 estimate 93.5 vs off 88.3 (-5.2, run spread
+#                                      <= 2.4); unjust refusals 1/run vs 2-6; P95 <= 8.6 s; format errors 0
+#   compound None (off)                decompose + compound + answer_parts 90.1 (-3.4 vs expand), + retry_missing
+#                                      89.7 (-3.8): best on compound_eval (99.6 vs 97.4) but single-part
+#                                      questions lose the expand query (portal-03 / portal-09 / E04 / DEV-02)
 # build_index records retriever / chunking / embedding / hybrid in the index meta, so the index_run_id changes
 # with them; answer() reads them back from the index, not from here. BM25 stays in the index for the
 # embedding-failure fallback.
@@ -162,7 +173,10 @@ DEFAULTS = {
     # both, Evidence@5 0.852 -> 0.889 (R2-P18 and R2-E20: the fused rewritten queries pushed the gold page
     # down), estimate 91.5 -> 92.6, P95 9.96 s -> 5.88 s, -474 input tokens per question. One run each; the
     # previous {"mode": "multi", "max_queries": 3} default came from a set with more everyday wording.
-    "rewrite": None,
+    # Expand since 11/26 (compound Step 6, artifacts/compound_summary.md): answer key 50 + portal31 estimate
+    # 93.5 vs off 88.3 and decompose + compound 90.1 over 3 runs (the round2-pre result above compared off
+    # with multi, one run each; expand was not measured there).
+    "rewrite": {"mode": "expand"},
     # LLM call log (pipelines/jb/llm_log.py): True writes every gpt-6-luna call of an answer() call (messages,
     # raw response, SDK usage) to data/.logs/jb/llm-YYYYMMDD.jsonl, linked by retrieval.jsonl log_id. Off by
     # default (large lines, question text); JB_LLM_LOG=on also turns it on. Read per answer() call; excluded

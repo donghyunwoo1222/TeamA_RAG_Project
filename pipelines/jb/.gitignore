@@ -41,5 +41,8 @@
 !/artifacts/compound_answer.py
 !/artifacts/compound_retry.py
 !/artifacts/compound_retry.md
+!/artifacts/compound_summary.py
+!/artifacts/compound_summary.md
+!/artifacts/compound_preflight.md
 /.venv/
 __pycache__/
