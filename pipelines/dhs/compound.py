@@ -19,14 +19,23 @@ COMPARISON = re.compile(r"\b(?:vs\.?|versus)\b|비교|각각|차이|어느\s*(?:
 FOLLOWUP_CHECK = re.compile(r"^(?:맨\s*)?마지막에\s+무엇을\s+확인")
 ACTION_OBJECT = re.compile(r"(?:^|[.!。]\s*)(?:그림에서\s+)?([^.!?。,:]{2,45}?)(?:을|를)\s+어떻게\s+\S+$")
 SERIES = re.compile(r"(?:이|해당|같은)\s*(?:제품군|시리즈|계열)")
+# Quoted screen labels such as ‘설정할까요?’ or [연결?] belong to the sentence around them.
+QUOTED = re.compile(r"‘[^’\n]*’|“[^”\n]*”|\"[^\"\n]*\"|'[^'\n]*'|「[^」\n]*」|『[^』\n]*』|\[[^\]\n]*\]")
+# "…어떤 상태인지 먼저 확인해야 하나요": an indirect question that is the object of the next verb.
+EMBEDDED = re.compile(r"\s+(?:\S+\s+){0,2}?(?:확인|알[아고려]|궁금|모르|묻|여쭤|보[고려])")
 
 
 def identify_items(question, model_pattern):
     start = 0
     parts = []
+    quoted = [match.span() for match in QUOTED.finditer(question)]
     for ending in QUESTION_END.finditer(question):
-        body = question[start:ending.start()].strip(" .。!?？,\n")
         marker = ending[0]
+        if any(left < ending.start() < right for left, right in quoted):
+            continue
+        if marker in {"는지", "인지"} and EMBEDDED.match(question, ending.end()):
+            continue
+        body = question[start:ending.start()].strip(" .。!?？,\n")
         if marker in {"?", "？"}:
             parts.append(body)
         elif marker in {"나요", "니까", "까요", "인가요", "인가"}:
