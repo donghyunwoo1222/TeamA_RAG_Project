@@ -133,7 +133,9 @@ DEFAULTS = {
     # text, 0 LLM tokens; the model loads on the first question). Stage 3 (Gemini embeddings, extended set):
     # C n20 [text] MRR 0.741 vs Hybrid 0.755, rerank 750 ms median on cuda. Not measured on the current
     # index. Taken out and turned back on the same evening (user decision). Set None to turn it off.
-    "rerank": {"model": "BAAI/bge-reranker-v2-m3", "top_n": 20, "input": "child"},
+    # Off again 11/26 late (user decision). bge option: {"model": "BAAI/bge-reranker-v2-m3", "top_n": 20,
+    # "input": "child"}.
+    "rerank": None,
     # threshold: extended + dev sets, 0 false rejections. text_rule (stage-4 Step 2): an LLM answer made only
     # of refusal sentences ("확인되지 않습니다" ..., is_refusal) -> abstained=true. True keeps the behaviour of
     # 59bb9e2 (always on); False = marker-only abstention. Read at answer time; is_refusal() is logged either
@@ -141,7 +143,13 @@ DEFAULTS = {
     # alternative_rule (EXP-039, default off): a refusal first sentence followed by an alternative that starts
     # with "다만/대신/대안으로/참고로" and introduces another feature or method also counts as a refusal
     # (is_refusal / ALTERNATIVE_START). Read at answer time.
-    "abstain": {"signal": "rrf_top1", "threshold": 0.0261, "text_rule": True, "alternative_rule": False},
+    # lead_refusal (stage-5 WP2, default off; EXP-087): after the follow-up search, an answer whose first
+    # sentence is a refusal and whose other sentences carry no question term / number left out of the refusal
+    # (lead_refusal(); model codes do not count) is an abstention. True = always; {"rerank_max": x} = only
+    # when the bge top score (record["rerank"]["top_score"]) is below x (no score -> not applied).
+    # Comparison: artifacts/stage5_abstain.md.
+    "abstain": {"signal": "rrf_top1", "threshold": 0.0261, "text_rule": True, "alternative_rule": False,
+                "lead_refusal": False},
     # Step 3 (page-continuation safety net, answer side): when one of the top LLM_EVIDENCE_K parents is a
     # continuation that starts at the top of a page, the previous parent of the same block goes to the LLM
     # right before it (at most max_added per question). See attach_neighbors().
@@ -211,7 +219,10 @@ DEFAULTS = {
     # the "low" answer dropped "네 번 ... 두 번 권장" (D4-02) and "길게" (D4-22) in one of the two runs. The other
     # calls (rerank, rewrite, judge) keep generate.REASONING_EFFORT ("low"). Reasoning tokens count as output
     # tokens in usage. Read at call time.
-    "answer_effort": "medium",
+    # 11/26 late (P95): medium only for 2+ asks (count_asks); medium raised the multi-ask answers' output to
+    # 550-830 tokens and their time to 4.9-6.5 s, while one-ask answers do not need it. A plain string applies
+    # to every question.
+    "answer_effort": {"multi": "medium", "single": "low"},
     # Soft router (11/26): a question that names a source or asks for a menu path also gets a search limited to
     # that route's chunks (BM25 + Vector with the question vector already computed; no API call), and the top
     # "per_route" parents of each route get LLM evidence slots (the whole-question top-1 always stays, k
@@ -1385,6 +1396,7 @@ def llm_rerank(index, question, targets, ranked, config, record):
     record["rerank"] = {"model": config.get("model"), "top_n": top_n, "input": mode, "text_source": text_source,
                         "candidates": len(candidates), "ok": info["ok"], "listed": info["listed"],
                         "dropped": info["dropped"], "seconds": info["seconds"], "tokens": info["tokens"],
+                        "top_score": max(info.get("scores") or [None], key=lambda s: -1e9 if s is None else s),
                         "error": info["error"], "parents_before": pids,
                         "parents_after": [pids[p] for p in info["order"]] if info["ok"] else pids}
     record["timings_ms"]["rerank"] = round(info["seconds"] * 1000, 3)
@@ -1655,6 +1667,17 @@ ASK_DEPTH = 3
 ASK_WORD = re.compile(r"어떻게|무엇|몇|어디|어느|언제|왜|인가요|나요|습니까|할까요|되나요")
 
 
+# Manual words for everyday ones in an ask segment's BM25 query (11/26 late, D4-02 without reranking: the
+# manual says "외부 TAD" and "벨울림"; with them p.234 "벨울림이 네 번 ... 두 번 권장" is the segment's top-1).
+ASK_SYNONYMS = {"자동 응답기": "외부 TAD", "자동응답기": "외부 TAD", "벨 횟수": "벨울림", "벨소리 횟수": "벨울림"}
+
+
+def ask_query(segment):
+    """The segment plus the manual words of the ASK_SYNONYMS keys it has."""
+    extra = [v for k, v in ASK_SYNONYMS.items() if k in (segment or "")]
+    return segment if not extra else f"{segment} {' '.join(dict.fromkeys(extra))}"
+
+
 def ask_segments(question):
     """Ask segments of a question: pieces split after "?" (9+ characters) that hold a question word. Splitting
     at "...며," / "...고," too changed the LLM parents of 9 of the 30 D4 questions (background clauses);
@@ -1681,7 +1704,7 @@ def ask_slots(question, candidates, index, targets, k):
     extra = []
     for segment in segments:
         seen = []
-        for i, _score in index.bm25.search(segment, mask, 10):
+        for i, _score in index.bm25.search(ask_query(segment), mask, 10):
             pid = chunks[i].get("parent_chunk_id") or chunks[i]["chunk_id"]
             if pid in seen:
                 continue
@@ -2165,6 +2188,44 @@ def _alternative_refusal(sentences, question):
     return not any(t in alternative for t in uncovered)
 
 
+MODEL_CODE = re.compile(r"^[a-z]{2,4}-[a-z]?\d{3,5}[a-z]{0,4}$")
+MODEL_IN_TEXT = re.compile(r"[A-Za-z]{2,4}-[A-Za-z]?\d{3,5}[A-Za-z]{0,4}")
+NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
+
+
+def lead_refusal(text, question):
+    """Stage-5 WP2 (EXP-087): the first sentence is a refusal and the rest adds no answer to the question:
+    no question term left out of the leading refusal sentences (model codes and stopwords do not count) and
+    no number of the question. "설명서에는 X가 확인되지 않습니다. 다만 <모델>은 AirPrint를 지원합니다." -> True;
+    "A는 확인되지 않습니다. B는 30매입니다." (question on A and B) -> False; a first sentence that answers
+    ("A: 6개. B: 확인되지 않습니다.") -> False. An all-refusal answer is is_refusal()'s case (True here too)."""
+    sentences = [s.strip() for s in SENTENCE_BREAK.split(MARKUP.sub("", text or "")) if s.strip(" .")]
+    if not sentences or not REFUSAL_PHRASE.search(sentences[0]) or ALTERNATIVE_START.match(sentences[0]):
+        return False
+    end = 1
+    while end < len(sentences) and REFUSAL_PHRASE.search(sentences[end]):
+        end += 1
+    refused = " ".join(sentences[:end]).lower()
+    rest = " ".join(sentences[end:]).lower()
+    if not rest:
+        return True
+    uncovered = {t for t in question_terms(question) if t not in refused and not MODEL_CODE.match(t)}
+    if any(t in rest for t in uncovered):
+        return False
+    # numbers of the question outside model codes ("730" of DCP-T730DW is not an asked value)
+    return not any(n in rest for n in NUMBER.findall(MODEL_IN_TEXT.sub(" ", question or "")))
+
+
+def lead_refusal_applies(config, record):
+    """DEFAULTS["abstain"]["lead_refusal"]: True, or {"rerank_max": x} with the bge top score below x."""
+    if not config:
+        return False
+    if isinstance(config, dict) and config.get("rerank_max") is not None:
+        top = (record.get("rerank") or {}).get("top_score")
+        return top is not None and top < float(config["rerank_max"])
+    return True
+
+
 def is_refusal(text, question=None, alternative=None):
     """True when the answer is only refusal sentences (see REFUSAL_PHRASE). With the alternative rule
     (`alternative`, default DEFAULTS["abstain"]["alternative_rule"] read now) a refusal followed by a
@@ -2317,6 +2378,7 @@ _ENCODING = []          # [tiktoken encoding or None]; a failed load is remember
 
 
 FOLLOWUP_MISSING = re.compile(r"확인되지\s*않|나와\s*있지\s*않|확인할\s*수\s*없")
+FOLLOWUP_CLEAN = re.compile(r"설명서(?:에서|에는|의)?|확인되지\s*않습니다|나와\s*있지\s*않습니다|확인할\s*수\s*없습니다|[*:]")
 FOLLOWUP_TERM = re.compile(r"\*\*([^*>\n]{2,30})\*\*")
 
 
@@ -2331,7 +2393,14 @@ def followup_query(question, answer):
     terms = list(dict.fromkeys(t.strip() for t in FOLLOWUP_TERM.findall(answer or "")
                                if squeeze(t) not in squeeze(question)))
     if not terms:
-        return None, []
+        # No bold term (11/26 late, D4-06 without reranking: "먼저 기지국 ID를 설정해야 합니다."): the answer's
+        # other sentences carry the key term; they are used when they have a word the question does not.
+        asked = set(re.findall(r"[0-9A-Za-z가-힣]{2,}", question or ""))
+        found = [s for s in sentences if s not in missing
+                 and set(re.findall(r"[0-9A-Za-z가-힣]{2,}", s)) - asked]
+        if not found:
+            return None, []
+        return " ".join(found + missing), ["(answer)"]
     return " ".join(terms + missing), terms
 
 
@@ -2357,6 +2426,17 @@ def followup_retry(question, first, llm_evidence, index, targets, record, starte
     chunks, parents = index.chunks, index.parents
     present = {item.get("parent_chunk_id") for item in llm_evidence}
     added = []
+    # The missing sentence names one question model (D4-10 "DCP-T730DW 용지함: 인쇄면 방향은 ... 확인되지
+    # 않습니다"): search that model only, with the missing sentences minus the refusal words.
+    missing = [x for x in answer_sentences(first.get("answer")) if FOLLOWUP_MISSING.search(x)]
+    named = sorted({m for m in targets if any(m in x for x in missing)})
+    if len(named) == 1 and len(targets or ()) >= 2:
+        # + the question's required-action verbs ("넣어야"): with them D4-10's p.39 "인쇄면이 아래로 향하도록 하여
+        # ... 넣습니다" is the top-1, without them 4th behind other inkjet pages.
+        verbs = re.findall(r"[가-힣]+(?:어야|아야|해야)", question or "")
+        query = " ".join([FOLLOWUP_CLEAN.sub(" ", x) for x in missing] + verbs)
+        targets = named
+        info["model"] = named[0]
     for i, _score in index.bm25.search(query, rt.model_mask(chunks, targets), 20):
         item = rt.to_evidence([(i, 0.0)], chunks, parents, 1, 1)[0][0]
         if item["parent_chunk_id"] in present:
@@ -2605,6 +2685,21 @@ def build_messages(question, evidence, parents, targets, asks=None, owners=None)
     return messages, info
 
 
+# Number of asks of the question being answered (set by _answer, read in the generate thread).
+ANSWER_ASKS = contextvars.ContextVar("jb_answer_asks", default=1)
+
+
+def answer_effort():
+    """Reasoning effort of the answer call: DEFAULTS["answer_effort"] as a string, or a dict
+    {"multi": ..., "single": ...} chosen by the asks of the question (ANSWER_ASKS)."""
+    from pipelines.jb import generate as gen
+
+    config = DEFAULTS.get("answer_effort")
+    if isinstance(config, dict):
+        return config.get("multi" if ANSWER_ASKS.get() >= 2 else "single") or gen.REASONING_EFFORT
+    return config or gen.REASONING_EFFORT
+
+
 def call_generate(messages, timeout_s):
     """gen.generate() with a hard wall-clock limit. The SDK timeout bounds each attempt; the thread join
     bounds the whole call even if the HTTP stack stalls. Raises TimeoutError past the limit."""
@@ -2615,7 +2710,7 @@ def call_generate(messages, timeout_s):
     def run():
         try:
             box["value"] = gen.generate(messages, timeout_s=timeout_s, purpose="generate",
-                                        reasoning_effort=DEFAULTS.get("answer_effort") or gen.REASONING_EFFORT)
+                                        reasoning_effort=answer_effort())
         except BaseException as error:  # noqa: BLE001  re-raised in the caller's thread
             box["error"] = error
 
@@ -2764,7 +2859,7 @@ def answer_constants():
             "ABSTAIN_THRESHOLD": ABSTAIN_THRESHOLD, "NEIGHBOR": NEIGHBOR, "EVIDENCE_TOKEN_CAP": EVIDENCE_TOKEN_CAP,
             "ABSTAIN_TEXT": ABSTAIN_TEXT, "MAX_ANSWER_CHARS": MAX_ANSWER_CHARS,
             "generation_model": gen.GENERATION_MODEL, "max_output_tokens": gen.MAX_OUTPUT_TOKENS,
-            "reasoning_effort": DEFAULTS.get("answer_effort") or gen.REASONING_EFFORT}
+            "reasoning_effort": answer_effort()}
 
 
 def answer_cache_key(question, index):
@@ -2886,6 +2981,7 @@ def _answer(question, request_id, started, state):
             else:
                 llm_k, n_asks = ask_llm_k(question, len(result.get("targets") or ()))
                 record["llm_k"] = {"asks": n_asks, "k": llm_k}
+                ANSWER_ASKS.set(n_asks)
             llm_candidates = candidates
             route_hits = {}
             if not compound and DEFAULTS.get("router") and llm_k:
@@ -2955,6 +3051,14 @@ def _answer(question, request_id, started, state):
                                        state["tokens"][1] + second["output_tokens"])
                     if again["kept"]:
                         generated, llm_evidence = second, again["llm_evidence"]
+            lead = DEFAULTS["abstain"].get("lead_refusal")
+            if (lead and generated.get("answer") and not generated["abstained"]
+                    and lead_refusal(generated["answer"], question)):
+                applies = lead_refusal_applies(lead, record)
+                record["abstain"]["lead_refusal"] = {"matched": True, "applied": applies,
+                                                     "top_score": (record.get("rerank") or {}).get("top_score")}
+                if applies:
+                    generated = dict(generated, abstained=True)
             usage = make_usage(*state["tokens"], embedding_model)
             if generated["abstained"]:
                 # The LLM's own tokens are reported: the call was made (docs/official-submission.md 5).

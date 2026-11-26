@@ -206,7 +206,7 @@ class JbAnswerTest(unittest.TestCase):
         """Stage-4 Step 2 (decision 11/24): [NO_ANSWER] is no longer limited to question types."""
         from pipelines.jb import generate as gen
 
-        self.assertEqual(gen.PROMPT_VERSIONS, ("v1", "v2", "v3", "v4", "v5", "v6"))   # v2 kept next to v3
+        self.assertEqual(gen.PROMPT_VERSIONS, ("v1", "v2", "v3", "v4", "v5", "v6", "v7"))   # v2 kept next to v3
         v2, v3 = (gen.answer_prompt(jb.ANSWER_PROMPT, v) for v in ("v2", "v3"))
         rule3 = next(line for line in v3.splitlines() if line.startswith("3. "))
         # missing value / procedure anywhere in the evidence -> marker alone, whatever the question type
@@ -843,7 +843,7 @@ class NeighborTest(unittest.TestCase):
         self.assertTrue(v2.startswith(jb.ANSWER_PROMPT))
         self.assertEqual([n for n in range(1, 10) if f"\n{n}. " in "\n" + v2], list(range(1, 10)))
         with self.assertRaises(ValueError):
-            gen.answer_prompt(jb.ANSWER_PROMPT, "v7")
+            gen.answer_prompt(jb.ANSWER_PROMPT, "v8")
         self.assertEqual(jb.DEFAULTS["neighbor"], {"enabled": True, "max_added": 2})
         self.assertEqual(jb.DEFAULTS["prompt_version"], "v6")
 
@@ -881,7 +881,7 @@ class NeighborTest(unittest.TestCase):
             self.assertIn(words, cited)
         encoding = jb.token_encoding()
         if encoding:
-            self.assertLess(len(encoding.encode(cited)), 700)          # 11/26: + merge and no-guess rules
+            self.assertLess(len(encoding.encode(cited)), 750)          # 11/26: + merge, no-guess and OK-step rules
 
     def test_prompt_v5_already_done_rule(self):
         """v5 (D4-19) = v3 + one rule: a step the user says is already done is not given back as the fix."""
@@ -981,7 +981,14 @@ class NeighborTest(unittest.TestCase):
 
     def test_answer_effort_default(self):
         """11/26: the answer call runs with reasoning effort medium; other calls keep generate's default."""
-        self.assertEqual(jb.DEFAULTS["answer_effort"], "medium")
+        self.assertEqual(jb.DEFAULTS["answer_effort"], {"multi": "medium", "single": "low"})
+        token = jb.ANSWER_ASKS.set(2)
+        try:
+            self.assertEqual(jb.answer_effort(), "medium")
+            jb.ANSWER_ASKS.set(1)
+            self.assertEqual(jb.answer_effort(), "low")
+        finally:
+            jb.ANSWER_ASKS.reset(token)
 
     def test_qsg_trouble(self):
         """11/26 D4-07: QSG failure questions; the QSG troubleshooting box is recognised by its text."""
@@ -1000,6 +1007,9 @@ class NeighborTest(unittest.TestCase):
         self.assertEqual(terms, ["기지국 ID"])
         self.assertIn("기지국 ID 설정 경로는 확인되지 않습니다.", query)
         self.assertEqual(jb.followup_query(q, "직접 교체하는 방법은 설명서에서 확인되지 않습니다."), (None, []))
+        q2, t2 = jb.followup_query(q, "먼저 기지국 ID를 설정해야 합니다. 터치스크린 메뉴 경로는 설명서에서 확인되지 않습니다.")
+        self.assertEqual(t2, ["(answer)"])                  # no bold term: the answer's other sentence is used
+        self.assertIn("기지국 ID", q2)
         self.assertEqual(jb.followup_query(q, "먼저 **기지국 ID**를 설정합니다."), (None, []))   # nothing missing
         self.assertEqual(jb.followup_missing_count(a), 1)
         self.assertEqual(jb.DEFAULTS["followup"], {"add": 2})
@@ -1026,6 +1036,12 @@ class NeighborTest(unittest.TestCase):
         self.assertEqual([c["parent_chunk_id"] for c in out2[:3]], ["QSG#s8", "QSG#s7", "M2"])   # next to its document
         self.assertEqual((info["added"], info["extra"]), (["QSG#s7"], 1))
         self.assertEqual(jb.route_slots(cands, {}, chunks, parents, 2), (cands, {}))
+
+    def test_ask_query_synonyms(self):
+        self.assertEqual(jb.ask_query("자동 응답기 쪽의 응답 벨 횟수는?"), "자동 응답기 쪽의 응답 벨 횟수는? 외부 TAD 벨울림")
+        self.assertEqual(jb.ask_query("복사 매수는?"), "복사 매수는?")
+        self.assertEqual(jb.FOLLOWUP_CLEAN.sub(" ", "**DCP-T730DW 용지함:** 인쇄면 방향은 설명서에서 확인되지 않습니다.").split(),
+                         ["DCP-T730DW", "용지함", "인쇄면", "방향은", "."])
 
     def test_ask_segments(self):
         """11/26 D4-05: ask segments split after '?', only pieces with a question word."""
@@ -1113,7 +1129,7 @@ class NeighborTest(unittest.TestCase):
         self.assertEqual(d["evidence_order"], "cited_first")
         self.assertIsNone(d["rewrite"])                                     # off since 11/26 (token budget)
         self.assertIsNone(d["compound"])                                    # compound Step 6: not adopted
-        self.assertEqual(d["rerank"], {"model": "BAAI/bge-reranker-v2-m3", "top_n": 20, "input": "child"})   # local bge since 11/26
+        self.assertIsNone(d["rerank"])                                      # off again 11/26 late
         self.assertEqual(d["cache"], {"answer": False, "query_embedding": False})
         self.assertIs(jb.RERANK, d["rerank"])
         jb.check_defaults()
@@ -2387,7 +2403,7 @@ class RerankTest(unittest.TestCase):
         self.assertEqual(failed["order"], [0, 1, 2])                # Hybrid order kept
 
     def test_default_off_and_config_check(self):
-        self.assertEqual(jb.DEFAULTS["rerank"]["model"], "BAAI/bge-reranker-v2-m3")   # local bge since 11/26
+        self.assertIsNone(jb.DEFAULTS["rerank"])                            # off again 11/26 late
         check = self.rr.check_config
         self.assertEqual(check(None), [])
         self.assertEqual(check(self.CONFIG), [])
@@ -3477,6 +3493,58 @@ class BrochureMergedChunkingTests(unittest.TestCase):
             chunk_view.main(["--chunking", "Dp_qsg_bro", "--stats"])
         self.assertIn("chunks_Dp_qsg_bro.jsonl", out.getvalue())
         self.assertIn("BRO-INKJET-T830", out.getvalue())
+
+
+class LeadRefusalTest(unittest.TestCase):
+    """Stage-5 WP2: candidate 2 (lead_refusal), candidate 3 (rerank_max gate), candidate 1 (prompt v7)."""
+
+    def test_refusal_then_related_info_is_refusal(self):   # EXP-087
+        question = "DCP-T730DW에서 카카오톡으로 받은 사진을 앱에서 바로 인쇄하는 공식 기능이 있나요?"
+        answer = ("설명서에는 카카오톡에서 받은 사진을 카카오톡 앱에서 바로 인쇄할 수 있는지는 확인되지 않습니다. "
+                  "다만 DCP-T730DW는 AirPrint를 지원하며, Apple 기기에서 사진 등을 무선으로 인쇄할 수 있습니다.")
+        self.assertTrue(jb.lead_refusal(answer, question))
+        self.assertFalse(jb.is_refusal(answer, question, alternative=True))   # the older rule misses it
+
+    def test_answer_first_sentence_is_kept(self):           # EXP-023, portal-20
+        self.assertFalse(jb.lead_refusal("- MFC-T930DW: 최대 6개까지 만들 수 있습니다.\n"
+                                         "- DCP-T835DW: 설명서에서 확인되지 않습니다.",
+                                         "MFC-T930DW와 DCP-T835DW에서 팩스 그룹은 각각 몇 개까지 만들 수 있나요?"))
+        self.assertFalse(jb.lead_refusal("전화선(LINE) 단자가 있는 모델은 MFC-L2885DW입니다. HL-L2464DW의 LINE 단자 "
+                                         "여부는 확인되지 않습니다.", "HL-L2464DW와 MFC-L2885DW 중 LINE 단자는?"))
+
+    def test_refusal_then_other_ask_answered_is_kept(self):
+        question = "A 용지함 용량과 B 트레이 무게는?"
+        self.assertFalse(jb.lead_refusal("A 용지함 용량은 확인되지 않습니다. 트레이 무게는 2kg입니다.", question))
+
+    def test_refusal_then_question_number_is_kept(self):
+        self.assertFalse(jb.lead_refusal("정확한 값은 확인되지 않습니다. 80 g/m² 용지는 50매입니다.",
+                                         "80 g/m² 용지를 몇 장 넣을 수 있나요?"))
+
+    def test_all_refusal_and_plain_answer(self):
+        self.assertTrue(jb.lead_refusal("설명서에서 확인되지 않습니다.", "토너 페이지 수는?"))
+        self.assertFalse(jb.lead_refusal("토너 페이지 수는 1,200매입니다.", "토너 페이지 수는?"))
+        self.assertFalse(jb.lead_refusal("", "토너 페이지 수는?"))
+
+    def test_rerank_gate(self):
+        self.assertFalse(jb.lead_refusal_applies(False, {}))
+        self.assertTrue(jb.lead_refusal_applies(True, {}))
+        gate = {"rerank_max": 0.5}
+        self.assertTrue(jb.lead_refusal_applies(gate, {"rerank": {"top_score": 0.1}}))
+        self.assertFalse(jb.lead_refusal_applies(gate, {"rerank": {"top_score": 0.9}}))
+        self.assertFalse(jb.lead_refusal_applies(gate, {}))                       # no score -> not applied
+
+    def test_default_off(self):
+        self.assertFalse(jb.DEFAULTS["abstain"]["lead_refusal"])
+        self.assertEqual(jb.DEFAULTS["prompt_version"], "v6")
+
+    def test_prompt_v7_is_v6_plus_rule_10(self):
+        from pipelines.jb import generate as gen
+
+        v6, v7 = gen.answer_prompt("", "v6"), gen.answer_prompt("", "v7")
+        self.assertTrue(v7.startswith(v6))
+        self.assertIn("\n10. ", v7)
+        self.assertIn("[NO_ANSWER]만", v7[len(v6):])
+        self.assertIn(gen.CITE_LABEL + ": [2][7]", gen.answer_prompt("", "v7", cite=True))
 
 
 if __name__ == "__main__":
