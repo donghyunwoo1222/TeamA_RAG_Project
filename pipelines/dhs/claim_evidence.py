@@ -257,6 +257,25 @@ def number_store_task(question):
     return None
 
 
+BLOCK_SECTION = re.compile(BLOCK_LIST)
+
+
+def section_title(text):
+    """The breadcrumb and heading lines that open a manual page excerpt."""
+    return "\n".join(text.splitlines()[:3])
+
+
+def block_list_limits(limits, number_store, scope):
+    """In a block-list context, the caller ID memory count is the block-list limit.
+
+    The laser manual's 「차단 목록에 번호 등록」 section states the block-list capacity as
+    "호출자 ID 메모리에 최대 100개". Outside such a context the two stores stay distinct.
+    """
+    if number_store != "block" or not BLOCK_SECTION.search(scope):
+        return limits
+    return {("block" if store == "caller" else store, value) for store, value in limits}
+
+
 def number_store_limits(text, default_store=None):
     limits = set()
     # Source counts must explicitly be limits; a terse answer can say "100개".
@@ -314,12 +333,13 @@ def selected_citations(question, original_question, answer, cited, context, grou
         def supports(text):
             return toner_status_supported(status_task, answer, text, requested)
     elif number_store:
-        limits = number_store_limits(answer, default_store=number_store)
+        limits = block_list_limits(number_store_limits(answer, default_store=number_store), number_store, answer)
         if len(limits) != 1 or next(iter(limits))[0] != number_store or NUMERIC_RANGE.search(answer):
             return []
 
         def supports(text):
-            return limits == {(store, value) for store, value in number_store_limits(text) if store == number_store}
+            source = block_list_limits(number_store_limits(text), number_store, section_title(text))
+            return limits == {(store, value) for store, value in source if store == number_store}
     else:
         regions = countries(question)
         numbers = {int(n.replace(",", "")) for n in PAGE_COUNT.findall(answer)}

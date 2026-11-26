@@ -1,0 +1,1 @@
+{"id": "R2-P18", "question": "MFC-L2885DW에서 특정 번호의 팩스·전화를 막는 차단 목록에는 번호를 최대 몇 개까지 등록할 수 있나요?", "structure": "numeric", "models": ["MFC-L2885DW"], "answerable": true, "gold": [{"document_id": "MAN-LASER-CVL2508", "pdf_page": 188}], "answer_hint": "최대 100개", "source_pool": "portal-20261125", "source_id": "P18"}
