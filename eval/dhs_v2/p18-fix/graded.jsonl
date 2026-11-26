@@ -1,0 +1,1 @@
+{"id": "R2-P18", "verdict": "correct", "reason": "차단 목록에 최대 100개의 번호를 등록할 수 있다는 핵심 답이 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 3.879794599954039}
