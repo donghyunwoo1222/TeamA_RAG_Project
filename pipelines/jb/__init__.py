@@ -120,8 +120,17 @@ DEFAULTS = {
     # Hybrid order. Failure / timeout -> Hybrid order. Tokens added to usage. Skipped on a low-score
     # abstention and on the BM25 fallback. The abstain signal stays the Hybrid one. Read at call time.
     # The local bge-reranker of search C (stage 3) is not allowed by the official model rule.
-    # Comparison: artifacts/stage4_llm_rerank.md. Default on since stage-4 Step 7 (artifacts/stage4_summary.md).
-    "rerank": {"model": "gpt-6-luna", "top_n": 20, "input": "child"},
+    # Comparison: artifacts/stage4_llm_rerank.md. On from stage-4 Step 7 (artifacts/stage4_summary.md) with
+    # {"model": "gpt-6-luna", "top_n": 20, "input": "child"}.
+    # Off since 11/26 (user decision, token cost): the rerank call was about 63% of jb tokens on the D4 set
+    # (4,874 input tokens per question, llm-20261126.jsonl). round2-pre r2_base vs r2_norerank (11/25, one
+    # run): Answer 0.942 -> 0.900, Evidence@5 0.852 -> 0.815, input tokens 9,466 -> 4,544 per question.
+    # bge (11/26, user decision): {"model": "BAAI/bge-reranker-v2-m3", "top_n": 20, "input": "child"} re-ranks
+    # the same top_n parents with the local cross-encoder of stage 3 (rerank.local_rerank, full small-chunk
+    # text, 0 LLM tokens; the model loads on the first question). Stage 3 (Gemini embeddings, extended set):
+    # C n20 [text] MRR 0.741 vs Hybrid 0.755, rerank 750 ms median on cuda. Not measured on the current
+    # index. Taken back out the same evening (user decision): default off, the bge option stays available.
+    "rerank": None,
     # threshold: extended + dev sets, 0 false rejections. text_rule (stage-4 Step 2): an LLM answer made only
     # of refusal sentences ("확인되지 않습니다" ..., is_refusal) -> abstained=true. True keeps the behaviour of
     # 59bb9e2 (always on); False = marker-only abstention. Read at answer time; is_refusal() is logged either
@@ -143,7 +152,12 @@ DEFAULTS = {
     # the model list in a row's parentheses). v2 adopted together with neighbor (page-split Step 5, config B).
     # "v3" = v2 with rule 3 widened (stage-4 Step 2, D1-03 decision 11/24): whenever the asked value or
     # procedure is nowhere in the evidence -> [NO_ANSWER] alone, whatever the question type.
-    "prompt_version": "v3",
+    # "v5" = v3 + one rule (D4-19, 11/26): a step / setting / state the user says is already done is not given
+    # back as the fix; answer another cause from the evidence, or [NO_ANSWER]. Default since 11/26 (user
+    # decision, not measured yet; check D4-16 / D4-19 and EXP-039~043 on the next run).
+    # "v6" = the v5 rules in one compact prompt (generate.ANSWER_PROMPT_V6, ~600 instead of ~920 tokens with
+    # the cite rule). Default since 11/26 (token budget ~2,000 per question; user decision, not measured yet).
+    "prompt_version": "v6",
     # Parents sent to the LLM (D1 review: D1-06 / D1-07 / D1-30). The LLM gets the top k DISTINCT PARENTS
     # in rank order; the response evidence stays the top EVIDENCE_K distinct pages. Before, the LLM got the
     # page-deduplicated 5, so a second parent on an already listed page was dropped (D1-06: the 470 W row
@@ -153,7 +167,22 @@ DEFAULTS = {
     # round2-pre-20261125 (r2_norewrite: 54 of 54 citing answers). round2 60 questions, one run each: k 8 ->
     # 4 -> 3 kept Evidence@5 0.889, estimate 92.6 -> 94.3 -> 94.9 (flips within run-to-run noise), generation
     # input 4,017 -> 2,126 tokens per question. The D1-06 / D1-07 / D1-30 day-1 cases were not re-measured.
-    "llm_evidence": {"k": 3},
+    # "per_ask" (11/26, D4-05 / D4-26: the answer page was 4th-5th of the response evidence, so not sent with
+    # k 3): a question with n >= 2 asks (count_asks: question marks + "...며," / "...이고," joins, or 2+
+    # question models) sends max(k, per_ask x n) parents, capped at MAX_COMPOUND_LLM_K (8). One-ask questions
+    # keep k. No extra LLM call; about 400 input tokens per added parent. None = off. Not used on the
+    # compound search path (its own llm_k_per_part). Read at answer time; logged as record["llm_k"].
+    # Default 2 since 11/26 (user decision, not measured yet).
+    # k 4 since 11/26 (rerank off: the answer page sat 4th in D4-08 / D4-20 runs); "max" caps per_ask (6 with
+    # evidence clipped to ~400 tokens keeps a 3-ask question near 2,600 tokens). Token budget ~2,000.
+    "llm_evidence": {"k": 4, "per_ask": 2, "max": 6},
+    # Evidence clip (11/26, token budget): a parent longer than "tokens" (o200k) is sent as its first "head"
+    # tokens (section start, table header) + " … " + a window around the small chunk the search matched
+    # (starting "before" tokens above it). Parents within the limit are sent whole. None = whole parent (up to
+    # EVIDENCE_TOKEN_CAP). Read at answer time; logged as generation.evidence_clipped.
+    # 400 since 11/26: offline on the 11/26 20:40 D4 run (top 4 parents, no API), 300 dropped answer facts in
+    # 3 of 30 questions (D4-06 / 09 / 26), 350 in 2, 400 in none; evidence 1,217 -> 1,135 tokens per question.
+    "evidence_clip": {"tokens": 400, "head": 60, "before": 40},
     # Response evidence order (stage-4 Step 3, D1-07 / D1-30: the answer parent was 7th-8th of the LLM's 8,
     # outside the 5 scored pages). "retrieval" = top EVIDENCE_K distinct pages in rank order (unchanged).
     # "cited_first" = the LLM evidence is numbered [1]..[N], the model ends with "근거: [2][7]" (removed from
@@ -185,7 +214,10 @@ DEFAULTS = {
     # Expand since 11/26 (compound Step 6, artifacts/compound_summary.md): answer key 50 + portal31 estimate
     # 93.5 vs off 88.3 and decompose + compound 90.1 over 3 runs (the round2-pre result above compared off
     # with multi, one run each; expand was not measured there).
-    "rewrite": {"mode": "expand"},
+    # Off since 11/26 (token budget ~2,000 per question, user decision): the expand call was 627 tokens per
+    # question on D4 (11/26 20:40 run), and its varying queries moved D4-20's answer page (p.628) from 3rd to
+    # below 6th between runs. Not measured with the rerank off.
+    "rewrite": None,
     # LLM call log (pipelines/jb/llm_log.py): True writes every gpt-6-luna call of an answer() call (messages,
     # raw response, SDK usage) to data/.logs/jb/llm-YYYYMMDD.jsonl, linked by retrieval.jsonl log_id. Off by
     # default (large lines, question text); JB_LLM_LOG=on also turns it on. Read per answer() call; excluded
@@ -1291,9 +1323,12 @@ def llm_rerank(index, question, targets, ranked, config, record):
                 text_source = "parent_head (chunks file differs from the index)"
         page = best.get("pdf_page_start") if EVIDENCE_PAGE == "chunk_start" else parent.get("pdf_page_start")
         candidates.append({"document_id": parent["document_id"], "pdf_page": page,
-                           "section": section_label(parent), "text": rr.head(body),
+                           "section": section_label(parent), "text": rr.head(body), "full": body,
                            "models": ", ".join(parent.get("applicable_models") or [])})
-    info = rr.rerank(question, candidates, targets)
+    if config.get("model") in rr.LOCAL_MODELS:          # local cross-encoder (bge), 0 tokens
+        info = rr.local_rerank(question, candidates, config["model"])
+    else:
+        info = rr.rerank(question, candidates, targets)
     new_ranked = rr.reorder(ranked, groups, info["order"], top_n) if info["ok"] else ranked
     record["rerank"] = {"model": config.get("model"), "top_n": top_n, "input": mode, "text_source": text_source,
                         "candidates": len(candidates), "ok": info["ok"], "listed": info["listed"],
@@ -1386,9 +1421,36 @@ def with_pages(candidates, chunks, parents):
     for item in candidates:
         parent = parents[item["parent_chunk_id"]]
         source = by_id[item["chunk_id"]] if EVIDENCE_PAGE == "chunk_start" else parent
+        child = by_id.get(item["chunk_id"]) or {}
         out.append({**item, "parent_pdf_page": parent.get("pdf_page_start"),
-                    "pdf_page": source.get("pdf_page_start"), "printed_page": source.get("printed_page_start")})
+                    "pdf_page": source.get("pdf_page_start"), "printed_page": source.get("printed_page_start"),
+                    "_child_text": child.get("text") or ""})     # evidence_clip anchor (not in the response)
     return out
+
+
+# Asks in one question (DEFAULTS["llm_evidence"]["per_ask"]): question marks, plus clause joins that start a
+# second ask inside one sentence ("무엇이고, ...", "어떻게 처리되며, ..."). A background clause with "며," also
+# counts; that only adds parents (tokens), it does not change the answer path.
+ASK_JOIN = re.compile(r"(?:며|이고|하고)\s*,")
+QUESTION_MARK = re.compile(r"[?？]")
+
+
+def count_asks(question, n_models=0):
+    """Number of asks: max(question marks (at least 1) + ASK_JOIN matches, number of question models)."""
+    text = question or ""
+    asks = max(1, len(QUESTION_MARK.findall(text))) + len(ASK_JOIN.findall(text))
+    return max(asks, int(n_models or 0))
+
+
+def ask_llm_k(question, n_models=0, config=None):
+    """(parents for the answer LLM, number of asks) for a non-compound question (see "per_ask")."""
+    config = DEFAULTS.get("llm_evidence") if config is None else config
+    per_ask = (config or {}).get("per_ask")
+    asks = count_asks(question, n_models)
+    if not per_ask or asks < 2:
+        return LLM_EVIDENCE_K, asks
+    cap = int((config or {}).get("max") or MAX_COMPOUND_LLM_K)
+    return max(LLM_EVIDENCE_K, min(cap, asks * int(per_ask))), asks
 
 
 def llm_parents(candidates, chunks, parents, k=None):
@@ -1970,6 +2032,42 @@ def clip_tokens(text, cap=EVIDENCE_TOKEN_CAP):
     return (text if len(tokens) <= cap else encoding.decode(tokens[:cap])), len(tokens)
 
 
+def anchor_offset(parent_text, child_text):
+    """Character offset of the matched small chunk inside its parent text, or None."""
+    child = " ".join((child_text or "").split())
+    if not child:
+        return None
+    for size in (60, 30, 15):
+        probe = child[:size]
+        if len(probe) < 8:
+            break
+        found = parent_text.find(probe)
+        if found >= 0:
+            return found
+    return None
+
+
+def clip_evidence(text, child_text=None, config=None):
+    """(text, clipped) under DEFAULTS["evidence_clip"]: whole when within "tokens"; else the first "head" tokens
+    + " … " + a window around the matched small chunk (or the text right after the head when it is not found)."""
+    config = DEFAULTS.get("evidence_clip") if config is None else config
+    encoding = token_encoding()
+    if not config or encoding is None:
+        return text, False
+    limit, head = int(config.get("tokens", 300)), int(config.get("head", 60))
+    tokens = encoding.encode(text)
+    if len(tokens) <= limit:
+        return text, False
+    offset = anchor_offset(text, child_text)
+    anchor = len(encoding.encode(text[:offset])) if offset is not None else head
+    width = limit - head
+    start = max(head, anchor - int(config.get("before", 40)))
+    start = min(start, len(tokens) - width)
+    if start <= head:
+        return encoding.decode(tokens[:limit]), True
+    return encoding.decode(tokens[:head]) + " … " + encoding.decode(tokens[start:start + width]), True
+
+
 def section_label(parent):
     path = parent.get("section_path")
     if isinstance(path, (list, tuple)):
@@ -1995,7 +2093,9 @@ def build_messages(question, evidence, parents, targets, asks=None, owners=None)
         parent = item.get("_record") or parents[item["parent_chunk_id"]]   # _record: attached neighbor
         raw_text = (parent.get("text") or "").strip()
         text, count = clip_tokens(raw_text)
-        clipped += (count > EVIDENCE_TOKEN_CAP) if count is not None else (text != raw_text)
+        capped = (count > EVIDENCE_TOKEN_CAP) if count is not None else (text != raw_text)
+        text, cut = clip_evidence(text, item.get("_child_text"))
+        clipped += bool(capped or cut)
         manual = MANUAL_LABELS.get(item["document_id"], "")
         models = ", ".join(parent.get("applicable_models") or []) or "표시 없음"
         label = f"[{pos}]" if cite else f"[근거 {pos}]"
@@ -2293,7 +2393,12 @@ def _answer(question, request_id, started, state):
                     evidence.insert(0, evidence.pop(pos))  # the parent the answer came from goes first
                     break
         if text is None and GENERATION and evidence:
-            llm_evidence = llm_parents(candidates, chunks, parents, compound.get("llm_k") if compound else None)
+            if compound:
+                llm_k = compound.get("llm_k")
+            else:
+                llm_k, n_asks = ask_llm_k(question, len(result.get("targets") or ()))
+                record["llm_k"] = {"asks": n_asks, "k": llm_k}
+            llm_evidence = llm_parents(candidates, chunks, parents, llm_k)
             base_llm_evidence = llm_evidence             # before attach_neighbors (compound retry rebuilds it)
             part_owners = compound["owners"] if compound else None
             if NEIGHBOR.get("enabled"):
