@@ -4,7 +4,7 @@ from contextvars import ContextVar
 from functools import lru_cache
 
 from .claim_evidence import MARGIN_LABEL, TONER_STOP_ASK, selected_citations, toner_status_task
-from .generation_evidence import select_excerpts
+from .generation_evidence import required_pages, select_excerpts
 from .llm_log import embeddings_create, responses_create
 from .settings import get_setting
 from .setup_guide import ink_tank_cap_answer, qsg_limited_answer
@@ -398,14 +398,28 @@ ANSWER_INSTRUCTIONS = (
 )
 
 
-def answer_input(question, pages, draft, grounding, *, original_question=None):
+def capped_pages(excerpts, draft, grounding, cap):
+    """Keep the first `cap` excerpts in retrieval order plus every page the draft or a restored row needs."""
+    if cap is None or len(excerpts) <= cap:
+        return excerpts
+    keep = set(list(excerpts)[:cap]) | required_pages(draft, grounding)
+    return {key: text for key, text in excerpts.items() if key in keep}
+
+
+# A compound item's cited evidence sat within its first five pages in 50 of 52 logged
+# items (Day-4 portal, main 3f4c03c); the rest only adds context tokens.
+COMPOUND_ITEM_PAGES = 5
+
+
+def answer_input(question, pages, draft, grounding, *, original_question=None, page_cap=None):
     context = {
         f"{page['document_id']}#p{page['pdf_page']}": page
         for page in pages
     }
     request = {
         "question": question,
-        "pages": select_excerpts(question, context, draft, grounding, original_question),
+        "pages": capped_pages(select_excerpts(question, context, draft, grounding, original_question),
+                              draft, grounding, page_cap),
         "draft": {"answer": draft["answer"], "evidence": draft["evidence"]} if not draft["abstained"] else None,
     }
     properties = {
@@ -700,7 +714,8 @@ def generate_compound(client, question, requests, embedding_model):
     needed = {"rows": False, "qsg": False}
     for number, (item, pages, draft, grounding) in enumerate(requests, 1):
         key = f"item_{number}"
-        payload, context, schema, instructions = answer_input(item, pages, draft, grounding, original_question=question)
+        payload, context, schema, instructions = answer_input(item, pages, draft, grounding, original_question=question,
+                                                              page_cap=COMPOUND_ITEM_PAGES)
         if grounding is not None:
             rows_rules, qsg_rules = prompt_rules(payload, grounding)
             needed["rows"] |= rows_rules
