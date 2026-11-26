@@ -28,6 +28,17 @@ class CompoundQuestionTest(unittest.TestCase):
         parts = dhs.compound_items("출력은 최대 몇 장이고, 케이블은 몇 m인가요?")
         self.assertEqual(parts, ("출력은 최대 몇 장", "케이블은 몇 m인가요"))
 
+    def test_embedded_indirect_clause_is_one_request(self):
+        # R2-E15 / EXP-085 and R2-E09 / EXP-082: "~인지/~는지" without a comma is part of one request.
+        self.assertEqual(dhs.compound_items(
+            "DCP-T530DW에서 용지가 급지되지 않을 때, 용지함과 제품 뒷면의 걸림 해제 커버가 "
+            "어떤 상태인지 먼저 확인해야 하나요?"), ())
+        self.assertEqual(dhs.compound_items(
+            "DCP-T730DW의 잉크 탱크를 언제 다시 채워야 하는지 창으로 확인하고 있습니다. "
+            "남은 잉크가 어느 표시까지 내려오면 보충해야 하나요?"), ())
+        parts = dhs.compound_items("어떤 용지를 쓰는지, 그리고 최대 몇 장 넣을 수 있나요?")
+        self.assertEqual(len(parts), 2)
+
 
 class CompoundAnswerTest(unittest.TestCase):
     document = "MAN-INKJET-CVT830"
