@@ -29,6 +29,11 @@ import time
 
 INPUTS = ("parent_head", "child")
 MODEL = "gpt-6-luna"             # the only generative model the official evaluation allows
+# Local cross-encoders (11/26): not a generative LLM or an embedding model, so not on the official
+# forbidden list (docs/official-submission.md section 4). Runs in-process (retrieve.load_cross_encoder,
+# loaded once on the first call), 0 LLM tokens. Input: the candidate's full text (cut at the model's
+# max_length 512 tokens), not the HEAD_CHARS head.
+LOCAL_MODELS = ("BAAI/bge-reranker-v2-m3",)
 TIMEOUT_S = 8.0
 HEAD_CHARS = 400
 MAX_TOP_N = 50                   # = jb.SEARCH_K (candidates kept by run_search)
@@ -63,9 +68,8 @@ def check_config(config):
     if not isinstance(config, dict):
         return [f"rerank must be None or a dict, not {type(config).__name__}"]
     problems = []
-    if config.get("model") != MODEL:
-        problems.append(f"rerank.model {config.get('model')!r} must be {MODEL!r} (official model rule; "
-                        "the local bge-reranker of search C is not allowed)")
+    if config.get("model") != MODEL and config.get("model") not in LOCAL_MODELS:
+        problems.append(f"rerank.model {config.get('model')!r} must be {MODEL!r} or one of {LOCAL_MODELS}")
     top_n = config.get("top_n")
     if not isinstance(top_n, int) or isinstance(top_n, bool) or not 2 <= top_n <= MAX_TOP_N:
         problems.append(f"rerank.top_n {top_n!r} must be an int in 2..{MAX_TOP_N}")
@@ -167,6 +171,31 @@ def rerank(question, candidates, models=(), timeout_s=TIMEOUT_S):
             out["error"] = " ".join(gen.classify(error))[:300]
         except Exception:  # noqa: BLE001  openai missing in tests
             out["error"] = f"{type(error).__name__}: {str(error)[:200]}"
+    out["seconds"] = round(time.perf_counter() - started, 3)
+    return out
+
+
+def local_rerank(question, candidates, model=LOCAL_MODELS[0]):
+    """Cross-encoder scores (question, candidate "full" text) -> candidate order, best first. Same result
+    shape as rerank(); tokens always 0. Never raises (a failure keeps the Hybrid order)."""
+    started = time.perf_counter()
+    out = {"ok": False, "order": list(range(len(candidates))), "listed": [], "dropped": [], "seconds": 0.0,
+           "tokens": {"input_tokens": 0, "output_tokens": 0}, "error": None, "scores": []}
+    if len(candidates) < 2:
+        out["error"] = "fewer than 2 candidates"
+        return out
+    try:
+        from pipelines.jb import retrieve as rt
+
+        encoder = rt.load_cross_encoder(model)
+        texts = [c.get("full") or c.get("text") or "" for c in candidates]
+        values = encoder.predict([(question, t) for t in texts], batch_size=rt.RERANK_BATCH,
+                                 show_progress_bar=False)
+        scores = [float(v) for v in values]
+        order = sorted(range(len(candidates)), key=lambda p: (-scores[p], p))
+        out.update(ok=True, order=order, listed=[p + 1 for p in order], scores=[round(s, 4) for s in scores])
+    except Exception as error:  # noqa: BLE001  model missing / CUDA error: keep the Hybrid order
+        out["error"] = f"{type(error).__name__}: {str(error)[:200]}"
     out["seconds"] = round(time.perf_counter() - started, 3)
     return out
 

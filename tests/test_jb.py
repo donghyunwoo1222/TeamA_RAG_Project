@@ -200,13 +200,13 @@ class JbAnswerTest(unittest.TestCase):
         self.assertEqual(v2.count("\n"), v3.count("\n"))                       # same numbered rules
         for rule in gen.PROMPT_RULES_V2:
             self.assertIn(rule, v3)
-        self.assertEqual(jb.PROMPT_VERSION, "v3")
+        self.assertEqual(jb.PROMPT_VERSION, "v6")                         # default v6 since 11/26
 
     def test_prompt_v3_abstention_rules(self):
         """Stage-4 Step 2 (decision 11/24): [NO_ANSWER] is no longer limited to question types."""
         from pipelines.jb import generate as gen
 
-        self.assertEqual(gen.PROMPT_VERSIONS, ("v1", "v2", "v3", "v4"))   # v2 kept next to v3
+        self.assertEqual(gen.PROMPT_VERSIONS, ("v1", "v2", "v3", "v4", "v5", "v6"))   # v2 kept next to v3
         v2, v3 = (gen.answer_prompt(jb.ANSWER_PROMPT, v) for v in ("v2", "v3"))
         rule3 = next(line for line in v3.splitlines() if line.startswith("3. "))
         # missing value / procedure anywhere in the evidence -> marker alone, whatever the question type
@@ -375,7 +375,7 @@ class JbAnswerTest(unittest.TestCase):
         self.assertLessEqual(len(response["answer"]), jb.MAX_ANSWER_CHARS)
         self.assertLessEqual(self.logged[0]["response_bytes"], 64_000)
         self.assertLessEqual(self.logged[0]["generation"]["prompt_tokens_tiktoken"] or 0,
-                             jb.EVIDENCE_TOKEN_CAP + len(jb.ANSWER_PROMPT) + 200)
+                             jb.EVIDENCE_TOKEN_CAP + len(jb.ANSWER_PROMPT) + 300)   # +100: v5 rule
         self.assertEqual(self.logged[0]["generation"]["evidence_clipped"], 1)
 
     def test_unexpected_error_still_returns_well_formed_dict(self):
@@ -515,7 +515,7 @@ class JbAnswerTest(unittest.TestCase):
         system, user = (m["content"] for m in llm.calls[0][0])
         from pipelines.jb import generate as gen
 
-        self.assertIn(gen.PROMPT_RULE5_CITE, system)
+        self.assertIn(gen.PROMPT_RULE5_CITE_V6 if jb.PROMPT_VERSION == "v6" else gen.PROMPT_RULE5_CITE, system)
         self.assertNotIn("근거 번호나 쪽 번호는 답에 적지 않아도", system)
         self.assertIn("[1] 문서 MAN-INKJET-CVT830", user)
         self.assertIn("[8] 문서 MAN-INKJET-CVT830", user)
@@ -843,9 +843,9 @@ class NeighborTest(unittest.TestCase):
         self.assertTrue(v2.startswith(jb.ANSWER_PROMPT))
         self.assertEqual([n for n in range(1, 10) if f"\n{n}. " in "\n" + v2], list(range(1, 10)))
         with self.assertRaises(ValueError):
-            gen.answer_prompt(jb.ANSWER_PROMPT, "v5")
+            gen.answer_prompt(jb.ANSWER_PROMPT, "v7")
         self.assertEqual(jb.DEFAULTS["neighbor"], {"enabled": True, "max_added": 2})
-        self.assertEqual(jb.DEFAULTS["prompt_version"], "v3")
+        self.assertEqual(jb.DEFAULTS["prompt_version"], "v6")
 
     def test_prompt_v4_table_cell_rule(self):
         """v4 (EXP-008) = v3 + one rule: use only the cell whose row and column headers both match."""
@@ -863,21 +863,98 @@ class NeighborTest(unittest.TestCase):
         self.assertNotIn(rule, v3)
         cited3, cited4 = (gen.answer_prompt(jb.ANSWER_PROMPT, v, cite=True) for v in ("v3", "v4"))
         self.assertEqual(cited4, cited3 + f"\n{last + 1}. {rule}")
-        # default stays v3
-        self.assertEqual(jb.DEFAULTS["prompt_version"], "v3")
-        self.assertEqual(jb.PROMPT_VERSION, "v3")
+        # default: v6 since 11/26 (v4 not adopted)
+        self.assertEqual(jb.DEFAULTS["prompt_version"], "v6")
+        self.assertEqual(jb.PROMPT_VERSION, "v6")
+
+    def test_prompt_v6_compact(self):
+        """v6 (11/26 token budget): the v5 rules in one compact prompt; base not used; cite rule 5 swapped."""
+        from pipelines.jb import generate as gen
+
+        plain = gen.answer_prompt("unused base", "v6")
+        cited = gen.answer_prompt("unused base", "v6", cite=True)
+        self.assertEqual(plain, gen.ANSWER_PROMPT_V6)
+        self.assertIn(gen.PROMPT_RULE5_CITE_V6, cited)
+        self.assertNotIn("근거 번호나 쪽 번호는 답에 적지 않아도", cited)
+        self.assertEqual([n for n in range(1, 10) if f"\n{n}. " in "\n" + cited], list(range(1, 10)))
+        for words in ("[NO_ANSWER]", "이미 했다고 밝힌", "각주", "대체 방법", "'설명서에서 확인되지 않습니다'"):
+            self.assertIn(words, cited)
+        encoding = jb.token_encoding()
+        if encoding:
+            self.assertLess(len(encoding.encode(cited)), 650)
+
+    def test_prompt_v5_already_done_rule(self):
+        """v5 (D4-19) = v3 + one rule: a step the user says is already done is not given back as the fix."""
+        from pipelines.jb import generate as gen
+
+        v3, v5 = (gen.answer_prompt(jb.ANSWER_PROMPT, v) for v in ("v3", "v5"))
+        rule = gen.PROMPT_RULE_V5_ALREADY_DONE
+        self.assertIn("이미 했거나 확인했다고 밝힌", rule)
+        self.assertIn("[NO_ANSWER]", rule)
+        last = max(int(n) for n in re.findall(r"^(\d+)\. ", v3, re.M))
+        self.assertEqual(v5, v3 + f"\n{last + 1}. {rule}")
+        self.assertNotIn(gen.PROMPT_RULE_V4_TABLE_CELL, v5)
+        cited3, cited5 = (gen.answer_prompt(jb.ANSWER_PROMPT, v, cite=True) for v in ("v3", "v5"))
+        self.assertEqual(cited5, cited3 + f"\n{last + 1}. {rule}")
+
+    def test_ask_llm_k(self):
+        """per_ask (11/26): 2+ asks -> per_ask x asks parents (min k, max 8); one ask keeps k."""
+        cfg = {"k": 3, "per_ask": 2}
+        with patch.object(jb, "LLM_EVIDENCE_K", 3):                      # "max" caps per_ask; "하고," joins
+            self.assertEqual(jb.ask_llm_k("A? B? C? D?", 1, {**cfg, "max": 6}), (6, 4))
+            self.assertEqual(jb.ask_llm_k("어느 단자에 꽂아야 하고, 몇 번 벨에 응답하나요?", 1, cfg), (4, 2))
+        with patch.object(jb, "LLM_EVIDENCE_K", 3):
+            # D4-30: one question mark, background sentence -> k
+            self.assertEqual(jb.ask_llm_k("문서 한 장 스캔이 궁금합니다. 첫 장 스캔 시간은 얼마인가요?", 1, cfg), (3, 1))
+            # D4-05: two question marks
+            self.assertEqual(jb.ask_llm_k("어디에 입력하나요? 또 최근 몇 개의 번호가 표시되나요?", 1, cfg), (4, 2))
+            # D4-26: one question mark + "처리되며,"
+            self.assertEqual(jb.ask_llm_k("팩스는 어떻게 처리되며, 최대 몇 개까지 저장할 수 있나요?", 1, cfg), (4, 2))
+            # D4-01: "무엇이고,"
+            self.assertEqual(jb.ask_llm_k("꺼야 하는 설정은 무엇이고, 어떤 값만 선택할 수 있나요?", 1, cfg), (4, 2))
+            # two question models, one question mark
+            self.assertEqual(jb.ask_llm_k("두 제품의 PIN은 몇 자리인가요?", 2, cfg), (4, 2))
+            # many asks: capped at MAX_COMPOUND_LLM_K
+            self.assertEqual(jb.ask_llm_k("A? B? C? D? E?", 1, cfg)[0], jb.MAX_COMPOUND_LLM_K)
+            # off
+            self.assertEqual(jb.ask_llm_k("A? B?", 1, {"k": 3, "per_ask": None}), (3, 2))
+        with patch.object(jb, "LLM_EVIDENCE_K", 8):                      # never below k
+            self.assertEqual(jb.ask_llm_k("A? B?", 1, cfg), (8, 2))
+
+    def test_evidence_clip(self):
+        """evidence_clip (11/26): whole within the limit; else head + window around the matched small chunk."""
+        encoding = jb.token_encoding()
+        if encoding is None:
+            self.skipTest("tiktoken unavailable")
+        cfg = {"tokens": 100, "head": 20, "before": 10}
+        short = "짧은 본문입니다."
+        self.assertEqual(jb.clip_evidence(short, None, cfg), (short, False))
+        filler = " ".join(f"줄{i} 내용" for i in range(300))
+        target = "원격 코드는 세 자리 숫자로 바꿀 수 있습니다."
+        text = filler + " " + target + " " + filler
+        out, cut = jb.clip_evidence(text, target, cfg)
+        self.assertTrue(cut)
+        self.assertIn(target, out)
+        self.assertIn(" … ", out)
+        self.assertTrue(out.startswith(encoding.decode(encoding.encode(text)[:20])))
+        self.assertLessEqual(len(encoding.encode(out)), 100 + 5)
+        out2, cut2 = jb.clip_evidence(text, "본문에 없는 문장입니다 아무것도", cfg)   # anchor missing -> start
+        self.assertTrue(cut2)
+        self.assertEqual(out2, encoding.decode(encoding.encode(text)[:100]))
+        self.assertEqual(jb.clip_evidence(text, target, None if False else {})[0], text)   # {} -> off
 
     def test_stage4_step7_defaults(self):
         """Adopted configuration (artifacts/stage4_summary.md): s7_rerank; only official models; cache off."""
         d = jb.DEFAULTS
-        self.assertEqual(d["prompt_version"], "v3")
+        self.assertEqual(d["prompt_version"], "v6")                         # 11/26: compact v5 rules
         self.assertIs(d["abstain"]["text_rule"], True)
         self.assertEqual(d["abstain"]["threshold"], 0.0261)
-        self.assertEqual(d["llm_evidence"], {"k": 3})                         # 11/25 token reduction (round2 r2_k3)
+        self.assertEqual(d["llm_evidence"], {"k": 4, "per_ask": 2, "max": 6})  # 11/26 token budget
+        self.assertEqual(d["evidence_clip"], {"tokens": 400, "head": 60, "before": 40})
         self.assertEqual(d["evidence_order"], "cited_first")
-        self.assertEqual(d["rewrite"], {"mode": "expand"})                  # compound Step 6 (compound_summary.md)
+        self.assertIsNone(d["rewrite"])                                     # off since 11/26 (token budget)
         self.assertIsNone(d["compound"])                                    # compound Step 6: not adopted
-        self.assertEqual(d["rerank"], {"model": "gpt-6-luna", "top_n": 20, "input": "child"})
+        self.assertIsNone(d["rerank"])                                      # off (11/26; bge option kept)
         self.assertEqual(d["cache"], {"answer": False, "query_embedding": False})
         self.assertIs(jb.RERANK, d["rerank"])
         jb.check_defaults()
@@ -1329,7 +1406,7 @@ class CacheTest(unittest.TestCase):
         changes = [
             lambda: patch.object(jb, "current_index", return_value=self.index("run-b")),
             lambda: patch.object(jb, "PROMPT_VERSION", "v2"),
-            lambda: patch.object(jb, "ANSWER_PROMPT", jb.ANSWER_PROMPT + "\n7. 추가 규칙"),
+            lambda: patch.object(jb, "PROMPT_VERSION", "v5"),               # v6 does not read ANSWER_PROMPT
             lambda: patch.dict(jb.DEFAULTS, {"llm_evidence": {"k": 5}}),
             lambda: patch.dict(jb.DEFAULTS, {"abstain": {**jb.DEFAULTS["abstain"], "text_rule": False}}),
             lambda: patch.object(jb, "QUIET_MODE_VIA_LLM", True),
@@ -1425,7 +1502,7 @@ class RewriteTest(unittest.TestCase):
 
     def test_default_off_and_config_check(self):
         # expand since 11/26 (compound Step 6, artifacts/compound_summary.md); off 11/25, multi before
-        self.assertEqual(jb.DEFAULTS["rewrite"], {"mode": "expand"})
+        self.assertIsNone(jb.DEFAULTS["rewrite"])                           # off since 11/26 (token budget)
         check = self.rw.check_config
         self.assertEqual(check(jb.DEFAULTS["rewrite"]), [])
         self.assertEqual(check(None), [])
@@ -2134,13 +2211,30 @@ class RerankTest(unittest.TestCase):
 
     # ------------------------------------------------------------ config / parsing
 
+    def test_local_rerank_orders_by_cross_encoder_score(self):
+        """bge (11/26): candidates sorted by the cross-encoder score of their full text; tokens 0."""
+        class FakeEncoder:
+            def predict(self, pairs, **_kw):
+                return [len(text) for _q, text in pairs]          # longer full text = higher score
+        candidates = [{"text": "a", "full": "aa"}, {"text": "b", "full": "bbbb"}, {"text": "c", "full": "ccc"}]
+        with patch("pipelines.jb.retrieve.load_cross_encoder", return_value=FakeEncoder()):
+            out = self.rr.local_rerank("질문", candidates)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["order"], [1, 2, 0])
+        self.assertEqual(out["tokens"], {"input_tokens": 0, "output_tokens": 0})
+        with patch("pipelines.jb.retrieve.load_cross_encoder", side_effect=ImportError("no st")):
+            failed = self.rr.local_rerank("질문", candidates)
+        self.assertFalse(failed["ok"])
+        self.assertEqual(failed["order"], [0, 1, 2])                # Hybrid order kept
+
     def test_default_off_and_config_check(self):
-        self.assertEqual(jb.DEFAULTS["rerank"], {"model": "gpt-6-luna", "top_n": 20, "input": "child"})  # Step 7
+        self.assertIsNone(jb.DEFAULTS["rerank"])                            # off (11/26; bge option kept)
         check = self.rr.check_config
         self.assertEqual(check(None), [])
         self.assertEqual(check(self.CONFIG), [])
         self.assertEqual(check({**self.CONFIG, "top_n": 10, "input": "child"}), [])
-        self.assertTrue(check({**self.CONFIG, "model": "BAAI/bge-reranker-v2-m3"}))   # search C: not allowed
+        self.assertEqual(check({**self.CONFIG, "model": "BAAI/bge-reranker-v2-m3"}), [])   # local cross-encoder ok
+        self.assertTrue(check({**self.CONFIG, "model": "gpt-4o"}))
         self.assertTrue(check({**self.CONFIG, "top_n": 1}))
         self.assertTrue(check({**self.CONFIG, "top_n": 51}))
         self.assertTrue(check({**self.CONFIG, "top_n": True}))
@@ -2148,7 +2242,7 @@ class RerankTest(unittest.TestCase):
         self.assertTrue(check("gpt-6-luna"))
         with patch.dict(jb.DEFAULTS, {"rerank": self.CONFIG}):
             jb.check_defaults()                  # a valid C′ config passes (the old "no re-ranking step" check is gone)
-        with patch.dict(jb.DEFAULTS, {"rerank": {**self.CONFIG, "model": "BAAI/bge-reranker-v2-m3"}}), \
+        with patch.dict(jb.DEFAULTS, {"rerank": {**self.CONFIG, "model": "gpt-4o"}}), \
                 self.assertRaisesRegex(ValueError, "rerank.model"):
             jb.check_defaults()
 
