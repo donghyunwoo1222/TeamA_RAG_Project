@@ -2678,5 +2678,126 @@ class CompoundRetryTest(unittest.TestCase):
         self.assertTrue(response["abstained"])
 
 
+class BrochureSpecTableTest(unittest.TestCase):
+    """pipelines.jb.brochure: 가짜 줄 좌표로 사양표 복원 규칙 확인(PDF 없이)."""
+
+    @staticmethod
+    def L(text, x0, x1, y0, size=5.0):
+        from pipelines.jb.brochure import Line
+        return Line(text, x0, y0, x1, y0 + 10, size=size)
+
+    def two_col_page(self):
+        L = self.L
+        return [
+            L("MFC-X1", 180, 220, 100), L("DCP-Y1/DCP-Y2", 370, 430, 100),
+            L("기능", 20, 40, 112), L("인쇄", 190, 210, 112), L("복합", 390, 410, 112),
+            L("복사 기능", 20, 50, 123),
+            L("해상도", 20, 45, 134), L("최대 600 dpi", 280, 320, 134),
+            L("복사 속도 (A4/Letter)", 20, 70, 145), L("최대 20 cpm (A4/Letter)", 180, 220, 145),
+            L("―", 398, 402, 145),
+            L("메모리 전송/", 20, 50, 156), L("용지 부족 수신", 20, 55, 163),
+            L("약 2.5 초", 190, 210, 156), L("(ITU-T 테스트 차트)", 180, 220, 163),
+            L("-", 398, 402, 159.5),
+            L("인쇄 속도 (ESAT)(i)", 20, 70, 175),
+            L("최대 16 ipm(흑백)", 180, 220, 175), L("최대 9 ipm", 380, 420, 175),
+            L("ii", 420.5, 422, 176, size=2.9),
+            L("용지", 20, 35, 186), L("A4*", 290, 310, 186),
+            L("(i)", 18, 22, 220, size=3.0), L("ISO/IEC 24734 기준.", 25, 80, 219.5),
+            L("ii ISO7779 기준", 18, 60, 230),
+        ]
+
+    def build(self, lines):
+        from pipelines.jb.brochure import build_page
+        return build_page(lines, "BRO-TEST", 1)
+
+    def rows(self, page):
+        out = {}
+        for r in page["records"]:
+            out.setdefault(r["label"], {})["/".join(r["column_models"])] = r
+        return out
+
+    def test_column_assignment_and_multi_model_column(self):
+        page = self.build(self.two_col_page())
+        self.assertEqual(page["columns"], [["MFC-X1"], ["DCP-Y1", "DCP-Y2"]])
+        row = self.rows(page)["기능"]
+        self.assertEqual(row["MFC-X1"]["value"], "인쇄")
+        self.assertEqual(row["DCP-Y1/DCP-Y2"]["value"], "복합")
+        self.assertEqual(row["DCP-Y1/DCP-Y2"]["column_models"], ["DCP-Y1", "DCP-Y2"])
+        self.assertFalse(row["MFC-X1"]["shared"])
+
+    def test_shared_value_copied_to_spanned_columns(self):
+        row = self.rows(self.build(self.two_col_page()))["해상도"]
+        self.assertEqual({k: (r["value"], r["shared"]) for k, r in row.items()},
+                         {"MFC-X1": ("최대 600 dpi", True), "DCP-Y1/DCP-Y2": ("최대 600 dpi", True)})
+
+    def test_shared_span_prefers_covering_empty_neighbours(self):
+        L = self.L
+        head = [L("DCP-A1", 90, 110, 100), L("DCP-B1", 190, 210, 100), L("DCP-C1", 290, 310, 100)]
+        lines = head + [
+            L("공통", 20, 40, 112), L("모두", 190, 210, 112),           # 2열 중심, 이웃 비어 있음 → 1-3열
+            L("각각", 20, 40, 123), L("a", 98, 102, 123), L("b", 198, 202, 123), L("c", 298, 302, 123),
+            L("둘셋", 20, 40, 134), L("a", 98, 102, 134), L("bc", 240, 260, 134),
+        ]
+        page = self.build(lines)
+        rows = self.rows(page)
+        self.assertTrue(all(r["shared"] and r["value"] == "모두" for r in rows["공통"].values()))
+        self.assertEqual(len(rows["공통"]), 3)
+        self.assertEqual({k: r["value"] for k, r in rows["각각"].items()},
+                         {"DCP-A1": "a", "DCP-B1": "b", "DCP-C1": "c"})
+        self.assertFalse(any(r["shared"] for r in rows["각각"].values()))
+        self.assertEqual({k: (r["value"], r["shared"]) for k, r in rows["둘셋"].items()},
+                         {"DCP-A1": ("a", False), "DCP-B1": ("bc", True), "DCP-C1": ("bc", True)})
+        boundary = {b["label"]: b for b in page["review"]["boundary"]}
+        self.assertEqual(boundary["공통"]["chosen"], (0, 2))
+        self.assertIn((1, 1), boundary["공통"]["candidates"])
+
+    def test_dash_becomes_unsupported_and_raw_keeps_symbol(self):
+        rows = self.rows(self.build(self.two_col_page()))
+        for label, symbol in (("복사 속도 (A4/Letter)", "―"), ("메모리 전송/용지 부족 수신", "-")):
+            r = rows[label]["DCP-Y1/DCP-Y2"]
+            self.assertEqual((r["value"], r["raw"]), ("미지원", symbol))
+
+    def test_multi_line_label_and_value_merged(self):
+        page = self.build(self.two_col_page())
+        r = self.rows(page)["메모리 전송/용지 부족 수신"]["MFC-X1"]
+        self.assertEqual(r["value"], "약 2.5 초 (ITU-T 테스트 차트)")
+        self.assertEqual(r["raw"], "약 2.5 초\n(ITU-T 테스트 차트)")
+        merged = [m[2] for m in page["review"]["merged"]]
+        self.assertIn("메모리 전송/용지 부족 수신", merged)
+
+    def test_conditions_kept_and_section_titles(self):
+        rows = self.rows(self.build(self.two_col_page()))
+        r = rows["복사 속도 (A4/Letter)"]["MFC-X1"]
+        self.assertEqual(r["value"], "최대 20 cpm (A4/Letter)")
+        self.assertEqual(r["section"], "복사 기능")
+        self.assertEqual(rows["기능"]["MFC-X1"]["section"], "")
+        self.assertNotIn("복사 기능", rows)
+        self.assertIn("인쇄 속도 (ESAT)", rows)
+
+    def test_footnotes_attached_or_reported(self):
+        page = self.build(self.two_col_page())
+        rows = self.rows(page)["인쇄 속도 (ESAT)"]
+        self.assertEqual(rows["MFC-X1"]["value"], "최대 16 ipm(흑백) (i: ISO/IEC 24734 기준.)")
+        r = rows["DCP-Y1/DCP-Y2"]
+        self.assertEqual(r["value"], "최대 9 ipm (i: ISO/IEC 24734 기준.) (ii: ISO7779 기준)")
+        self.assertEqual(r["raw"], "최대 9 ipm(ii)")
+        self.assertEqual([(f["mark"], f["on"]) for f in r["footnotes"]], [("i", "label"), ("ii", "value")])
+        a4 = self.rows(page)["용지"]["MFC-X1"]
+        self.assertEqual(a4["value"], "A4*")
+        self.assertEqual(a4["footnotes"], [{"mark": "*", "text": None, "page": None, "on": "value"}])
+        self.assertEqual(page["review"]["missing"], [("용지", "A4*", "*")])
+
+    def test_footnote_from_other_page_and_join_rules(self):
+        from pipelines.jb.brochure import build_page, join_text
+        lines = [l for l in self.two_col_page() if l.y0 < 200]
+        page = build_page(lines, "BRO-TEST", 2, [(2, {}), (1, {"i": "다른 쪽 설명", "ii": "x"})])
+        r = self.rows(page)["인쇄 속도 (ESAT)"]["MFC-X1"]
+        self.assertEqual(r["value"], "최대 16 ipm(흑백) (i: 다른 쪽 설명)")
+        self.assertEqual(r["footnotes"][0]["page"], 1)
+        self.assertEqual(join_text("자동 문서 급", "지대"), "자동 문서 급지대")
+        self.assertEqual(join_text("최대 13.0초(흑백) 및", "25.0초(컬러)"), "최대 13.0초(흑백) 및 25.0초(컬러)")
+        self.assertEqual(join_text("Photo-", "L(89x127mm)"), "Photo-L(89x127mm)")
+
+
 if __name__ == "__main__":
     unittest.main()
