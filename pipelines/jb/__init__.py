@@ -20,7 +20,13 @@ answer(question); responses follow the Team Agent API (docs/project-plan.md sect
                 log "rerank"); DEFAULTS["compound"] with the decompose rewrite searches each sub-question
                 on its own and shares the LLM / response evidence slots between them (compound_search,
                 log "compound"); its "retry_missing" re-asks once with deeper parents for an item the answer
-                left as "확인되지 않습니다" (compound_retry, log "compound.retry")
+                left as "확인되지 않습니다" (compound_retry, log "compound.retry"); DEFAULTS["doc_hint"]
+                moves brochure / manual candidates up when the question names that source (apply_doc_hint,
+                log "doc_hint")
+
+Current answer-side defaults: compound Step 6 (11/26) -> DEFAULTS["rewrite"] = {"mode": "expand"},
+DEFAULTS["compound"] = None. Evidence: artifacts/compound_summary.md (4 configs x 5 question sets x 3 runs,
+aggregation artifacts/compound_summary.py, runs data/.eval/stage4/s6_*).
 """
 
 import contextvars
@@ -49,11 +55,18 @@ QSGS = {
     "QSG-INKJET-CVT830": "9c48b9b77861f38384c260dc3156bbc616ab35d113d21de8aad74b7b90891c10",
     "QSG-LASER-CVL2480": "46ae3f930e39901434c11ebaf7dd18d31102f2bff567b783cf2aa074eb1ee43b",
 }
+# Product brochures (docs/jb-brochure-chunking-tasks.md Step 3): announced SHA-256, same values as brochure.DOCS.
+BROCHURES = {
+    "BRO-LASER-L2805": "74f6a2f8f628ae346593f52b6d330a0cba95e2f8f9f4edc53d5f2c27e9988949",
+    "BRO-INKJET-T830": "9e91abc9a92ca6fa0e7ff5178b2228d5fa931732b4cde043a616051524f7adad",
+}
 MANUAL_LABELS = {
     "MAN-INKJET-CVT830": "잉크젯 설명서",
     "MAN-LASER-CVL2508": "레이저 설명서",
     "QSG-INKJET-CVT830": "잉크젯 빠른 설정 가이드",
     "QSG-LASER-CVL2480": "레이저 빠른 설정 가이드",
+    "BRO-LASER-L2805": "레이저 제품 브로슈어",
+    "BRO-INKJET-T830": "잉크젯 제품 브로슈어",
 }
 MODEL = re.compile(r"\b(?:DCP|MFC|HL)-[A-Z0-9]+\b", re.ASCII | re.I)
 MODEL_GROUP = re.compile(r"((?:DCP|MFC|HL)-[A-Z0-9]+(?:/\s*(?:DCP|MFC|HL)-[A-Z0-9]+)*)")
@@ -84,6 +97,13 @@ QUIET_MODE = re.compile(r"인쇄\s*소음|(?:정숙|저소음)\s*모드|quiet\s*
 #   cache off                          stage4_cache.md (the official run asks each question once)
 #   llm_evidence k 3 (11/25)           round2 r2_k3 94.9 vs k 8 92.6, -1,890 input tokens/question
 #                                      (stage4_baseline.md: k 5 -5.0 before the re-ranking and cited_first)
+# Compound Step 6 (11/26, artifacts/compound_summary.md; runs data/.eval/stage4/s6_*, 3 runs each over
+# compound_eval / portal31 / answer key 50 / jb_eval / dev):
+#   rewrite expand                     answer key 50 + portal31 estimate 93.5 vs off 88.3 (-5.2, run spread
+#                                      <= 2.4); unjust refusals 1/run vs 2-6; P95 <= 8.6 s; format errors 0
+#   compound None (off)                decompose + compound + answer_parts 90.1 (-3.4 vs expand), + retry_missing
+#                                      89.7 (-3.8): best on compound_eval (99.6 vs 97.4) but single-part
+#                                      questions lose the expand query (portal-03 / portal-09 / E04 / DEV-02)
 # build_index records retriever / chunking / embedding / hybrid in the index meta, so the index_run_id changes
 # with them; answer() reads them back from the index, not from here. BM25 stays in the index for the
 # embedding-failure fallback.
@@ -162,7 +182,10 @@ DEFAULTS = {
     # both, Evidence@5 0.852 -> 0.889 (R2-P18 and R2-E20: the fused rewritten queries pushed the gold page
     # down), estimate 91.5 -> 92.6, P95 9.96 s -> 5.88 s, -474 input tokens per question. One run each; the
     # previous {"mode": "multi", "max_queries": 3} default came from a set with more everyday wording.
-    "rewrite": None,
+    # Expand since 11/26 (compound Step 6, artifacts/compound_summary.md): answer key 50 + portal31 estimate
+    # 93.5 vs off 88.3 and decompose + compound 90.1 over 3 runs (the round2-pre result above compared off
+    # with multi, one run each; expand was not measured there).
+    "rewrite": {"mode": "expand"},
     # LLM call log (pipelines/jb/llm_log.py): True writes every gpt-6-luna call of an answer() call (messages,
     # raw response, SDK usage) to data/.logs/jb/llm-YYYYMMDD.jsonl, linked by retrieval.jsonl log_id. Off by
     # default (large lines, question text); JB_LLM_LOG=on also turns it on. Read per answer() call; excluded
@@ -187,7 +210,24 @@ DEFAULTS = {
     # time; logged as record["compound"]. Optional keys: "answer_parts" (Step 4), "llm_k_per_part",
     # "retry_missing" (Step 5, False = off; see RETRY_EXTRA_PARENTS below, artifacts/compound_retry.md).
     "compound": None,
+    # Source hint (brochure Step 3). None = off. {"brochure": True}: a question that names its source moves that
+    # source's candidates up: DOC_HINT_WORDS["brochure"] -> BRO-* chunks, DOC_HINT_WORDS["manual"] -> MAN-*
+    # chunks get DOC_HINT_BONUS added to their RRF score and the ranking is re-sorted. Only candidates already
+    # in the ranking move (the model filter is unchanged); the abstain signal stays the score before the bonus.
+    # Applied after the rewrite and before the LLM re-ranking; skipped on the BM25 fallback, the vector
+    # retriever (no RRF scores) and compound searches. Read at call time; logged as record["doc_hint"].
+    "doc_hint": None,
 }
+DOC_HINT_KEYS = ("brochure",)
+DOC_HINT_WORDS = {
+    "brochure": ("브로슈어", "브로셔", "카탈로그", "제품 소개서"),
+    "manual": ("설명서", "사용자 가이드", "매뉴얼"),
+}
+DOC_HINT_PREFIX = {"brochure": "BRO-", "manual": "MAN-"}
+# RRF bonus = one extra first-place vote at k_rrf 60 (1 / 61): enough to lift a hinted candidate over most
+# un-hinted ones of a 1:1 Hybrid fusion (top-1 about 0.033), not enough to bring a tail candidate (~0.01) to
+# the top past a strong 2-vote leader.
+DOC_HINT_BONUS = 1 / 61
 COMPOUND_KEYS = ("min_parents_per_part", "min_pages_per_part", "answer_parts", "llm_k_per_part", "retry_missing")
 # "retry_missing" (compound Step 5, optional, default False = off): when the compound answer leaves some (not all)
 # items as "설명서에서 확인되지 않습니다" (missing_items), each missing part's own LLM parents are replaced by the
@@ -210,10 +250,37 @@ EVIDENCE_PAGE_RULES = ("start", "answer_match")
 MANUAL_CHUNKS_FILE = ARTIFACTS / "chunks.jsonl"
 MANUAL_PARENTS_FILE = ARTIFACTS / "chunks_B.jsonl"
 QSG_ARTIFACTS = ARTIFACTS / "qsg"
-CHUNKS_FILE = QSG_ARTIFACTS / "chunks_Dp_qsg.jsonl"       # Manual D′ + reviewed QSG step chunks (supplement off)
-PARENTS_FILE = QSG_ARTIFACTS / "chunks_B_qsg.jsonl"       # Manual B + reviewed QSG step parents
+BROCHURE_ARTIFACTS = ARTIFACTS / "brochure"
+# DEFAULTS["chunking"] -> (small chunks file, parents file). The embedding cache of a chunking listed in
+# CHUNKING_BASE is reused for the chunks it shares with its base (same chunk_id and text), so only new chunks
+# are embedded (embed.load_or_build reuse=).
+CHUNKINGS = {
+    "Dp_qsg": (QSG_ARTIFACTS / "chunks_Dp_qsg.jsonl",              # Manual D′ + reviewed QSG step chunks
+               QSG_ARTIFACTS / "chunks_B_qsg.jsonl"),              # Manual B + reviewed QSG step parents
+    "Dp_qsg_bro": (BROCHURE_ARTIFACTS / "chunks_Dp_qsg_bro.jsonl",  # Dp_qsg + brochure chunks (brochure Step 4)
+                   BROCHURE_ARTIFACTS / "chunks_B_qsg_bro.jsonl"),  # B_qsg + brochure parents
+}
+CHUNKING_BASE = {"Dp_qsg_bro": "Dp_qsg"}
 RETRIEVER = DEFAULTS["retriever"]               # "vector" (search A) or "hybrid" (search B)
 CHUNKING = DEFAULTS["chunking"]               # embedding cache slug: data/.indexes/jb/emb_{model}_{CHUNKING}.npy
+CHUNKS_FILE, PARENTS_FILE = CHUNKINGS.get(CHUNKING, CHUNKINGS["Dp_qsg"])  # check_defaults rejects unknown names
+
+
+def chunking_files(chunking=None):
+    """(chunks file, parents file) of a chunking name; None = the module's CHUNKS_FILE / PARENTS_FILE."""
+    if chunking is None:
+        return CHUNKS_FILE, PARENTS_FILE
+    if chunking not in CHUNKINGS:
+        raise ValueError(f"chunking {chunking!r} not in {tuple(CHUNKINGS)}")
+    return CHUNKINGS[chunking]
+
+
+def index_files(index):
+    """(chunks file, parents file) the index was built from (its meta config chunking), else the defaults."""
+    chunking = ((getattr(index, "meta", None) or {}).get("config") or {}).get("chunking")
+    if chunking == CHUNKING or chunking not in CHUNKINGS:
+        return CHUNKS_FILE, PARENTS_FILE
+    return CHUNKINGS[chunking]
 EMBEDDER = DEFAULTS["embedder"]                 # embed.make_embedder key: text-embedding-3-small, 1,536 dims
 HYBRID = DEFAULTS["hybrid"]                     # = retrieve.STEP4_HYBRID
 RERANK = DEFAULTS["rerank"]                     # None: Hybrid order (search B); run_search reads DEFAULTS
@@ -294,7 +361,11 @@ def check_defaults():
     problems = []
     if RETRIEVER not in RETRIEVERS:
         problems.append(f"RETRIEVER {RETRIEVER!r} not in {RETRIEVERS}")
-    manual_chunking = CHUNKING.removesuffix("_qsg")
+    if CHUNKING not in CHUNKINGS:
+        problems.append(f"CHUNKING {CHUNKING!r} not in {tuple(CHUNKINGS)}")
+    elif (CHUNKS_FILE, PARENTS_FILE) != CHUNKINGS[CHUNKING]:
+        problems.append(f"CHUNKS_FILE / PARENTS_FILE {CHUNKS_FILE.name} / {PARENTS_FILE.name} != {CHUNKING!r} files")
+    manual_chunking = CHUNKING.removesuffix("_bro").removesuffix("_qsg")
     if chunk.DEFAULT_STRATEGY != manual_chunking:
         problems.append(f"chunk.DEFAULT_STRATEGY {chunk.DEFAULT_STRATEGY!r} != manual chunking {manual_chunking!r}")
     if {**rt.STEP4_HYBRID, "weights": list(rt.STEP4_HYBRID["weights"])} != HYBRID:
@@ -315,6 +386,7 @@ def check_defaults():
 
     problems += rw.check_config(DEFAULTS.get("rewrite"))
     problems += check_compound(DEFAULTS.get("compound"))
+    problems += check_doc_hint(DEFAULTS.get("doc_hint"))
     if problems:
         raise ValueError("jb defaults disagree: " + "; ".join(problems))
 
@@ -338,6 +410,54 @@ def check_compound(config):
                                  or not 1 <= per_part <= MAX_COMPOUND_LLM_K):
         problems.append(f"compound.llm_k_per_part {per_part!r} must be None or an int in 1..{MAX_COMPOUND_LLM_K}")
     return problems
+
+
+def check_doc_hint(config):
+    """Problems (list of str) with a DEFAULTS["doc_hint"] value; [] when valid (None = off is valid)."""
+    if config is None:
+        return []
+    if not isinstance(config, dict):
+        return [f"doc_hint must be None or a dict, not {type(config).__name__}"]
+    problems = [f"doc_hint key {key!r} unknown" for key in sorted(set(config) - set(DOC_HINT_KEYS))]
+    if not isinstance(config.get("brochure", False), bool):
+        problems.append(f"doc_hint.brochure {config['brochure']!r} must be a bool")
+    return problems
+
+
+def doc_hint_sources(question):
+    """Sources the question names, in DOC_HINT_WORDS order: e.g. ["brochure"], ["manual"], both or []."""
+    text = question or ""
+    return [source for source, words in DOC_HINT_WORDS.items() if any(word in text for word in words)]
+
+
+def apply_doc_hint(question, ranked, chunks, config, record, bonus=DOC_HINT_BONUS):
+    """Ranking after the source hint (DEFAULTS["doc_hint"]). Chunks of the named sources' documents get
+    `bonus` added to their score, then the list is re-sorted (stable, so ties keep the search order).
+    record["doc_hint"] = {"applied", "sources", "documents" (moved documents), "bonus", "moved" (chunk ids
+    whose rank improved), "reason" when not applied}."""
+    sources = doc_hint_sources(question)
+    info = {"applied": False, "sources": sources, "documents": [], "bonus": round(bonus, 6), "moved": []}
+    record["doc_hint"] = info
+    if not config.get("brochure"):
+        info["reason"] = "off"
+        return ranked
+    if not sources:
+        info["reason"] = "no_hint_words"
+        return ranked
+    prefixes = tuple(DOC_HINT_PREFIX[s] for s in sources)
+    boosted = [(i, float(s) + bonus if (chunks[i].get("document_id") or "").startswith(prefixes) else float(s))
+               for i, s in ranked]
+    documents = sorted({chunks[i]["document_id"] for i, _ in ranked
+                        if (chunks[i].get("document_id") or "").startswith(prefixes)})
+    if not documents:
+        info["reason"] = "no_candidates_of_source"
+        return ranked
+    new_ranked = sorted(boosted, key=lambda item: -item[1])
+    before = {i: r for r, (i, _s) in enumerate(ranked)}
+    info.update(applied=True, documents=documents,
+                moved=[chunks[i]["chunk_id"] for r, (i, _s) in enumerate(new_ranked) if r < before[i]][:SEARCH_K])
+    record.setdefault("stages", {})["before_doc_hint"] = _stage_list(ranked, chunks)
+    return new_ranked
 
 
 def compound_llm_k(config, n_parts):
@@ -377,6 +497,10 @@ def check_pdfs(data_dir):
         path = data_dir / f"{doc}.pdf"
         if sha256_file(path) != digest:
             raise ValueError(f"{path.name}: SHA-256 differs from the reviewed QSG source")
+    for doc, digest in BROCHURES.items():
+        path = data_dir / f"{doc}.pdf"
+        if sha256_file(path) != digest:
+            raise ValueError(f"{path.name}: SHA-256 differs from the announced brochure value")
 
 
 def _write_then_swap(final, run):
@@ -394,8 +518,9 @@ def _write_then_swap(final, run):
         tmp_excluded.unlink(missing_ok=True)
 
 
-def ensure_chunks(data_dir):
-    """Ensure the manual pair exists, then deterministically merge reviewed QSG chunks (no supplements)."""
+def ensure_chunks(data_dir, chunking=None):
+    """Ensure the manual pair exists, then deterministically merge reviewed QSG chunks (no supplements).
+    chunking "Dp_qsg_bro" also merges the existing brochure chunk files (brochure.merge, bytes unchanged)."""
     from pipelines.jb import chunk, parse
 
     if not (MANUAL_CHUNKS_FILE.is_file() and MANUAL_PARENTS_FILE.is_file()):
@@ -418,6 +543,17 @@ def ensure_chunks(data_dir):
     print("jb: merge reviewed QSG step chunks (supplement off)")
     qsg.main(["--supplement", "off", "--merge", "--out-dir", str(QSG_ARTIFACTS),
               "--manual-children", str(MANUAL_CHUNKS_FILE), "--manual-parents", str(MANUAL_PARENTS_FILE)])
+    if (chunking or CHUNKING) == "Dp_qsg_bro":
+        from pipelines.jb import brochure
+
+        missing = [name for name in ("chunks_bro.jsonl", "chunks_bro_B.jsonl")
+                   if not (BROCHURE_ARTIFACTS / name).is_file()]
+        if missing:
+            print("jb: brochure chunks missing -> brochure (spec tables + chunks)")
+            if brochure.main(["--out-dir", str(BROCHURE_ARTIFACTS)]):
+                raise ValueError("jb: brochure chunk generation failed")
+        print("jb: merge brochure chunks into Dp_qsg_bro")
+        brochure.merge(BROCHURE_ARTIFACTS)
 
 
 def compact_chunk(chunk, with_text=False):
@@ -438,7 +574,9 @@ def package_version(name):
         return None
 
 
-def build_index(data_dir):
+def build_index(data_dir, chunking=None):
+    """Build data/.indexes/jb/ from DEFAULTS["chunking"], or from `chunking` (a CHUNKINGS name) when given.
+    The chunking is recorded in the index meta; answer() picks the chunk files by it (index_files)."""
     import numpy as np
 
     from pipelines.jb import embed as emb
@@ -446,12 +584,15 @@ def build_index(data_dir):
 
     data_dir = Path(data_dir)
     check_defaults()
+    chunking = chunking or CHUNKING
+    chunks_file, parents_file = chunking_files(chunking)
     check_pdfs(data_dir)
-    ensure_chunks(data_dir)
-    chunks_sha, parents_sha = sha256_file(CHUNKS_FILE), sha256_file(PARENTS_FILE)
-    print(f"jb: {CHUNKS_FILE.name} sha256 {chunks_sha}")
-    print(f"jb: {PARENTS_FILE.name} sha256 {parents_sha}")
-    chunks, parents = rt.load_chunks(CHUNKS_FILE, PARENTS_FILE)
+    ensure_chunks(data_dir, chunking)
+    chunks_sha, parents_sha = sha256_file(chunks_file), sha256_file(parents_file)
+    print(f"jb: chunking {chunking}")
+    print(f"jb: {chunks_file.name} sha256 {chunks_sha}")
+    print(f"jb: {parents_file.name} sha256 {parents_sha}")
+    chunks, parents = rt.load_chunks(chunks_file, parents_file)
 
     tokenizer, reason = rt.make_bm25_tokenizer()
     if tokenizer is None:
@@ -464,14 +605,28 @@ def build_index(data_dir):
     if embedder is None:
         raise ValueError(f"jb: embedding backend {EMBEDDER} unavailable: {reason}")
     index_dir = data_dir / ".indexes" / "jb"
-    matrix, emb_meta, built = emb.load_or_build(embedder, chunks, CHUNKS_FILE, CHUNKING, cache_dir=index_dir)
-    state = "embedded now" if built else f"cache reused ({emb_meta['created_at']})"
+    reuse = None
+    base = CHUNKING_BASE.get(chunking)
+    if base:
+        base_file = chunking_files(base)[0]
+        if base_file.is_file():
+            reuse = {"chunking": base, "chunks_path": base_file, "chunks": rt.read_jsonl(base_file)}
+    matrix, emb_meta, built = emb.load_or_build(embedder, chunks, chunks_file, chunking, cache_dir=index_dir,
+                                                reuse=reuse)
+    if not built:
+        state = f"cache reused ({emb_meta['created_at']})"
+    elif emb_meta.get("reused"):
+        r = emb_meta["reused"]
+        state = (f"reused {r['count']} vectors from emb_{embedder.name}_{r['from']}, embedded {r['embedded']} new "
+                 f"chunks now ({emb_meta.get('tokens')} tokens, ${emb_meta.get('cost_usd')})")
+    else:
+        state = f"embedded now ({emb_meta.get('tokens')} tokens)"
     print(f"jb: {embedder.name} {matrix.shape[0]}x{matrix.shape[1]}, {state}")
 
     config = {
         "format": INDEX_FORMAT,
         "retriever": RETRIEVER,
-        "chunking": CHUNKING,
+        "chunking": chunking,
         "hybrid": HYBRID,
         "bm25": {"text": "embed_text", "tokenizer": "model codes + kiwipiepy NN*/VV*/VA*/SL/SN",
                  "kiwipiepy": package_version("kiwipiepy"), "rank_bm25": package_version("rank_bm25")},
@@ -484,9 +639,9 @@ def build_index(data_dir):
     meta = {
         "index_run_id": hashlib.sha256(run_source.encode("utf-8")).hexdigest()[:12],
         "created_at": datetime.now().isoformat(timespec="seconds"),
-        "chunks_file": CHUNKS_FILE.name,
+        "chunks_file": chunks_file.name,
         "chunks_sha256": chunks_sha,
-        "parents_file": PARENTS_FILE.name,
+        "parents_file": parents_file.name,
         "parents_sha256": parents_sha,
         "chunks": len(chunks),
         "parents": len(used_parents),
@@ -705,6 +860,15 @@ def run_search(question, request_id=None):
             if compound is not None:
                 ranked, result["signal"], result["compound"] = compound["ranked"], compound["signal"], compound
                 record["rewrite"].update(used=True, search_queries=[p["query"] for p in parts])
+    hint_config = DEFAULTS.get("doc_hint")
+    if hint_config:
+        skipped = ("compound" if result.get("compound") else "embedding_fallback" if result["fallback"]
+                   else "vector_retriever" if index.retriever == "vector" else None)
+        if skipped:
+            record["doc_hint"] = {"applied": False, "sources": doc_hint_sources(question), "documents": [],
+                                  "reason": skipped}
+        else:
+            ranked = apply_doc_hint(question, ranked, chunks, hint_config, record)
     rerank_config = DEFAULTS.get("rerank")
     if result.get("compound"):
         pass                                   # each part was re-ranked on its own (compound_search)
@@ -1085,10 +1249,11 @@ def chunk_texts(path, _modified_ns):
 
 
 def child_texts(index):
-    """{chunk_id: text} when CHUNKS_FILE is the file the index was built from, else None."""
-    if not CHUNKS_FILE.is_file():
+    """{chunk_id: text} when the index's chunks file (index_files) is the file it was built from, else None."""
+    chunks_file = index_files(index)[0]
+    if not chunks_file.is_file():
         return None
-    sha, texts = chunk_texts(CHUNKS_FILE, CHUNKS_FILE.stat().st_mtime_ns)
+    sha, texts = chunk_texts(chunks_file, chunks_file.stat().st_mtime_ns)
     return texts if sha == index.meta.get("chunks_sha256") else None
 
 
@@ -1355,10 +1520,11 @@ def attach_neighbors(evidence, index, max_added):
     """(LLM evidence with attached parents, attached evidence items, log info). Attached parents go right
     before the parent they precede; a parent already in the evidence is not attached again."""
     info = {"enabled": True, "max_added": max_added, "added": []}
-    if not PARENTS_FILE.is_file():
+    parents_file = index_files(index)[1]
+    if not parents_file.is_file():
         info["skipped"] = "parents_file_missing"
         return evidence, [], info
-    sha, previous, records = parent_order(PARENTS_FILE, PARENTS_FILE.stat().st_mtime_ns)
+    sha, previous, records = parent_order(parents_file, parents_file.stat().st_mtime_ns)
     if sha != index.meta.get("parents_sha256"):
         info["skipped"] = "parents_file_differs_from_index"
         return evidence, [], info

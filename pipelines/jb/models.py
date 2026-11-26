@@ -26,7 +26,7 @@ CATALOG_PATH = Path(__file__).resolve().with_name("models.json")
 FAMILIES = ("inkjet", "laser")
 DISPLAYS = (None, "touch", "lcd", "none")
 REQUIRED = ("family", "in_scope", "manual", "fax", "display", "wired_lan", "wireless")
-OPTIONAL = ("note", "source")
+OPTIONAL = ("note", "source", "brochure")    # brochure: BRO-* document id of a brochure-only model
 SOURCED = ("display", "wired_lan", "wireless")  # Step Q3: filled from the manual, source page required
 
 # Class wording in the laser QSG (strategy 7.2) -> test on catalog attributes. Longest label first so
@@ -89,6 +89,8 @@ def check_catalog(models):
             raise CatalogError(f"{code}: in-scope model without a manual")
         if attrs["fax"] is not code.startswith("MFC-"):
             raise CatalogError(f"{code}: fax must be true exactly for MFC models")
+        if "brochure" in attrs and not (isinstance(attrs["brochure"], str) and attrs["brochure"].startswith("BRO-")):
+            raise CatalogError(f"{code}: brochure must be a BRO-* document id")
         if "note" in attrs and not isinstance(attrs["note"], str):
             raise CatalogError(f"{code}: note must be a string")
         _check_source(code, attrs)

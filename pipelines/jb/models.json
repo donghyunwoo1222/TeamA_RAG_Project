@@ -47,6 +47,9 @@
     "DCP-L2625DW":   {"family": "laser",  "in_scope": false, "manual": null, "fax": false, "display": null, "wired_lan": null, "wireless": null, "note": "QSG에만 표기. 매뉴얼 사양에 없어 display/wired_lan/wireless 근거 없음(null)"},
     "MFC-L2806DW":   {"family": "laser",  "in_scope": false, "manual": null, "fax": true,  "display": null, "wired_lan": null, "wireless": null, "note": "QSG에만 표기. 매뉴얼 사양에 없어 display/wired_lan/wireless 근거 없음(null)"},
     "MFC-L2861DW":   {"family": "laser",  "in_scope": false, "manual": null, "fax": true,  "display": null, "wired_lan": null, "wireless": null, "note": "QSG에만 표기. 매뉴얼 사양에 없어 display/wired_lan/wireless 근거 없음(null)"},
-    "MFC-L2886DW":   {"family": "laser",  "in_scope": false, "manual": null, "fax": true,  "display": null, "wired_lan": null, "wireless": null, "note": "QSG에만 표기. 매뉴얼 사양에 없어 display/wired_lan/wireless 근거 없음(null)"}
+    "MFC-L2886DW":   {"family": "laser",  "in_scope": false, "manual": null, "fax": true,  "display": null, "wired_lan": null, "wireless": null, "note": "QSG에만 표기. 매뉴얼 사양에 없어 display/wired_lan/wireless 근거 없음(null)"},
+    "DCP-T236":      {"family": "inkjet", "in_scope": false, "manual": null, "brochure": "BRO-INKJET-T830", "fax": false, "display": null, "wired_lan": null, "wireless": null, "note": "브로슈어 사양표(p.6)에만 표기. 설명서 근거 없음(null)"},
+    "DCP-T436W":     {"family": "inkjet", "in_scope": false, "manual": null, "brochure": "BRO-INKJET-T830", "fax": false, "display": null, "wired_lan": null, "wireless": null, "note": "브로슈어 사양표(p.6)에만 표기. 설명서 근거 없음(null)"},
+    "HL-L2400D":     {"family": "laser",  "in_scope": false, "manual": null, "brochure": "BRO-LASER-L2805", "fax": false, "display": null, "wired_lan": null, "wireless": null, "note": "브로슈어 사양표(p.5)에만 표기. 설명서 근거 없음(null)"}
   }
 }

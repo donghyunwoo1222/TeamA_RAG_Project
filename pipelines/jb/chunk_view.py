@@ -5,8 +5,10 @@
     python -m pipelines.jb.chunk_view --find 피크 소비 전력       # chunks containing every word
     python -m pipelines.jb.chunk_view --page QSG-LASER 2 --parents
     python -m pipelines.jb.chunk_view --stats
+    python -m pipelines.jb.chunk_view --chunking Dp_qsg_bro --find ESAT   # brochure chunks before the rebuild
 
-Documents: INKJET, LASER, QSG-INKJET, QSG-LASER (or a full document_id). Small chunks (children) are
+Documents: INKJET, LASER, QSG-INKJET, QSG-LASER, BRO-INKJET, BRO-LASER (or a full document_id). The chunk
+files are those of the current index's chunking (chunk_index.json), or --chunking. Small chunks (children) are
 shown by default; --parents shows the parent chunks the LLM and the evidence use. --out FILE writes the
 result to a UTF-8 file instead of the screen (PowerShell 5.1 may show Korean garbled).
 """
@@ -20,7 +22,18 @@ from pathlib import Path
 from pipelines import jb
 
 DOCS = {"INKJET": "MAN-INKJET-CVT830", "LASER": "MAN-LASER-CVL2508",
-        "QSG-INKJET": "QSG-INKJET-CVT830", "QSG-LASER": "QSG-LASER-CVL2480"}
+        "QSG-INKJET": "QSG-INKJET-CVT830", "QSG-LASER": "QSG-LASER-CVL2480",
+        "BRO-INKJET": "BRO-INKJET-T830", "BRO-LASER": "BRO-LASER-L2805"}
+
+
+def index_chunking(index_dir=jb.DATA_DIR / ".indexes" / "jb"):
+    """Chunking recorded in the current index meta (chunk_index.json) when it is a known one, else None."""
+    path = Path(index_dir) / jb.INDEX_META_NAME
+    try:
+        chunking = json.loads(path.read_text(encoding="utf-8"))["config"]["chunking"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return chunking if chunking in jb.CHUNKINGS else None
 
 
 def load(path):
@@ -46,11 +59,14 @@ def main(argv=None):
     parser.add_argument("--parents", action="store_true", help="show parent chunks instead of small chunks")
     parser.add_argument("--limit", type=int, default=20)
     parser.add_argument("--out", type=Path, help="write to this UTF-8 file")
+    parser.add_argument("--chunking", choices=tuple(jb.CHUNKINGS),
+                        help="chunk files to read (default: the current index's chunking, else DEFAULTS)")
     args = parser.parse_args(argv)
 
-    children, parents = load(jb.CHUNKS_FILE), load(jb.PARENTS_FILE)
+    chunks_file, parents_file = jb.chunking_files(args.chunking or index_chunking())
+    children, parents = load(chunks_file), load(parents_file)
     rows = parents if args.parents else children
-    lines = [f"# {jb.CHUNKS_FILE.name} ({len(children)} chunks) / {jb.PARENTS_FILE.name} ({len(parents)} parents)\n"]
+    lines = [f"# {chunks_file.name} ({len(children)} chunks) / {parents_file.name} ({len(parents)} parents)\n"]
     if args.stats:
         for name, data in (("chunks", children), ("parents", parents)):
             count = Counter(c["document_id"] for c in data)

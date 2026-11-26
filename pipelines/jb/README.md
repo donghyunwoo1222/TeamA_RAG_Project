@@ -77,16 +77,43 @@ $ragPython = '.\.venv\Scripts\python.exe'
 
 | 단계 | 키 | 기본값 | 하는 일 | 근거 |
 | --- | --- | --- | --- | --- |
-| 쿼리 리라이트 | `rewrite` | `None` (꺼짐, 11/25부터) | 켜면(`{"mode": "multi", "max_queries": 3}`) `gpt-6-luna` 1회(5초 제한)로 설명서 용어 질의 2개를 만들고, 원 질문과 각각 Hybrid 검색한 뒤 RRF로 합침. round2-pre 60문항에서 끈 쪽이 Answer 같음, Evidence@5 +0.037, P95 -4초, 질문당 입력 -474토큰이라 끔 | `stage4_rewrite.md` |
+| 쿼리 리라이트 | `rewrite` | `{"mode": "expand"}` (11/26부터, 이전 `None`) | `gpt-6-luna` 1회(5초 제한)로 설명서 용어 검색어 1개를 만들어 "원 질문 + 검색어"로 한 번 Hybrid 검색. 실패하면 원 질문으로 검색. 복합 질문 Step 6(5개 질문셋 × 3회)에서 정답 키 50 + portal31 대회 점수 추정 93.5(끔 88.3, decompose + compound 90.1) | `compound_summary.md`, `stage4_rewrite.md` |
+| 복합 질문 | `compound` | `None` (꺼짐) | 아래 "복합 질문 처리" 참고. compound_eval에서는 가장 좋았지만(99.6 대 expand 97.4), 단일 질문이 expand 검색어를 쓰지 못해 전체 점수가 낮아 채택하지 않음 | `compound_summary.md` |
 | LLM 리랭킹(검색 C′) | `rerank` | `{"model": "gpt-6-luna", "top_n": 20, "input": "child"}` | 상위 부모 20개를 걸린 작은 청크 앞 400자로 보여 주고 `gpt-6-luna` 1회(8초 제한)로 다시 정렬. 실패하면 Hybrid 순서 | `stage4_llm_rerank.md` |
 | 답변 생성 | `prompt_version`, `llm_evidence` | `"v3"`, `{"k": 3}` (11/25부터, 이전 8) | 서로 다른 부모 3개를 `[1]`~`[3]`로 붙여 `gpt-6-luna` 1회. round2-pre에서 LLM 인용이 모두 1~3번째였고, k 8 대비 생성 입력이 질문당 약 1,890토큰 줄고 점수 유지 | `stage4_baseline.md` |
 | 거절 | `abstain` | `threshold 0.0261`, `text_rule: True` | `[NO_ANSWER]` 표식, 거절 문장으로만 된 답, 점수 거절(안전망), 범위 밖 모델 → `abstained: true`, `evidence: []` | `stage4_abstain.md` |
 | 근거 순서 | `evidence_order` | `"cited_first"` | 답 끝의 `근거: [2][7]` 줄(응답 answer에서는 지움)로 인용한 부모의 쪽을 evidence 앞에 둠 | `stage4_cited_evidence.md` |
 | 같은 질문 캐시 | `cache` | 둘 다 `False` | 공식 평가는 한 질문을 한 번만 물어 효과가 없으므로 끔. 데모·재시도에서만 켬 | `stage4_cache.md` |
 
-- 질문당 LLM 호출은 기본 2번(리랭킹, 답변), 리라이트를 켜면 3번이고 모두 `gpt-6-luna`입니다. `usage`의 토큰은 호출한 SDK 값을 합칩니다. 임베딩은 `text-embedding-3-small`만 씁니다.
+- 질문당 LLM 호출은 기본 3번(리라이트, 리랭킹, 답변)이고 모두 `gpt-6-luna`입니다(리라이트를 끄면 2번). `usage`의 토큰은 호출한 SDK 값을 합칩니다. 임베딩은 `text-embedding-3-small`만 씁니다.
 - 3회 평균: 대회 점수 추정 93.7(기준선 85.8), 질문당 약 9.7k 토큰, 약 $0.0011, P95 약 8.5초(로컬 Preflight 10문항 P95 16.9초).
 - 이전 동작으로 돌리려면 `rewrite`·`rerank`를 `None`, `evidence_order`를 `"retrieval"`로 바꿉니다. 색인은 다시 만들 필요가 없습니다(답변 쪽 설정이라 `index_run_id`가 바뀌지 않음).
+- 11/26 기본값(리라이트 expand, k 3) 3회 평균: 질문당 입력 약 7.7k 토큰, 약 $0.00088, P95 약 8.6초(로컬 Preflight 10문항 P95 9.0초, ALL PASS).
+
+### 복합 질문 처리 (옵션, 기본 꺼짐)
+
+"A는 몇 건이고, B는 어떻게 되나요?"처럼 두 가지 이상을 묻거나 모델 2개를 함께 묻는 질문용입니다. 질문 전체로 한 번 검색하면 앞 항목 근거가 상위를 차지해 뒤 항목 근거가 LLM 입력 밖으로 밀리는 문제를 겨냥합니다. 작업 목록은 [docs/jb-compound-question-tasks.md](../../docs/jb-compound-question-tasks.md), 측정은 `artifacts/compound_baseline.md` → `compound_decompose.md` → `compound_retrieval.md` → `compound_retry.md` → `compound_summary.md` 순서입니다.
+
+흐름 (`rewrite {"mode": "decompose"}`와 `compound`를 함께 켰을 때):
+
+1. **분해** (`rewrite.py`, decompose): 리라이트와 같은 `gpt-6-luna` 1회(5초)로 `{"parts": [{"ask", "query", "models"}]}`를 받습니다. 최대 3개이고, 모델별로 답이 다르면 모델마다 나눕니다. 원 질문에 없는 모델 코드는 버립니다(`dropped`). 실패·시간 초과·형식 오류면 parts는 빈 목록입니다.
+2. **하위 질문별 검색** (`compound_search`): parts가 2개 이상이면 part마다 `query`로 임베딩·BM25·벡터 Hybrid 검색을 따로 합니다. 모델 필터는 part의 모델(없으면 원 질문의 모델)입니다. 리랭킹은 part마다 `ask`로 합니다. 원 질문 전체 검색도 1회 해서 로그와 점수 비교에 씁니다. 점수 거절은 모든 part의 top-1이 임계값 아래일 때만 합니다.
+3. **근거 배분** (`round_robin_pick`): LLM 입력은 part마다 상위 부모 `min_parents_per_part`개를 먼저 넣고, 남은 자리는 part 순서대로 번갈아 채웁니다. 응답 evidence(5쪽)는 part마다 `min_pages_per_part`쪽을 먼저 넣습니다(`cited_first`여도 지킴). `retrieved_chunk_ids`(20개)도 part별 상위를 번갈아 채웁니다.
+4. **항목별 답변** (`answer_parts`): 사용자 메시지 앞에 `[답할 항목] (1) … (2) …`를 넣고, 근거에 `(항목 n)`을 표시합니다. 근거가 없는 항목만 "설명서에서 확인되지 않습니다"로 쓰고, 모든 항목이 없을 때만 `[NO_ANSWER]`를 내게 하는 규칙도 붙입니다. parts가 1개인 질문의 프롬프트는 바뀌지 않습니다.
+5. (선택) **빠진 항목 재시도** (`retry_missing`): 일부 항목만 "확인되지 않습니다"면, 그 part 몫 부모를 다음 8개로 바꿔 답변을 1회 더 부릅니다. 남은 예산이 20초 미만이면 건너뜁니다.
+
+parts가 1개이거나, 분해 호출이 실패하거나, 리라이트와 임베딩이 20초를 넘기면 질문 전체 검색(지금 동작)으로 돌아갑니다. 모든 호출의 토큰은 `usage`에 더하고, 로그는 `record["compound"]`(배분·part별 순위·재시도)에 남습니다.
+
+| 키 | 값 | 뜻 |
+| --- | --- | --- |
+| `rewrite` | `{"mode": "decompose"}` | 분해 모드. compound를 켜려면 필요합니다. 이때 단일 질문은 리라이트를 끈 것과 같은 검색이 됩니다(expand 검색어 없음). |
+| `compound.min_parents_per_part` | 정수 ≥ 1 (측정 2) | LLM 입력에서 part마다 먼저 넣는 부모 수 |
+| `compound.min_pages_per_part` | 정수 ≥ 0 (측정 1) | 응답 evidence에서 part마다 먼저 넣는 쪽 수 |
+| `compound.llm_k_per_part` | 없음 또는 1~8 (측정 2) | 복합 질문의 LLM 입력 부모 수 = parts × 이 값(상한 8). 없으면 전역 `llm_evidence.k` |
+| `compound.answer_parts` | bool (측정 true) | 항목별 답변 프롬프트 |
+| `compound.retry_missing` | bool (기본 false) | 빠진 항목 재시도 |
+
+켜는 예: `{"rewrite": {"mode": "decompose"}, "compound": {"min_parents_per_part": 2, "min_pages_per_part": 1, "llm_k_per_part": 2, "answer_parts": true}}`. Step 6에서는 compound_eval 99.6(expand 97.4), 항목 답변률 0.995(0.965)였습니다. 하지만 정답 키 50 + portal31은 90.1(93.5)이고, 질문당 입력 토큰은 약 +41%입니다. 그래서 기본값으로 채택하지 않았습니다(`compound_summary.md`).
 
 ### 평가 하네스 `stage4_eval.py` (평가 전용)
 

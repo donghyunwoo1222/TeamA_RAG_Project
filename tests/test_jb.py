@@ -875,7 +875,8 @@ class NeighborTest(unittest.TestCase):
         self.assertEqual(d["abstain"]["threshold"], 0.0261)
         self.assertEqual(d["llm_evidence"], {"k": 3})                         # 11/25 token reduction (round2 r2_k3)
         self.assertEqual(d["evidence_order"], "cited_first")
-        self.assertIsNone(d["rewrite"])                                     # off since 11/25 (round2 r2_norewrite)
+        self.assertEqual(d["rewrite"], {"mode": "expand"})                  # compound Step 6 (compound_summary.md)
+        self.assertIsNone(d["compound"])                                    # compound Step 6: not adopted
         self.assertEqual(d["rerank"], {"model": "gpt-6-luna", "top_n": 20, "input": "child"})
         self.assertEqual(d["cache"], {"answer": False, "query_embedding": False})
         self.assertIs(jb.RERANK, d["rerank"])
@@ -912,7 +913,7 @@ class ModelCatalogTest(unittest.TestCase):
         from pipelines.jb import models
 
         catalog = models.load_catalog()
-        self.assertEqual(len(catalog), 26)
+        self.assertEqual(len(catalog), 29)   # 26 + brochure-only DCP-T236 / DCP-T436W / HL-L2400D (brochure Step 3)
         for code, attrs in catalog.items():
             self.assertEqual(attrs["fax"], code.startswith("MFC-"), code)
             self.assertEqual(attrs["family"], "inkjet" if "-T" in code else "laser", code)
@@ -1423,8 +1424,10 @@ class RewriteTest(unittest.TestCase):
     # ------------------------------------------------------------ config
 
     def test_default_off_and_config_check(self):
-        self.assertIsNone(jb.DEFAULTS["rewrite"])   # off since 11/25 (round2 r2_norewrite); multi before
+        # expand since 11/26 (compound Step 6, artifacts/compound_summary.md); off 11/25, multi before
+        self.assertEqual(jb.DEFAULTS["rewrite"], {"mode": "expand"})
         check = self.rw.check_config
+        self.assertEqual(check(jb.DEFAULTS["rewrite"]), [])
         self.assertEqual(check(None), [])
         self.assertEqual(check({"mode": "expand", "max_queries": 3}), [])
         self.assertEqual(check({"mode": "multi", "max_queries": 2}), [])
@@ -2673,6 +2676,554 @@ class CompoundRetryTest(unittest.TestCase):
         response, llm = self.answer([f"1. {self.MISSING}\n2. {self.MISSING}"])
         self.assertEqual(len(llm.calls), 1)
         self.assertTrue(response["abstained"])
+
+
+class BrochureSpecTableTest(unittest.TestCase):
+    """pipelines.jb.brochure: 가짜 줄 좌표로 사양표 복원 규칙 확인(PDF 없이)."""
+
+    @staticmethod
+    def L(text, x0, x1, y0, size=5.0):
+        from pipelines.jb.brochure import Line
+        return Line(text, x0, y0, x1, y0 + 10, size=size)
+
+    def two_col_page(self):
+        L = self.L
+        return [
+            L("MFC-X1", 180, 220, 100), L("DCP-Y1/DCP-Y2", 370, 430, 100),
+            L("기능", 20, 40, 112), L("인쇄", 190, 210, 112), L("복합", 390, 410, 112),
+            L("복사 기능", 20, 50, 123),
+            L("해상도", 20, 45, 134), L("최대 600 dpi", 280, 320, 134),
+            L("복사 속도 (A4/Letter)", 20, 70, 145), L("최대 20 cpm (A4/Letter)", 180, 220, 145),
+            L("―", 398, 402, 145),
+            L("메모리 전송/", 20, 50, 156), L("용지 부족 수신", 20, 55, 163),
+            L("약 2.5 초", 190, 210, 156), L("(ITU-T 테스트 차트)", 180, 220, 163),
+            L("-", 398, 402, 159.5),
+            L("인쇄 속도 (ESAT)(i)", 20, 70, 175),
+            L("최대 16 ipm(흑백)", 180, 220, 175), L("최대 9 ipm", 380, 420, 175),
+            L("ii", 420.5, 422, 176, size=2.9),
+            L("용지", 20, 35, 186), L("A4*", 290, 310, 186),
+            L("(i)", 18, 22, 220, size=3.0), L("ISO/IEC 24734 기준.", 25, 80, 219.5),
+            L("ii ISO7779 기준", 18, 60, 230),
+        ]
+
+    def build(self, lines):
+        from pipelines.jb.brochure import build_page
+        return build_page(lines, "BRO-TEST", 1)
+
+    def rows(self, page):
+        out = {}
+        for r in page["records"]:
+            out.setdefault(r["label"], {})["/".join(r["column_models"])] = r
+        return out
+
+    def test_column_assignment_and_multi_model_column(self):
+        page = self.build(self.two_col_page())
+        self.assertEqual(page["columns"], [["MFC-X1"], ["DCP-Y1", "DCP-Y2"]])
+        row = self.rows(page)["기능"]
+        self.assertEqual(row["MFC-X1"]["value"], "인쇄")
+        self.assertEqual(row["DCP-Y1/DCP-Y2"]["value"], "복합")
+        self.assertEqual(row["DCP-Y1/DCP-Y2"]["column_models"], ["DCP-Y1", "DCP-Y2"])
+        self.assertFalse(row["MFC-X1"]["shared"])
+
+    def test_shared_value_copied_to_spanned_columns(self):
+        row = self.rows(self.build(self.two_col_page()))["해상도"]
+        self.assertEqual({k: (r["value"], r["shared"]) for k, r in row.items()},
+                         {"MFC-X1": ("최대 600 dpi", True), "DCP-Y1/DCP-Y2": ("최대 600 dpi", True)})
+
+    def test_shared_span_prefers_covering_empty_neighbours(self):
+        L = self.L
+        head = [L("DCP-A1", 90, 110, 100), L("DCP-B1", 190, 210, 100), L("DCP-C1", 290, 310, 100)]
+        lines = head + [
+            L("공통", 20, 40, 112), L("모두", 190, 210, 112),           # 2열 중심, 이웃 비어 있음 → 1-3열
+            L("각각", 20, 40, 123), L("a", 98, 102, 123), L("b", 198, 202, 123), L("c", 298, 302, 123),
+            L("둘셋", 20, 40, 134), L("a", 98, 102, 134), L("bc", 240, 260, 134),
+        ]
+        page = self.build(lines)
+        rows = self.rows(page)
+        self.assertTrue(all(r["shared"] and r["value"] == "모두" for r in rows["공통"].values()))
+        self.assertEqual(len(rows["공통"]), 3)
+        self.assertEqual({k: r["value"] for k, r in rows["각각"].items()},
+                         {"DCP-A1": "a", "DCP-B1": "b", "DCP-C1": "c"})
+        self.assertFalse(any(r["shared"] for r in rows["각각"].values()))
+        self.assertEqual({k: (r["value"], r["shared"]) for k, r in rows["둘셋"].items()},
+                         {"DCP-A1": ("a", False), "DCP-B1": ("bc", True), "DCP-C1": ("bc", True)})
+        boundary = {b["label"]: b for b in page["review"]["boundary"]}
+        self.assertEqual(boundary["공통"]["chosen"], (0, 2))
+        self.assertIn((1, 1), boundary["공통"]["candidates"])
+
+    def test_dash_becomes_unsupported_and_raw_keeps_symbol(self):
+        rows = self.rows(self.build(self.two_col_page()))
+        for label, symbol in (("복사 속도 (A4/Letter)", "―"), ("메모리 전송/용지 부족 수신", "-")):
+            r = rows[label]["DCP-Y1/DCP-Y2"]
+            self.assertEqual((r["value"], r["raw"]), ("미지원", symbol))
+
+    def test_multi_line_label_and_value_merged(self):
+        page = self.build(self.two_col_page())
+        r = self.rows(page)["메모리 전송/용지 부족 수신"]["MFC-X1"]
+        self.assertEqual(r["value"], "약 2.5 초 (ITU-T 테스트 차트)")
+        self.assertEqual(r["raw"], "약 2.5 초\n(ITU-T 테스트 차트)")
+        merged = [m[2] for m in page["review"]["merged"]]
+        self.assertIn("메모리 전송/용지 부족 수신", merged)
+
+    def test_conditions_kept_and_section_titles(self):
+        rows = self.rows(self.build(self.two_col_page()))
+        r = rows["복사 속도 (A4/Letter)"]["MFC-X1"]
+        self.assertEqual(r["value"], "최대 20 cpm (A4/Letter)")
+        self.assertEqual(r["section"], "복사 기능")
+        self.assertEqual(rows["기능"]["MFC-X1"]["section"], "")
+        self.assertNotIn("복사 기능", rows)
+        self.assertIn("인쇄 속도 (ESAT)", rows)
+
+    def test_footnotes_attached_or_reported(self):
+        page = self.build(self.two_col_page())
+        rows = self.rows(page)["인쇄 속도 (ESAT)"]
+        self.assertEqual(rows["MFC-X1"]["value"], "최대 16 ipm(흑백) (i: ISO/IEC 24734 기준.)")
+        r = rows["DCP-Y1/DCP-Y2"]
+        self.assertEqual(r["value"], "최대 9 ipm (i: ISO/IEC 24734 기준.) (ii: ISO7779 기준)")
+        self.assertEqual(r["raw"], "최대 9 ipm(ii)")
+        self.assertEqual([(f["mark"], f["on"]) for f in r["footnotes"]], [("i", "label"), ("ii", "value")])
+        a4 = self.rows(page)["용지"]["MFC-X1"]
+        self.assertEqual(a4["value"], "A4*")
+        self.assertEqual(a4["footnotes"], [{"mark": "*", "text": None, "page": None, "on": "value"}])
+        self.assertEqual(page["review"]["missing"], [("용지", "A4*", "*")])
+
+    def test_footnote_from_other_page_and_join_rules(self):
+        from pipelines.jb.brochure import build_page, join_text
+        lines = [l for l in self.two_col_page() if l.y0 < 200]
+        page = build_page(lines, "BRO-TEST", 2, [(2, {}), (1, {"i": "다른 쪽 설명", "ii": "x"})])
+        r = self.rows(page)["인쇄 속도 (ESAT)"]["MFC-X1"]
+        self.assertEqual(r["value"], "최대 16 ipm(흑백) (i: 다른 쪽 설명)")
+        self.assertEqual(r["footnotes"][0]["page"], 1)
+        self.assertEqual(join_text("자동 문서 급", "지대"), "자동 문서 급지대")
+        self.assertEqual(join_text("최대 13.0초(흑백) 및", "25.0초(컬러)"), "최대 13.0초(흑백) 및 25.0초(컬러)")
+        self.assertEqual(join_text("Photo-", "L(89x127mm)"), "Photo-L(89x127mm)")
+
+
+class BrochureChunkTest(unittest.TestCase):
+    """pipelines.jb.brochure 청크(Step 2): 가짜 레코드·줄로 확인(PDF 없이)."""
+
+    @staticmethod
+    def rec(doc, page, section, label, cols, value, shared=False, notes=()):
+        return {"document_id": doc, "pdf_page": page, "section": section, "label": label,
+                "column_models": cols, "value": value, "raw": value, "shared": shared,
+                "footnotes": list(notes)}
+
+    def spec_records(self):
+        L, T = "BRO-LASER-L2805", "BRO-INKJET-T830"
+        note = {"mark": "iii", "text": "ISO/IEC 19752 기준", "page": 5, "on": "label"}
+        return [
+            self.rec(L, 5, "팩스 기능", "모뎀 속도", ["MFC-L2805DW"], "33,600 bps"),
+            self.rec(L, 5, "팩스 기능", "모뎀 속도", ["HL-L2400D"], "미지원"),
+            self.rec(L, 5, "팩스 기능", "전송 속도", ["MFC-L2805DW"],
+                     "약 2.5 초 (ITU-T 테스트 차트, 표준 해상도, JBIG)"),
+            self.rec(L, 5, "소모품", "토너 출력 매수", ["MFC-L2805DW"], "약 1,200 매 (iii: ISO/IEC 19752 기준)",
+                     True, [note]),
+            self.rec(L, 5, "소모품", "토너 출력 매수", ["HL-L2400D"], "약 1,200 매 (iii: ISO/IEC 19752 기준)",
+                     True, [note]),
+            self.rec(T, 7, "팩스 기능", "모뎀 속도", ["DCP-T830DW"], "미지원"),
+            self.rec(T, 7, "팩스 기능", "모뎀 속도", ["MFC-T930DW", "MFC-T935DW"], "33,600 bps"),
+            self.rec(T, 6, "일반", "메모리", ["DCP-T236"], "64 MB"),
+            self.rec(T, 6, "일반", "메모리", ["DCP-T730DW"], "128 MB"),
+        ]
+
+    def test_spec_children_parents_and_excluded_columns(self):
+        from pipelines.jb.brochure import build_spec_chunks
+        from pipelines.jb.chunk import CHUNK_FIELDS
+        children, parents, excluded = build_spec_chunks(self.spec_records())
+        ids = {c["chunk_id"]: c for c in children}
+        fax = ids["BRO-LASER-L2805#p5#fax#MFC-L2805DW"]
+        self.assertEqual(fax["text"], "[MFC-L2805DW 제품 브로슈어 사양표] 팩스 기능 — 모뎀 속도: 33,600 bps / "
+                         "전송 속도: 약 2.5 초 (ITU-T 테스트 차트, 표준 해상도, JBIG)")
+        self.assertEqual(fax["parent_chunk_id"], "BRO-LASER-L2805#p5#fax")
+        self.assertEqual(fax["applicable_models"], ["MFC-L2805DW"])
+        self.assertEqual(tuple(fax)[:len(CHUNK_FIELDS)], CHUNK_FIELDS)
+        t930 = ids["BRO-INKJET-T830#p7#fax#MFC-T930DW/MFC-T935DW"]
+        self.assertEqual(t930["applicable_models"], ["MFC-T930DW", "MFC-T935DW"])
+        self.assertIn("BRO-INKJET-T830#p7#fax#DCP-T830DW", ids)
+        # 대상이 아닌 열은 작은 청크·부모 모두에 없다
+        all_text = "\n".join(c["text"] for c in children + parents)
+        self.assertNotIn("HL-L2400D", all_text)
+        self.assertNotIn("DCP-T236", all_text)
+        self.assertNotIn("64 MB", all_text)
+        self.assertEqual(sorted((e["column_models"][0], e["reason"]) for e in excluded),
+                         [("DCP-T236", "대상이 아닌 모델 열"), ("HL-L2400D", "대상이 아닌 모델 열")])
+        # 부모 = 대상 열만 담은 Markdown 표, 머리말에 출처
+        p = {x["chunk_id"]: x for x in parents}["BRO-INKJET-T830#p7#fax"]
+        self.assertTrue(p["text"].startswith("[제품 브로슈어 사양표 · BRO-INKJET-T830 p.7] 팩스 기능"))
+        self.assertIn("| 항목 | DCP-T830DW | MFC-T930DW/MFC-T935DW |", p["text"])
+        self.assertIn("| 모뎀 속도 | 미지원 | 33,600 bps |", p["text"])
+        # 공통 값의 조건·각주 보존
+        sup = ids["BRO-LASER-L2805#p5#supplies#MFC-L2805DW"]
+        self.assertIn("약 1,200 매 (iii: ISO/IEC 19752 기준)", sup["text"])
+        self.assertEqual(sup["footnotes"][0]["mark"], "iii")
+        main = {x["chunk_id"]: x for x in parents}["BRO-INKJET-T830#p6#general"]
+        self.assertEqual(main["applicable_models"], ["DCP-T730DW"])
+        ids_all = [c["chunk_id"] for c in children + parents]
+        self.assertEqual(len(ids_all), len(set(ids_all)))
+
+    def test_promo_page_notes_sections_and_model_lists(self):
+        from pipelines.jb.brochure import PLine, build_promo_page
+        H = lambda t, x, y, s=12: PLine(t, x, y, x + 8 * len(t), y + 20, size=s, head=True)
+        B = lambda t, x, y, s=9: PLine(t, x, y, x + 6 * len(t), y + 20, size=s)
+        lines = [H("자원 절감에 최적화", 45, 100, 20),
+                 H("인쇄는 두 배로", 111, 150), B("자동 양면 인쇄*로 최대 50%까지 줄입니다.", 111, 168),
+                 B("* A4 전용", 45, 400, 6.5), B("02", 540, 40, 10)]
+        children, parent, excluded, review = build_promo_page("BRO-LASER-L2805", 2, lines, [])
+        self.assertEqual(len(children), 1)
+        c = children[0]
+        self.assertEqual(c["title"], "자원 절감에 최적화 > 인쇄는 두 배로")
+        self.assertIn("자동 양면 인쇄*로 최대 50%까지", c["text"])
+        self.assertTrue(c["text"].endswith("\n* A4 전용"))
+        self.assertEqual(c["applicable_models"], ["MFC-L2805DW"])
+        self.assertEqual(parent["chunk_id"], "BRO-LASER-L2805#p2")
+        self.assertEqual(c["parent_chunk_id"], parent["chunk_id"])
+        # 모델별 특징 목록: 대상 모델만 청크, 나머지는 제외. # 설명은 문서 다른 쪽 각주에서 찾음
+        lines = [H("DCP-T236", 72, 667, 14), B("150매 표준 용지함", 43, 690, 11),
+                 H("DCP-T730DW", 257, 667, 14), B("150매 표준 용지함", 235, 690, 11),
+                 H("잉크 세트 제공", 43, 100, 15), B("흑백 7,500매#까지 인쇄", 43, 118, 8)]
+        children, parent, excluded, review = build_promo_page(
+            "BRO-INKJET-T830", 4, lines, [(6, {"#": "모델에 따라 제공 잉크 수량이 다릅니다."})])
+        ids = {c["chunk_id"]: c for c in children}
+        self.assertEqual(ids["BRO-INKJET-T830#p4#models#DCP-T730DW"]["applicable_models"], ["DCP-T730DW"])
+        self.assertNotIn("DCP-T236", parent["text"])
+        self.assertEqual([(e["column_models"], e["reason"]) for e in excluded],
+                         [(["DCP-T236"], "대상이 아닌 모델 특징 목록")])
+        ink = ids["BRO-INKJET-T830#p4#b1"]
+        self.assertEqual(ink["applicable_models"], ["DCP-T730DW"])  # 그 쪽에 나온 대상 모델
+        self.assertIn("# 모델에 따라 제공 잉크 수량이 다릅니다.", ink["text"])
+        self.assertEqual(ink["footnotes"][0]["page"], 6)
+
+    def test_cover_tags_all_targets_and_plus_after_paper_size(self):
+        from pipelines.jb.brochure import PLine, build_promo_page
+        H = lambda t, x, y, s=15: PLine(t, x, y, x + 8 * len(t), y + 20, size=s, head=True)
+        B = lambda t, x, y, s=8: PLine(t, x, y, x + 6 * len(t), y + 20, size=s)
+        notes = [(6, {"#": "모델에 따라 제공 잉크 수량이 다릅니다.", "+": "일부 모델만 해당"})]
+        # 표지: 그림 아래 모델명(DCP-T730DW)이 있어도 대상 3종 모두로 태그
+        cover = [H("대용량 작업도 확실하게 인쇄", 176, 72, 42), B("흑백 7,500매#", 410, 704, 18),
+                 B("DCP-T730DW", 182, 483, 9)]
+        children, parent, _, review = build_promo_page("BRO-INKJET-T830", 1, cover, notes)
+        self.assertEqual(children[0]["applicable_models"], ["DCP-T730DW", "DCP-T830DW", "MFC-T930DW"])
+        self.assertIn("# 모델에 따라 제공 잉크 수량이 다릅니다.", children[0]["text"])
+        # A5+, A6+의 +는 각주 표시
+        page = [H("다양한 크기의 출력물", 330, 43), B("A4, A5+, A6+, LTR, 포토 크기로 구현", 329, 70)]
+        children, _, _, review = build_promo_page("BRO-INKJET-T830", 5, page, notes)
+        self.assertTrue(children[0]["text"].endswith("\n+ 일부 모델만 해당"))
+        self.assertEqual([f["mark"] for f in children[0]["footnotes"]], ["+"])
+        self.assertFalse(any("불확실" in r for r in review))
+
+    def test_other_page_contact_and_exclusions(self):
+        from pipelines.jb.brochure import build_other_page
+        blocks = ["브라더인터내셔널코리아(주) 서울특별시 강남구 Tel: 02-572-4350 브라더 고객센터: 1577-3340",
+                  "가정용부터 비즈니스용까지 다양한 템플릿을 무료로 다운로드 받아보세요.",
+                  "이 자료에 언급된 Microsoft 제품은 Microsoft Corporation의 등록 상표입니다.",
+                  "브라더는 정품 브라더 소모품 사용을 권장합니다. 서비스 비용이 청구될 수 있습니다.",
+                  "2020년 2월, UN 글로벌 콤팩트 가입", "시"]
+        children, parent, excluded, review = build_other_page("BRO-INKJET-T830", 8, blocks)
+        self.assertEqual([c["chunk_id"] for c in children], ["BRO-INKJET-T830#p8#contact"])
+        self.assertIn("1577-3340", children[0]["text"])
+        self.assertEqual(children[0]["applicable_models"], ["DCP-T730DW", "DCP-T830DW", "MFC-T930DW"])
+        self.assertEqual([e["reason"] for e in excluded],
+                         ["템플릿 안내", "상표", "면책", "환경 활동 소개", "조각"])
+        self.assertNotIn("상표", parent["text"])
+
+
+class BrochureRegistrationTest(unittest.TestCase):
+    """Brochure Step 3: document labels, announced hashes, brochure-only models out of scope."""
+
+    def test_labels_and_hashes_registered(self):
+        from pipelines.jb import brochure
+
+        self.assertEqual(jb.MANUAL_LABELS["BRO-LASER-L2805"], "레이저 제품 브로슈어")
+        self.assertEqual(jb.MANUAL_LABELS["BRO-INKJET-T830"], "잉크젯 제품 브로슈어")
+        self.assertEqual(jb.BROCHURES, {doc: spec["sha256"] for doc, spec in brochure.DOCS.items()})
+
+    def test_check_pdfs_stops_on_brochure_hash(self):
+        known = {**jb.MANUALS, **jb.QSGS, **jb.BROCHURES}
+
+        def digest(path, bad=None):
+            stem = jb.Path(path).stem
+            return "0" * 64 if stem == bad else known[stem]
+
+        with patch.object(jb, "sha256_file", side_effect=digest):
+            jb.check_pdfs(jb.DATA_DIR)                       # all announced values -> passes
+        for doc in jb.BROCHURES:
+            with self.subTest(doc=doc), \
+                    patch.object(jb, "sha256_file", side_effect=lambda p, d=doc: digest(p, d)):
+                with self.assertRaisesRegex(ValueError, f"{doc}.pdf: SHA-256 differs"):
+                    jb.check_pdfs(jb.DATA_DIR)
+
+    @unittest.skipUnless((jb.DATA_DIR / "BRO-LASER-L2805.pdf").is_file()
+                         and (jb.DATA_DIR / "BRO-INKJET-T830.pdf").is_file(), "brochure PDFs not present")
+    def test_brochure_pdfs_match_announced_hash(self):
+        for doc, digest in jb.BROCHURES.items():
+            self.assertEqual(jb.sha256_file(jb.DATA_DIR / f"{doc}.pdf"), digest)
+
+    def test_catalog_brochure_models(self):
+        from pipelines.jb import models
+
+        catalog = models.load_catalog()
+        for code, doc, family in (("DCP-T236", "BRO-INKJET-T830", "inkjet"), ("DCP-T436W", "BRO-INKJET-T830", "inkjet"),
+                                  ("HL-L2400D", "BRO-LASER-L2805", "laser")):
+            with self.subTest(code=code):
+                attrs = catalog[code]
+                self.assertEqual((attrs["family"], attrs["in_scope"], attrs["manual"], attrs["brochure"]),
+                                 (family, False, None, doc))
+        # in-scope models unchanged: still the 10 manual targets, no brochure key
+        self.assertEqual(len(models.targets()), 10)
+        self.assertTrue(all("brochure" not in catalog[c] and catalog[c]["manual"] for c in models.targets()))
+        self.assertFalse(catalog["DCP-T536DW"]["in_scope"])
+        self.assertFalse(catalog["MFC-T935DW"]["in_scope"])
+        with self.assertRaises(models.CatalogError):
+            models.check_catalog({"DCP-T236": {**catalog["DCP-T236"], "brochure": "MAN-INKJET-CVT830"}})
+
+    def test_brochure_only_models_abstain_out_of_scope(self):
+        from pipelines.jb import retrieve
+
+        cases = [
+            ("DCP-T236 메모리 용량은?", set(), {"DCP-T236"}, "out_of_scope"),
+            ("DCP-T436W 무선 지원 여부", set(), {"DCP-T436W"}, "out_of_scope"),
+            ("HL-L2400D 토너 출력 매수", set(), {"HL-L2400D"}, "out_of_scope"),
+            ("브로슈어에서 HL-L2400D와 MFC-L2805DW 인쇄 속도", {"MFC-L2805DW"}, {"HL-L2400D"}, None),
+        ]
+        for question, targets, others, reason in cases:
+            with self.subTest(question=question):
+                t, o = retrieve.question_models(question)
+                result = {"targets": t, "others": o, "unknown": retrieve.question_unknown_models(question),
+                          "ranked": [(0, 1.0)], "signal": {jb.ABSTAIN_SIGNAL: 1.0}}
+                self.assertEqual((t, o, jb.abstain_reason(result)), (targets, others, reason))
+
+    def test_out_of_scope_answer_never_searches(self):
+        index = FakeIndex([parent("P0", 10, "제목")])
+        index.meta = {"index_run_id": "run-a", "config": {"hybrid": {}, "embedding": {"model": "m"}}}
+        index.retriever = "hybrid"
+        with patch.object(jb, "current_index", return_value=index), \
+                patch.object(jb, "embed_question", side_effect=AssertionError("no search expected")):
+            result = jb.run_search("HL-L2400D 토너 출력 매수는?")
+        self.assertEqual(result["ranked"], [])
+        self.assertEqual(jb.abstain_reason(result), "out_of_scope")
+
+
+class DocHintTest(unittest.TestCase):
+    """DEFAULTS["doc_hint"]: question naming a source moves that source's candidates up (fake index)."""
+
+    DOCS = ["MAN-INKJET-CVT830", "QSG-INKJET-CVT830", "BRO-INKJET-T830", "MAN-INKJET-CVT830", "BRO-INKJET-T830"]
+    RANKED = [(0, 0.033), (1, 0.032), (3, 0.031), (2, 0.030), (4, 0.016)]
+
+    def index(self):
+        import types
+
+        chunks = [{"chunk_id": f"c{i}", "document_id": doc, "parent_chunk_id": f"P{i}", "title": "t",
+                   "section_path": ["s"], "pdf_page_start": 1 + i, "pdf_page_end": 1 + i,
+                   "applicable_models": ["DCP-T730DW"]} for i, doc in enumerate(self.DOCS)]
+        index = types.SimpleNamespace(
+            chunks=chunks, parents={c["parent_chunk_id"]: {**c, "chunk_id": c["parent_chunk_id"], "text": "본문"}
+                                    for c in chunks},
+            retriever="hybrid", hybrid=types.SimpleNamespace(k_rrf=60), multi_model="union",
+            meta={"index_run_id": "run-a", "chunks_sha256": "sha-a",
+                  "config": {"hybrid": {}, "embedding": {"model": "m", "key": "openai"}}})
+        index.bm25 = type("B", (), {"search": staticmethod(lambda *a, **k: list(self.RANKED))})()
+        return index
+
+    def run_search(self, question, config, embed_ok=True):
+        import numpy as np
+
+        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail):
+            self.assertEqual(targets, {"DCP-T730DW"})             # model filter untouched by the hint
+            ranked = list(self.RANKED)
+            detail.update({"stages": {"bm25": ranked, "vector": ranked, "hybrid": ranked}, "timings": {},
+                           "components": {}})
+            return ranked
+
+        embedded = (np.array([1.0]), 0.01, None) if embed_ok else (None, 0.01, "APIError")
+        with patch.dict(jb.DEFAULTS, {"doc_hint": config, "rerank": None, "rewrite": None, "compound": None}), \
+                patch.object(jb, "current_index", return_value=self.index()), \
+                patch.object(jb, "embed_question", return_value=embedded), \
+                patch("pipelines.jb.retrieve.search_question", search_question):
+            return jb.run_search(question)
+
+    def order(self, result):
+        return [f"c{i}" for i, _ in result["ranked"]]
+
+    def test_default_off(self):
+        self.assertIsNone(jb.DEFAULTS["doc_hint"])
+        self.assertEqual(jb.check_doc_hint(None), [])
+        self.assertEqual(jb.check_doc_hint({"brochure": True}), [])
+        self.assertTrue(jb.check_doc_hint({"brochure": "yes"}))
+        self.assertTrue(jb.check_doc_hint({"manual": True}))
+        result = self.run_search("브로슈어 기준 DCP-T730DW 인쇄 속도", None)
+        self.assertEqual(result["ranked"], self.RANKED)
+        self.assertNotIn("doc_hint", result["record"])
+
+    def test_brochure_words_move_brochure_up(self):
+        for word in ("브로슈어", "브로셔", "카탈로그", "제품 소개서"):
+            with self.subTest(word=word):
+                result = self.run_search(f"{word} 기준 DCP-T730DW 인쇄 속도", {"brochure": True})
+                # c2 0.030 + 1/61 -> first; c4 0.016 + 1/61 = 0.0324 passes c1 / c3 but not c0 0.033
+                self.assertEqual(self.order(result), ["c2", "c0", "c4", "c1", "c3"])
+                self.assertAlmostEqual(result["ranked"][0][1], 0.030 + jb.DOC_HINT_BONUS)
+                self.assertEqual(result["signal"]["rrf_top1"], 0.033)   # abstain signal before the bonus
+                log = result["record"]["doc_hint"]
+                self.assertEqual((log["applied"], log["sources"], log["documents"]),
+                                 (True, ["brochure"], ["BRO-INKJET-T830"]))
+                self.assertEqual(log["moved"], ["c2", "c4"])
+                self.assertEqual(result["record"]["stages"]["before_doc_hint"][0]["chunk_id"], "c0")
+
+    def test_manual_words_move_manual_up(self):
+        for word in ("설명서", "사용자 가이드", "매뉴얼"):
+            with self.subTest(word=word):
+                result = self.run_search(f"{word}에 나온 DCP-T730DW 인쇄 속도", {"brochure": True})
+                self.assertEqual(self.order(result), ["c0", "c3", "c1", "c2", "c4"])
+                log = result["record"]["doc_hint"]
+                self.assertEqual((log["applied"], log["sources"], log["documents"]),
+                                 (True, ["manual"], ["MAN-INKJET-CVT830"]))
+
+    def test_no_hint_words_or_fallback_keep_order(self):
+        result = self.run_search("DCP-T730DW 인쇄 속도", {"brochure": True})
+        self.assertEqual(result["ranked"], self.RANKED)
+        self.assertEqual((result["record"]["doc_hint"]["applied"], result["record"]["doc_hint"]["reason"]),
+                         (False, "no_hint_words"))
+        result = self.run_search("브로슈어 DCP-T730DW 인쇄 속도", {"brochure": True}, embed_ok=False)
+        self.assertEqual(result["ranked"], self.RANKED)
+        self.assertEqual(result["record"]["doc_hint"]["reason"], "embedding_fallback")
+
+    def test_no_candidate_of_named_source(self):
+        record = {"stages": {}}
+        chunks = [{"chunk_id": "c0", "document_id": "MAN-INKJET-CVT830"}]
+        self.assertEqual(jb.apply_doc_hint("브로슈어 사양", [(0, 0.03)], chunks, {"brochure": True}, record),
+                         [(0, 0.03)])
+        self.assertEqual(record["doc_hint"]["reason"], "no_candidates_of_source")
+
+
+class BrochureMergedChunkingTests(unittest.TestCase):
+    """Brochure Step 4: chunking "Dp_qsg_bro" = Dp_qsg files + brochure chunk files (bytes unchanged)."""
+
+    def test_chunkings_and_defaults(self):
+        self.assertEqual(jb.DEFAULTS["chunking"], "Dp_qsg")
+        self.assertEqual((jb.CHUNKS_FILE, jb.PARENTS_FILE), jb.CHUNKINGS["Dp_qsg"])
+        self.assertEqual([p.name for p in jb.chunking_files("Dp_qsg_bro")],
+                         ["chunks_Dp_qsg_bro.jsonl", "chunks_B_qsg_bro.jsonl"])
+        with self.assertRaises(ValueError):
+            jb.chunking_files("nope")
+        jb.check_defaults()
+
+    def test_check_defaults_accepts_bro_and_rejects_unknown(self):
+        files = jb.CHUNKINGS["Dp_qsg_bro"]
+        with patch.object(jb, "CHUNKING", "Dp_qsg_bro"), patch.object(jb, "CHUNKS_FILE", files[0]), \
+                patch.object(jb, "PARENTS_FILE", files[1]):
+            jb.check_defaults()
+        with patch.object(jb, "CHUNKING", "Dp_qsg_bro"):  # files still the Dp_qsg pair
+            with self.assertRaisesRegex(ValueError, "Dp_qsg_bro"):
+                jb.check_defaults()
+        with patch.object(jb, "CHUNKING", "Dx"):
+            with self.assertRaisesRegex(ValueError, "not in"):
+                jb.check_defaults()
+
+    def test_index_files_follow_index_chunking(self):
+        index = FakeIndex([])
+        self.assertEqual(jb.index_files(index), (jb.CHUNKS_FILE, jb.PARENTS_FILE))
+        index.meta = {"config": {"chunking": "Dp_qsg_bro"}}
+        self.assertEqual(jb.index_files(index), jb.CHUNKINGS["Dp_qsg_bro"])
+        index.meta = {"config": {"chunking": "unknown"}}
+        self.assertEqual(jb.index_files(index), (jb.CHUNKS_FILE, jb.PARENTS_FILE))
+
+    def test_merge_files_copies_bytes_and_rejects_duplicates(self):
+        import tempfile
+        from pathlib import Path
+
+        from pipelines.jb import brochure
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            base = b'{"chunk_id": "a",  "text": "x"}\n{"chunk_id": "b"}\n'  # odd spacing must survive
+            extra = '{"chunk_id": "BRO-1", "text": "브로슈어"}\n'.encode("utf-8")
+            (tmp / "base.jsonl").write_bytes(base)
+            (tmp / "extra.jsonl").write_bytes(extra)
+            counts = brochure.merge_files(tmp / "base.jsonl", tmp / "extra.jsonl", tmp / "out.jsonl")
+            self.assertEqual(counts, (2, 1))
+            self.assertEqual((tmp / "out.jsonl").read_bytes(), base + extra)
+            (tmp / "dup.jsonl").write_bytes(b'{"chunk_id": "a"}\n')
+            with self.assertRaisesRegex(brochure.BrochureError, "duplicate"):
+                brochure.merge_files(tmp / "base.jsonl", tmp / "dup.jsonl", tmp / "out2.jsonl")
+            self.assertFalse((tmp / "out2.jsonl").exists())
+            (tmp / "nonl.jsonl").write_bytes(b'{"chunk_id": "c"}')
+            with self.assertRaisesRegex(brochure.BrochureError, "newline"):
+                brochure.merge_files(tmp / "base.jsonl", tmp / "nonl.jsonl", tmp / "out3.jsonl")
+
+    def test_merged_artifacts_are_base_plus_brochure(self):
+        from pipelines.jb import brochure
+
+        for name, (base, extra) in brochure.MERGED.items():
+            merged = brochure.OUT_DIR / name
+            if not merged.is_file():
+                self.skipTest(f"{name} not generated (python -m pipelines.jb.brochure --merge-only)")
+            self.assertEqual(merged.read_bytes(), base.read_bytes() + (brochure.OUT_DIR / extra).read_bytes())
+
+    def test_load_or_build_reuses_base_cache_and_embeds_only_new(self):
+        import tempfile
+        from pathlib import Path
+
+        import numpy as np
+
+        from pipelines.jb import embed as emb
+
+        class Embedder:
+            name, dim, usd_per_1m, input_format = "fake", 2, 0.02, None
+
+            def __init__(self):
+                self.calls, self.last_tokens = [], 0
+
+            def embed_documents(self, texts):
+                self.calls.append(list(texts))
+                self.last_tokens = 10 * len(texts)
+                return np.array([[float(len(t)), 1.0] for t in texts], dtype=np.float32)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            base_chunks = [{"chunk_id": "a", "embed_text": "aa"}, {"chunk_id": "b", "embed_text": "bb"}]
+            base_path = tmp / "base.jsonl"
+            base_path.write_text("".join(json.dumps(c) + "\n" for c in base_chunks), encoding="utf-8")
+            embedder = Embedder()
+            base_matrix, _meta, built = emb.load_or_build(embedder, base_chunks, base_path, "Dp_qsg", cache_dir=tmp)
+            self.assertTrue(built)
+            # b's text changed -> re-embedded; c is new; a is copied from the base cache
+            chunks = [{"chunk_id": "a", "embed_text": "aa"}, {"chunk_id": "b", "embed_text": "bbb"},
+                      {"chunk_id": "c", "embed_text": "c"}]
+            path = tmp / "merged.jsonl"
+            path.write_text("".join(json.dumps(c) + "\n" for c in chunks), encoding="utf-8")
+            reuse = {"chunking": "Dp_qsg", "chunks_path": base_path, "chunks": base_chunks}
+            matrix, meta, built = emb.load_or_build(embedder, chunks, path, "Dp_qsg_bro", cache_dir=tmp, reuse=reuse)
+            self.assertTrue(built)
+            self.assertEqual(embedder.calls[-1], ["bbb", "c"])
+            self.assertEqual(meta["reused"], {"from": "Dp_qsg", "count": 1, "embedded": 2})
+            self.assertEqual(meta["tokens"], 20)
+            np.testing.assert_array_equal(matrix[0], base_matrix[0])
+            self.assertEqual(matrix[1].tolist(), [3.0, 1.0])
+            # second call: own cache hit, nothing embedded
+            _m, _meta, built = emb.load_or_build(embedder, chunks, path, "Dp_qsg_bro", cache_dir=tmp, reuse=reuse)
+            self.assertFalse(built)
+            self.assertEqual(len(embedder.calls), 2)
+            # base cache stale (base file changed) -> no reuse, everything embedded
+            base_path.write_text(base_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+            for p in emb.cache_paths("fake", "Dp_qsg_bro", tmp):
+                p.unlink()
+            _m, meta, _b = emb.load_or_build(embedder, chunks, path, "Dp_qsg_bro", cache_dir=tmp, reuse=reuse)
+            self.assertNotIn("reused", meta)
+            self.assertEqual(embedder.calls[-1], ["aa", "bbb", "c"])
+
+    def test_chunk_view_reads_chosen_chunking(self):
+        from pipelines.jb import chunk_view
+
+        files = jb.CHUNKINGS["Dp_qsg_bro"]
+        if not all(p.is_file() for p in files):
+            self.skipTest("Dp_qsg_bro files not generated")
+        import io
+        from contextlib import redirect_stdout
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            chunk_view.main(["--chunking", "Dp_qsg_bro", "--stats"])
+        self.assertIn("chunks_Dp_qsg_bro.jsonl", out.getvalue())
+        self.assertIn("BRO-INKJET-T830", out.getvalue())
 
 
 if __name__ == "__main__":
