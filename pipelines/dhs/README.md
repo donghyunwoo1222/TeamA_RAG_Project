@@ -44,6 +44,10 @@ DH_RULE_FIRST=on
 DH_LEAN_PROMPT=on
 ```
 
+## 예약 설정 키
+
+`DH_EVIDENCE_DEDUP`, `DH_EVIDENCE_RERANK`, `DH_INDEX_VERSION`(`v2`/`v3`), `DH_EMBED_CACHE`는 [작업 분할 문서](../../docs/2026-11-26-dhs-retrieval-token-workstreams.md)의 작업 B·C·E·A2가 구현할 키입니다. 지금은 값 검증만 하고 동작에 영향이 없습니다.
+
 ## 설정 확인과 LLM 호출 로그
 
 `--build`, `--question`, `--eval`, `--serve` 모두 시작할 때 모든 `DH_*` 값을 검증하고, 적용된 값과 출처(`.env` 또는 `shell`)를 stderr에 한 줄로 출력합니다. 허용되지 않은 값이 있으면 질문을 처리하기 전에 종료합니다. `OPENAI_API_KEY`는 `set`/`missing`으로만 표시합니다.
