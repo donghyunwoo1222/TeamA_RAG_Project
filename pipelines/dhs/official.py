@@ -128,6 +128,11 @@ PREMISE_QUESTION = re.compile(
     r"충분|해야\s*하(?:나요|는가|나|죠|ㄹ까)|바꿔야|판단해도|맞는가|맞나요|같은가|같나요|동일하게|묶어도"
     r"|바로\s*(?:써도|사용해도|쓸\s*수|사용할\s*수)|그대로\s*(?:넣어도|써도|계산)"
 )
+# G1 only: other explicit negatives a manual sentence can state ("보증 대상에 포함되지 않습니다").
+PAGE_NEGATIVE = re.compile(r"포함되지\s*않|해당(?:하|되)지\s*않|(?:하|되)지\s*마(?:십시오|세요)")
+# v2: an answer that leads with "cannot be confirmed" is an abstention.
+UNCONFIRMED_LEAD = re.compile(r"^\W*(?:원문에서\s*|제공된\s*(?:자료|원문)에서\s*|설명서에서\s*)?"
+                              r"(?:확인할\s*수\s*없|확인되지\s*않|명시되어\s*있지\s*않|나와\s*있지\s*않)")
 VALUE = re.compile(r"\d+(?:[.,]\d+)*")
 WORD = re.compile(r"[가-힣A-Za-z]{2,}")
 SENTENCE_BREAK = re.compile(r"(?<=[.!?。])\s+|\n")
@@ -160,7 +165,8 @@ def grounded_negative(question, answer, limitation, citations, context, parent=N
     answer_words = set(WORD.findall(plain))
     for text in pages:
         for sentence in SENTENCE_BREAK.split(text):
-            if EXPLICIT_LIMIT.search(sentence) and len(answer_words & set(WORD.findall(sentence))) >= 2:
+            explicit = EXPLICIT_LIMIT.search(sentence) or PAGE_NEGATIVE.search(sentence)
+            if explicit and len(answer_words & set(WORD.findall(sentence))) >= 2:
                 return True
     in_pages = set().union(*(numbers(text) for text in pages))
     claimed = numbers(plain)
@@ -543,6 +549,9 @@ def validate_answer(output, question, context, draft, grounding, *, explicit_mod
     else:
         citations = resolve_grounded_citations(output, grounding)
     abstained = output["abstained"] or not answer or not citations or any(key not in context for key in citations)
+    if not abstained and answer_policy() == "v2" and UNCONFIRMED_LEAD.search(re.sub(r"[*_`]", "", answer)):
+        abstained = True
+        record_evaluation_event("unconfirmed_answer")
     if not output["abstained"]:
         if not answer:
             record_evaluation_event("empty_answer")
