@@ -19,7 +19,8 @@ answer(question); responses follow the Team Agent API (docs/project-plan.md sect
                 DEFAULTS["rerank"] re-orders the top Hybrid parents with gpt-6-luna (search C′, rerank.py,
                 log "rerank"); DEFAULTS["compound"] with the decompose rewrite searches each sub-question
                 on its own and shares the LLM / response evidence slots between them (compound_search,
-                log "compound")
+                log "compound"); its "retry_missing" re-asks once with deeper parents for an item the answer
+                left as "확인되지 않습니다" (compound_retry, log "compound.retry")
 """
 
 import contextvars
@@ -183,10 +184,19 @@ DEFAULTS = {
     # turn; cited_first keeps the citation order but still gives every part its minimum pages. Score
     # abstention only when every part's top-1 is below the threshold. retrieved_chunk_ids: the parts' top
     # chunks in turn. One part (or a failed decompose call) -> unchanged whole-question search. Read at call
-    # time; logged as record["compound"].
+    # time; logged as record["compound"]. Optional keys: "answer_parts" (Step 4), "llm_k_per_part",
+    # "retry_missing" (Step 5, False = off; see RETRY_EXTRA_PARENTS below, artifacts/compound_retry.md).
     "compound": None,
 }
-COMPOUND_KEYS = ("min_parents_per_part", "min_pages_per_part", "answer_parts", "llm_k_per_part")
+COMPOUND_KEYS = ("min_parents_per_part", "min_pages_per_part", "answer_parts", "llm_k_per_part", "retry_missing")
+# "retry_missing" (compound Step 5, optional, default False = off): when the compound answer leaves some (not all)
+# items as "설명서에서 확인되지 않습니다" (missing_items), each missing part's own LLM parents are replaced by the
+# next RETRY_EXTRA_PARENTS parents of that part's ranking and the answer LLM is called once more; the second
+# answer is used only when it fills a missing item without losing another. Skipped when less than
+# RETRY_MIN_LEFT_S of the question budget is left. Both calls' tokens go to usage. Log: record["compound"]["retry"].
+# Measurement: artifacts/compound_retry.md.
+RETRY_EXTRA_PARENTS = 8
+RETRY_MIN_LEFT_S = 20.0
 # "llm_k_per_part" (optional, default None = LLM_EVIDENCE_K): parents sent to the answer LLM for a compound
 # question = number of parts x llm_k_per_part (2 parts -> 4, 3 parts -> 6 with 2), capped at MAX_COMPOUND_LLM_K.
 # Single-part questions keep LLM_EVIDENCE_K. Offline what-if: artifacts/compound_k_sim.py (k = 2 x parts kept
@@ -320,8 +330,9 @@ def check_compound(config):
         value = config.get(key)
         if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= EVIDENCE_K + 3:
             problems.append(f"compound.{key} {value!r} must be an int in {low}..{EVIDENCE_K + 3}")
-    if not isinstance(config.get("answer_parts", False), bool):
-        problems.append(f"compound.answer_parts {config['answer_parts']!r} must be a bool")
+    for key in ("answer_parts", "retry_missing"):
+        if not isinstance(config.get(key, False), bool):
+            problems.append(f"compound.{key} {config[key]!r} must be a bool")
     per_part = config.get("llm_k_per_part")
     if per_part is not None and (not isinstance(per_part, int) or isinstance(per_part, bool)
                                  or not 1 <= per_part <= MAX_COMPOUND_LLM_K):
@@ -1627,6 +1638,140 @@ def is_refusal(text, question=None, alternative=None):
     return alternative and _alternative_refusal(sentences, question)
 
 
+# ---------------------------------------------------------------- missing compound items (compound Step 5)
+# Item marker at a line start: "1." / "1)" / "(1)" / "항목 1", optionally after a bullet, ">" or "**".
+ITEM_MARKER = re.compile(r"^[ \t>]*(?:[-*•][ \t]+)?(?:\*\*)?[ \t]*(?:\((\d)\)|(\d)[.)](?!\d)|항목[ \t]*(\d))", re.M)
+TOP_BULLET = re.compile(r"^ ?[-*•][ \t]+", re.M)      # top-level bullet (nested ones are indented 2+ spaces)
+PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\n")
+
+
+def answer_sentences(text):
+    """Sentences of an answer as is_refusal() splits them (markup removed)."""
+    return [s.strip() for s in SENTENCE_BREAK.split(MARKUP.sub("", text or "")) if s.strip(" .")]
+
+
+def answer_items(text, n_parts):
+    """(segments, rule): the answer cut into one segment per item, or (None, "undetermined"). Rules, first match:
+    "number"    line-start item markers ("1." / "(1)" / "항목 1", see ITEM_MARKER) numbered exactly 1..n_parts
+                in order -> item n = from marker n to the next marker (a lead-in before marker 1 is dropped)
+    "bullet"    exactly n_parts top-level bullets -> one item per bullet, in order (lead-in dropped)
+    "paragraph" exactly n_parts blank-line separated paragraphs, in order
+    "sentence"  exactly n_parts sentences (answer_sentences), in order
+    One part (n_parts < 2) -> (None, "single")."""
+    text = (text or "").strip()
+    if n_parts < 2:
+        return None, "single"
+    if not text:
+        return None, "undetermined"
+    marks = [(m.start(), int(next(g for g in m.groups() if g))) for m in ITEM_MARKER.finditer(text)]
+    if [k for _pos, k in marks] == list(range(1, n_parts + 1)):
+        bounds = [pos for pos, _k in marks] + [len(text)]
+        return [text[bounds[i]:bounds[i + 1]].strip() for i in range(n_parts)], "number"
+    bullets = [m.start() for m in TOP_BULLET.finditer(text)]
+    if len(bullets) == n_parts:
+        bounds = bullets + [len(text)]
+        return [text[bounds[i]:bounds[i + 1]].strip() for i in range(n_parts)], "bullet"
+    paragraphs = [p.strip() for p in PARAGRAPH_BREAK.split(text) if p.strip()]
+    if len(paragraphs) == n_parts:
+        return paragraphs, "paragraph"
+    sentences = answer_sentences(text)
+    if len(sentences) == n_parts:
+        return sentences, "sentence"
+    return None, "undetermined"
+
+
+def missing_items(text, n_parts):
+    """(missing 1-based item numbers or None when undetermined, rule). An item is missing when every sentence
+    of its segment (answer_items) is a refusal sentence (REFUSAL_PHRASE, e.g. "설명서에서 확인되지
+    않습니다"); a partial item ("A는 X입니다. B는 확인되지 않습니다.") is not missing."""
+    segments, rule = answer_items(text, n_parts)
+    if segments is None:
+        return None, rule
+    return [n for n, segment in enumerate(segments, 1) if is_refusal(segment, alternative=False)], rule
+
+
+def retry_evidence(base, part_ranked, owners, missing, chunks, parents, extra=RETRY_EXTRA_PARENTS):
+    """(LLM evidence for the retry, removed parent ids, added items, owners with the added parents).
+    base: the first call's LLM parents (before attach_neighbors). A parent that only missing parts own is
+    removed (shared parents stay); then for each missing part (in order) its next `extra` parents (part
+    ranking, distinct parents, none already in `base` or added) are appended, tagged with that part."""
+    from pipelines.jb import retrieve as rt
+
+    missing_set = set(missing)
+    removed = [e["parent_chunk_id"] for e in base
+               if owners.get(e["parent_chunk_id"]) and set(owners[e["parent_chunk_id"]]) <= missing_set]
+    kept = [e for e in base if e["parent_chunk_id"] not in set(removed)]
+    present = {e["parent_chunk_id"] for e in base}
+    new_owners = {pid: list(parts) for pid, parts in owners.items()}
+    added = []
+    for p in missing:
+        candidates, _ids = rt.to_evidence(part_ranked[p - 1], chunks, parents, SEARCH_K, 0)
+        fresh = [c for c in candidates if c["parent_chunk_id"] not in present][:extra]
+        for c in fresh:
+            present.add(c["parent_chunk_id"])
+            new_owners[c["parent_chunk_id"]] = [p]
+            added.append({**c, "retry_part": p})
+    added = with_pages(added, chunks, parents)
+    return kept + added, removed, added, new_owners
+
+
+def compound_retry(question, first, base, compound, index, targets, record, started, asks, tag_owners):
+    """Compound Step 5 (DEFAULTS["compound"]["retry_missing"]): one more answer call when the first answer
+    left some items missing. Returns None when no retry was made, else {"generated": the second llm_answer
+    result, "filled": bool, "llm_evidence", "owners"}. record["compound"]["retry"] logs the decision, the
+    missing items, removed / added parents, the second call (generation, error) and the result."""
+    n = len(compound["part_ranked"])
+    info = {"tried": False}
+    record.setdefault("compound", {})["retry"] = info
+    missing, rule = missing_items(first.get("answer"), n)
+    info.update(rule=rule, missing=missing)
+    if missing is None:
+        info["skipped"] = "undetermined"
+        return None
+    if not missing:
+        info["skipped"] = "no_missing_item"
+        return None
+    if len(missing) >= n:
+        info["skipped"] = "all_missing"
+        return None
+    left = QUESTION_BUDGET_S - (time.perf_counter() - started)
+    info["left_s"] = round(left, 3)
+    if left < RETRY_MIN_LEFT_S:
+        info["skipped"] = "budget"
+        return None
+    chunks, parents = index.chunks, index.parents
+    llm_base, removed, added, owners = retry_evidence(base, compound["part_ranked"], compound["owners"], missing,
+                                                      chunks, parents)
+    info.update(removed_parents=removed, added_parents=[
+        {"parent_chunk_id": e["parent_chunk_id"], "part": e["retry_part"], "pdf_page": e["pdf_page"]} for e in added])
+    if not added:
+        info["skipped"] = "no_deeper_parents"
+        return None
+    llm_evidence = llm_base
+    if NEIGHBOR.get("enabled"):
+        try:
+            llm_evidence, _added, info["neighbor"] = attach_neighbors(llm_base, index,
+                                                                      int(NEIGHBOR.get("max_added", 2)))
+        except Exception as error:  # noqa: BLE001  the safety net must not break the answer
+            info["neighbor"] = {"enabled": True, "added": [], "error": error_text(error)}
+    sub = {"timings_ms": {}}
+    second = llm_answer(question, llm_evidence, parents, targets, sub, started, asks,
+                        owners if tag_owners is not None else None)
+    info.update(tried=True, generation=sub.get("generation"), error=sub.get("generation_error"))
+    record["timings_ms"]["retry_generate"] = sub["timings_ms"].get("generate")
+    filled = False
+    if second.get("answer") and not second["abstained"]:
+        after, after_rule = missing_items(second["answer"], n)
+        info.update(missing_after=after, rule_after=after_rule)
+        if after is None:    # cannot cut the second answer: filled only when no sentence refuses anything
+            filled = not any(REFUSAL_PHRASE.search(s) for s in answer_sentences(second["answer"]))
+        else:
+            filled = set(after) < set(missing)
+    info["result"] = "filled" if filled else "kept"
+    info["second_answer"] = (second.get("answer") or "")[:1000]     # for review (the log already keeps answers)
+    return {"generated": second, "filled": filled, "llm_evidence": llm_evidence, "owners": owners}
+
+
 _ENCODING = []          # [tiktoken encoding or None]; a failed load is remembered (no download per question)
 
 
@@ -1983,6 +2128,8 @@ def _answer(question, request_id, started, state):
                     break
         if text is None and GENERATION and evidence:
             llm_evidence = llm_parents(candidates, chunks, parents, compound.get("llm_k") if compound else None)
+            base_llm_evidence = llm_evidence             # before attach_neighbors (compound retry rebuilds it)
+            part_owners = compound["owners"] if compound else None
             if NEIGHBOR.get("enabled"):
                 try:
                     llm_evidence, added, record["neighbor"] = attach_neighbors(
@@ -1997,6 +2144,16 @@ def _answer(question, request_id, started, state):
             generated = llm_answer(question, llm_evidence, parents, result["targets"], record, started,
                                    asks, owners)
             state["tokens"] = (generated["input_tokens"] + rw_in, generated["output_tokens"] + rw_out)
+            if (compound and (DEFAULTS.get("compound") or {}).get("retry_missing") and generated.get("answer")
+                    and not generated["abstained"]):
+                retry = compound_retry(question, generated, base_llm_evidence, compound, index, result["targets"],
+                                       record, started, asks, owners)
+                if retry is not None:          # both calls are billed, whichever answer is kept
+                    second = retry["generated"]
+                    state["tokens"] = (state["tokens"][0] + second["input_tokens"],
+                                       state["tokens"][1] + second["output_tokens"])
+                    if retry["filled"]:
+                        generated, llm_evidence, part_owners = second, retry["llm_evidence"], retry["owners"]
             usage = make_usage(*state["tokens"], embedding_model)
             if generated["abstained"]:
                 # The LLM's own tokens are reported: the call was made (docs/official-submission.md 5).
@@ -2017,7 +2174,7 @@ def _answer(question, request_id, started, state):
                                 record["evidence_page"] = {"rule": "answer_match", "error": error_text(error)}
                         if compound:
                             evidence, record["compound"]["cited_evidence"] = compound_cited_evidence(
-                                evidence, cited_from, generated["cited"], part_pages, compound["owners"],
+                                evidence, cited_from, generated["cited"], part_pages, part_owners,
                                 compound["min_pages_per_part"])
                         else:
                             evidence = cited_evidence(evidence, cited_from, generated["cited"])
