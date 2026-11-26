@@ -21,6 +21,10 @@ INTRO = re.compile(r"^(?:그리고|또한|아울러|그(?:리고)?\s*다음으�
 COMPARISON = re.compile(r"\b(?:vs\.?|versus)\b|비교|각각|차이|어느\s*(?:쪽|모델)|중\s*어느|서로", re.I)
 FOLLOWUP_CHECK = re.compile(r"^(?:맨\s*)?마지막에\s+무엇을\s+확인")
 ACTION_OBJECT = re.compile(r"(?:^|[.!。]\s*)(?:그림에서\s+)?([^.!?。,:]{2,45}?)(?:을|를)\s+어떻게\s+\S+$")
+QUANTITY = re.compile(
+    r"(?:(?:길이|폭|너비|두께|무게|온도|용지|봉투|번호|원고)\S{0,2}\s*)?"
+    r"\d+(?:[.,]\d+)*\s*(?:mm|cm|g/m²|g/m2|°C|매|장|곳|페이지|쪽|분|시간|회)"
+)
 SERIES = re.compile(r"(?:이|해당|같은)\s*(?:제품군|시리즈|계열)")
 # Quoted screen labels such as ‘설정할까요?’ or [연결?] belong to the sentence around them.
 QUOTED = re.compile(r"‘[^’\n]*’|“[^”\n]*”|\"[^\"\n]*\"|'[^'\n]*'|「[^」\n]*」|『[^』\n]*』|\[[^\]\n]*\]")
@@ -77,4 +81,11 @@ def identify_items(question, model_pattern):
         if not own and inherited and not SERIES.search(item):
             if len(inherited) == 1 or COMPARISON.search(item):
                 items[i] = f"{' / '.join(inherited)}: {item}"
+    # A follow-up item ("ADF에 여러 장 넣어도 되나요") is judged under the measured
+    # condition stated earlier ("길이 320 mm"), so carry it like the model name.
+    for i, item in enumerate(items[1:], 1):
+        if not QUANTITY.search(item):
+            carried = list(dict.fromkeys(match[0] for match in QUANTITY.finditer(" ".join(items[:i]))))
+            if carried:
+                items[i] = f"{item} (조건: {', '.join(carried)})"
     return tuple(items)
