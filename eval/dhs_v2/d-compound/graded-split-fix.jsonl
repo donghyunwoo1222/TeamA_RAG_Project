@@ -1,0 +1,2 @@
+{"id": "R2-E09", "verdict": "correct", "reason": "잉크 레벨이 최소 라인 이하일 때 다시 채우라는 참조 답과 일치합니다.", "hit": false, "abstained": false, "seconds": 4.200722899986431}
+{"id": "R2-E15", "verdict": "correct", "reason": "용지함이 끝까지 밀려 잠겼는지와 뒤쪽 용지 걸림 해제 커버가 닫혔는지 확인하라는 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 1.9315893999300897}
