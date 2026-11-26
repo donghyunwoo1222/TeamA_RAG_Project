@@ -913,7 +913,7 @@ class ModelCatalogTest(unittest.TestCase):
         from pipelines.jb import models
 
         catalog = models.load_catalog()
-        self.assertEqual(len(catalog), 26)
+        self.assertEqual(len(catalog), 29)   # 26 + brochure-only DCP-T236 / DCP-T436W / HL-L2400D (brochure Step 3)
         for code, attrs in catalog.items():
             self.assertEqual(attrs["fax"], code.startswith("MFC-"), code)
             self.assertEqual(attrs["family"], "inkjet" if "-T" in code else "laser", code)
@@ -2925,6 +2925,173 @@ class BrochureChunkTest(unittest.TestCase):
         self.assertEqual([e["reason"] for e in excluded],
                          ["템플릿 안내", "상표", "면책", "환경 활동 소개", "조각"])
         self.assertNotIn("상표", parent["text"])
+
+
+class BrochureRegistrationTest(unittest.TestCase):
+    """Brochure Step 3: document labels, announced hashes, brochure-only models out of scope."""
+
+    def test_labels_and_hashes_registered(self):
+        from pipelines.jb import brochure
+
+        self.assertEqual(jb.MANUAL_LABELS["BRO-LASER-L2805"], "레이저 제품 브로슈어")
+        self.assertEqual(jb.MANUAL_LABELS["BRO-INKJET-T830"], "잉크젯 제품 브로슈어")
+        self.assertEqual(jb.BROCHURES, {doc: spec["sha256"] for doc, spec in brochure.DOCS.items()})
+
+    def test_check_pdfs_stops_on_brochure_hash(self):
+        known = {**jb.MANUALS, **jb.QSGS, **jb.BROCHURES}
+
+        def digest(path, bad=None):
+            stem = jb.Path(path).stem
+            return "0" * 64 if stem == bad else known[stem]
+
+        with patch.object(jb, "sha256_file", side_effect=digest):
+            jb.check_pdfs(jb.DATA_DIR)                       # all announced values -> passes
+        for doc in jb.BROCHURES:
+            with self.subTest(doc=doc), \
+                    patch.object(jb, "sha256_file", side_effect=lambda p, d=doc: digest(p, d)):
+                with self.assertRaisesRegex(ValueError, f"{doc}.pdf: SHA-256 differs"):
+                    jb.check_pdfs(jb.DATA_DIR)
+
+    @unittest.skipUnless((jb.DATA_DIR / "BRO-LASER-L2805.pdf").is_file()
+                         and (jb.DATA_DIR / "BRO-INKJET-T830.pdf").is_file(), "brochure PDFs not present")
+    def test_brochure_pdfs_match_announced_hash(self):
+        for doc, digest in jb.BROCHURES.items():
+            self.assertEqual(jb.sha256_file(jb.DATA_DIR / f"{doc}.pdf"), digest)
+
+    def test_catalog_brochure_models(self):
+        from pipelines.jb import models
+
+        catalog = models.load_catalog()
+        for code, doc, family in (("DCP-T236", "BRO-INKJET-T830", "inkjet"), ("DCP-T436W", "BRO-INKJET-T830", "inkjet"),
+                                  ("HL-L2400D", "BRO-LASER-L2805", "laser")):
+            with self.subTest(code=code):
+                attrs = catalog[code]
+                self.assertEqual((attrs["family"], attrs["in_scope"], attrs["manual"], attrs["brochure"]),
+                                 (family, False, None, doc))
+        # in-scope models unchanged: still the 10 manual targets, no brochure key
+        self.assertEqual(len(models.targets()), 10)
+        self.assertTrue(all("brochure" not in catalog[c] and catalog[c]["manual"] for c in models.targets()))
+        self.assertFalse(catalog["DCP-T536DW"]["in_scope"])
+        self.assertFalse(catalog["MFC-T935DW"]["in_scope"])
+        with self.assertRaises(models.CatalogError):
+            models.check_catalog({"DCP-T236": {**catalog["DCP-T236"], "brochure": "MAN-INKJET-CVT830"}})
+
+    def test_brochure_only_models_abstain_out_of_scope(self):
+        from pipelines.jb import retrieve
+
+        cases = [
+            ("DCP-T236 메모리 용량은?", set(), {"DCP-T236"}, "out_of_scope"),
+            ("DCP-T436W 무선 지원 여부", set(), {"DCP-T436W"}, "out_of_scope"),
+            ("HL-L2400D 토너 출력 매수", set(), {"HL-L2400D"}, "out_of_scope"),
+            ("브로슈어에서 HL-L2400D와 MFC-L2805DW 인쇄 속도", {"MFC-L2805DW"}, {"HL-L2400D"}, None),
+        ]
+        for question, targets, others, reason in cases:
+            with self.subTest(question=question):
+                t, o = retrieve.question_models(question)
+                result = {"targets": t, "others": o, "unknown": retrieve.question_unknown_models(question),
+                          "ranked": [(0, 1.0)], "signal": {jb.ABSTAIN_SIGNAL: 1.0}}
+                self.assertEqual((t, o, jb.abstain_reason(result)), (targets, others, reason))
+
+    def test_out_of_scope_answer_never_searches(self):
+        index = FakeIndex([parent("P0", 10, "제목")])
+        index.meta = {"index_run_id": "run-a", "config": {"hybrid": {}, "embedding": {"model": "m"}}}
+        index.retriever = "hybrid"
+        with patch.object(jb, "current_index", return_value=index), \
+                patch.object(jb, "embed_question", side_effect=AssertionError("no search expected")):
+            result = jb.run_search("HL-L2400D 토너 출력 매수는?")
+        self.assertEqual(result["ranked"], [])
+        self.assertEqual(jb.abstain_reason(result), "out_of_scope")
+
+
+class DocHintTest(unittest.TestCase):
+    """DEFAULTS["doc_hint"]: question naming a source moves that source's candidates up (fake index)."""
+
+    DOCS = ["MAN-INKJET-CVT830", "QSG-INKJET-CVT830", "BRO-INKJET-T830", "MAN-INKJET-CVT830", "BRO-INKJET-T830"]
+    RANKED = [(0, 0.033), (1, 0.032), (3, 0.031), (2, 0.030), (4, 0.016)]
+
+    def index(self):
+        import types
+
+        chunks = [{"chunk_id": f"c{i}", "document_id": doc, "parent_chunk_id": f"P{i}", "title": "t",
+                   "section_path": ["s"], "pdf_page_start": 1 + i, "pdf_page_end": 1 + i,
+                   "applicable_models": ["DCP-T730DW"]} for i, doc in enumerate(self.DOCS)]
+        index = types.SimpleNamespace(
+            chunks=chunks, parents={c["parent_chunk_id"]: {**c, "chunk_id": c["parent_chunk_id"], "text": "본문"}
+                                    for c in chunks},
+            retriever="hybrid", hybrid=types.SimpleNamespace(k_rrf=60), multi_model="union",
+            meta={"index_run_id": "run-a", "chunks_sha256": "sha-a",
+                  "config": {"hybrid": {}, "embedding": {"model": "m", "key": "openai"}}})
+        index.bm25 = type("B", (), {"search": staticmethod(lambda *a, **k: list(self.RANKED))})()
+        return index
+
+    def run_search(self, question, config, embed_ok=True):
+        import numpy as np
+
+        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail):
+            self.assertEqual(targets, {"DCP-T730DW"})             # model filter untouched by the hint
+            ranked = list(self.RANKED)
+            detail.update({"stages": {"bm25": ranked, "vector": ranked, "hybrid": ranked}, "timings": {},
+                           "components": {}})
+            return ranked
+
+        embedded = (np.array([1.0]), 0.01, None) if embed_ok else (None, 0.01, "APIError")
+        with patch.dict(jb.DEFAULTS, {"doc_hint": config, "rerank": None, "rewrite": None, "compound": None}), \
+                patch.object(jb, "current_index", return_value=self.index()), \
+                patch.object(jb, "embed_question", return_value=embedded), \
+                patch("pipelines.jb.retrieve.search_question", search_question):
+            return jb.run_search(question)
+
+    def order(self, result):
+        return [f"c{i}" for i, _ in result["ranked"]]
+
+    def test_default_off(self):
+        self.assertIsNone(jb.DEFAULTS["doc_hint"])
+        self.assertEqual(jb.check_doc_hint(None), [])
+        self.assertEqual(jb.check_doc_hint({"brochure": True}), [])
+        self.assertTrue(jb.check_doc_hint({"brochure": "yes"}))
+        self.assertTrue(jb.check_doc_hint({"manual": True}))
+        result = self.run_search("브로슈어 기준 DCP-T730DW 인쇄 속도", None)
+        self.assertEqual(result["ranked"], self.RANKED)
+        self.assertNotIn("doc_hint", result["record"])
+
+    def test_brochure_words_move_brochure_up(self):
+        for word in ("브로슈어", "브로셔", "카탈로그", "제품 소개서"):
+            with self.subTest(word=word):
+                result = self.run_search(f"{word} 기준 DCP-T730DW 인쇄 속도", {"brochure": True})
+                # c2 0.030 + 1/61 -> first; c4 0.016 + 1/61 = 0.0324 passes c1 / c3 but not c0 0.033
+                self.assertEqual(self.order(result), ["c2", "c0", "c4", "c1", "c3"])
+                self.assertAlmostEqual(result["ranked"][0][1], 0.030 + jb.DOC_HINT_BONUS)
+                self.assertEqual(result["signal"]["rrf_top1"], 0.033)   # abstain signal before the bonus
+                log = result["record"]["doc_hint"]
+                self.assertEqual((log["applied"], log["sources"], log["documents"]),
+                                 (True, ["brochure"], ["BRO-INKJET-T830"]))
+                self.assertEqual(log["moved"], ["c2", "c4"])
+                self.assertEqual(result["record"]["stages"]["before_doc_hint"][0]["chunk_id"], "c0")
+
+    def test_manual_words_move_manual_up(self):
+        for word in ("설명서", "사용자 가이드", "매뉴얼"):
+            with self.subTest(word=word):
+                result = self.run_search(f"{word}에 나온 DCP-T730DW 인쇄 속도", {"brochure": True})
+                self.assertEqual(self.order(result), ["c0", "c3", "c1", "c2", "c4"])
+                log = result["record"]["doc_hint"]
+                self.assertEqual((log["applied"], log["sources"], log["documents"]),
+                                 (True, ["manual"], ["MAN-INKJET-CVT830"]))
+
+    def test_no_hint_words_or_fallback_keep_order(self):
+        result = self.run_search("DCP-T730DW 인쇄 속도", {"brochure": True})
+        self.assertEqual(result["ranked"], self.RANKED)
+        self.assertEqual((result["record"]["doc_hint"]["applied"], result["record"]["doc_hint"]["reason"]),
+                         (False, "no_hint_words"))
+        result = self.run_search("브로슈어 DCP-T730DW 인쇄 속도", {"brochure": True}, embed_ok=False)
+        self.assertEqual(result["ranked"], self.RANKED)
+        self.assertEqual(result["record"]["doc_hint"]["reason"], "embedding_fallback")
+
+    def test_no_candidate_of_named_source(self):
+        record = {"stages": {}}
+        chunks = [{"chunk_id": "c0", "document_id": "MAN-INKJET-CVT830"}]
+        self.assertEqual(jb.apply_doc_hint("브로슈어 사양", [(0, 0.03)], chunks, {"brochure": True}, record),
+                         [(0, 0.03)])
+        self.assertEqual(record["doc_hint"]["reason"], "no_candidates_of_source")
 
 
 if __name__ == "__main__":

@@ -20,7 +20,9 @@ answer(question); responses follow the Team Agent API (docs/project-plan.md sect
                 log "rerank"); DEFAULTS["compound"] with the decompose rewrite searches each sub-question
                 on its own and shares the LLM / response evidence slots between them (compound_search,
                 log "compound"); its "retry_missing" re-asks once with deeper parents for an item the answer
-                left as "확인되지 않습니다" (compound_retry, log "compound.retry")
+                left as "확인되지 않습니다" (compound_retry, log "compound.retry"); DEFAULTS["doc_hint"]
+                moves brochure / manual candidates up when the question names that source (apply_doc_hint,
+                log "doc_hint")
 
 Current answer-side defaults: compound Step 6 (11/26) -> DEFAULTS["rewrite"] = {"mode": "expand"},
 DEFAULTS["compound"] = None. Evidence: artifacts/compound_summary.md (4 configs x 5 question sets x 3 runs,
@@ -53,11 +55,18 @@ QSGS = {
     "QSG-INKJET-CVT830": "9c48b9b77861f38384c260dc3156bbc616ab35d113d21de8aad74b7b90891c10",
     "QSG-LASER-CVL2480": "46ae3f930e39901434c11ebaf7dd18d31102f2bff567b783cf2aa074eb1ee43b",
 }
+# Product brochures (docs/jb-brochure-chunking-tasks.md Step 3): announced SHA-256, same values as brochure.DOCS.
+BROCHURES = {
+    "BRO-LASER-L2805": "74f6a2f8f628ae346593f52b6d330a0cba95e2f8f9f4edc53d5f2c27e9988949",
+    "BRO-INKJET-T830": "9e91abc9a92ca6fa0e7ff5178b2228d5fa931732b4cde043a616051524f7adad",
+}
 MANUAL_LABELS = {
     "MAN-INKJET-CVT830": "잉크젯 설명서",
     "MAN-LASER-CVL2508": "레이저 설명서",
     "QSG-INKJET-CVT830": "잉크젯 빠른 설정 가이드",
     "QSG-LASER-CVL2480": "레이저 빠른 설정 가이드",
+    "BRO-LASER-L2805": "레이저 제품 브로슈어",
+    "BRO-INKJET-T830": "잉크젯 제품 브로슈어",
 }
 MODEL = re.compile(r"\b(?:DCP|MFC|HL)-[A-Z0-9]+\b", re.ASCII | re.I)
 MODEL_GROUP = re.compile(r"((?:DCP|MFC|HL)-[A-Z0-9]+(?:/\s*(?:DCP|MFC|HL)-[A-Z0-9]+)*)")
@@ -201,7 +210,24 @@ DEFAULTS = {
     # time; logged as record["compound"]. Optional keys: "answer_parts" (Step 4), "llm_k_per_part",
     # "retry_missing" (Step 5, False = off; see RETRY_EXTRA_PARENTS below, artifacts/compound_retry.md).
     "compound": None,
+    # Source hint (brochure Step 3). None = off. {"brochure": True}: a question that names its source moves that
+    # source's candidates up: DOC_HINT_WORDS["brochure"] -> BRO-* chunks, DOC_HINT_WORDS["manual"] -> MAN-*
+    # chunks get DOC_HINT_BONUS added to their RRF score and the ranking is re-sorted. Only candidates already
+    # in the ranking move (the model filter is unchanged); the abstain signal stays the score before the bonus.
+    # Applied after the rewrite and before the LLM re-ranking; skipped on the BM25 fallback, the vector
+    # retriever (no RRF scores) and compound searches. Read at call time; logged as record["doc_hint"].
+    "doc_hint": None,
 }
+DOC_HINT_KEYS = ("brochure",)
+DOC_HINT_WORDS = {
+    "brochure": ("브로슈어", "브로셔", "카탈로그", "제품 소개서"),
+    "manual": ("설명서", "사용자 가이드", "매뉴얼"),
+}
+DOC_HINT_PREFIX = {"brochure": "BRO-", "manual": "MAN-"}
+# RRF bonus = one extra first-place vote at k_rrf 60 (1 / 61): enough to lift a hinted candidate over most
+# un-hinted ones of a 1:1 Hybrid fusion (top-1 about 0.033), not enough to bring a tail candidate (~0.01) to
+# the top past a strong 2-vote leader.
+DOC_HINT_BONUS = 1 / 61
 COMPOUND_KEYS = ("min_parents_per_part", "min_pages_per_part", "answer_parts", "llm_k_per_part", "retry_missing")
 # "retry_missing" (compound Step 5, optional, default False = off): when the compound answer leaves some (not all)
 # items as "설명서에서 확인되지 않습니다" (missing_items), each missing part's own LLM parents are replaced by the
@@ -329,6 +355,7 @@ def check_defaults():
 
     problems += rw.check_config(DEFAULTS.get("rewrite"))
     problems += check_compound(DEFAULTS.get("compound"))
+    problems += check_doc_hint(DEFAULTS.get("doc_hint"))
     if problems:
         raise ValueError("jb defaults disagree: " + "; ".join(problems))
 
@@ -352,6 +379,54 @@ def check_compound(config):
                                  or not 1 <= per_part <= MAX_COMPOUND_LLM_K):
         problems.append(f"compound.llm_k_per_part {per_part!r} must be None or an int in 1..{MAX_COMPOUND_LLM_K}")
     return problems
+
+
+def check_doc_hint(config):
+    """Problems (list of str) with a DEFAULTS["doc_hint"] value; [] when valid (None = off is valid)."""
+    if config is None:
+        return []
+    if not isinstance(config, dict):
+        return [f"doc_hint must be None or a dict, not {type(config).__name__}"]
+    problems = [f"doc_hint key {key!r} unknown" for key in sorted(set(config) - set(DOC_HINT_KEYS))]
+    if not isinstance(config.get("brochure", False), bool):
+        problems.append(f"doc_hint.brochure {config['brochure']!r} must be a bool")
+    return problems
+
+
+def doc_hint_sources(question):
+    """Sources the question names, in DOC_HINT_WORDS order: e.g. ["brochure"], ["manual"], both or []."""
+    text = question or ""
+    return [source for source, words in DOC_HINT_WORDS.items() if any(word in text for word in words)]
+
+
+def apply_doc_hint(question, ranked, chunks, config, record, bonus=DOC_HINT_BONUS):
+    """Ranking after the source hint (DEFAULTS["doc_hint"]). Chunks of the named sources' documents get
+    `bonus` added to their score, then the list is re-sorted (stable, so ties keep the search order).
+    record["doc_hint"] = {"applied", "sources", "documents" (moved documents), "bonus", "moved" (chunk ids
+    whose rank improved), "reason" when not applied}."""
+    sources = doc_hint_sources(question)
+    info = {"applied": False, "sources": sources, "documents": [], "bonus": round(bonus, 6), "moved": []}
+    record["doc_hint"] = info
+    if not config.get("brochure"):
+        info["reason"] = "off"
+        return ranked
+    if not sources:
+        info["reason"] = "no_hint_words"
+        return ranked
+    prefixes = tuple(DOC_HINT_PREFIX[s] for s in sources)
+    boosted = [(i, float(s) + bonus if (chunks[i].get("document_id") or "").startswith(prefixes) else float(s))
+               for i, s in ranked]
+    documents = sorted({chunks[i]["document_id"] for i, _ in ranked
+                        if (chunks[i].get("document_id") or "").startswith(prefixes)})
+    if not documents:
+        info["reason"] = "no_candidates_of_source"
+        return ranked
+    new_ranked = sorted(boosted, key=lambda item: -item[1])
+    before = {i: r for r, (i, _s) in enumerate(ranked)}
+    info.update(applied=True, documents=documents,
+                moved=[chunks[i]["chunk_id"] for r, (i, _s) in enumerate(new_ranked) if r < before[i]][:SEARCH_K])
+    record.setdefault("stages", {})["before_doc_hint"] = _stage_list(ranked, chunks)
+    return new_ranked
 
 
 def compound_llm_k(config, n_parts):
@@ -391,6 +466,10 @@ def check_pdfs(data_dir):
         path = data_dir / f"{doc}.pdf"
         if sha256_file(path) != digest:
             raise ValueError(f"{path.name}: SHA-256 differs from the reviewed QSG source")
+    for doc, digest in BROCHURES.items():
+        path = data_dir / f"{doc}.pdf"
+        if sha256_file(path) != digest:
+            raise ValueError(f"{path.name}: SHA-256 differs from the announced brochure value")
 
 
 def _write_then_swap(final, run):
@@ -719,6 +798,15 @@ def run_search(question, request_id=None):
             if compound is not None:
                 ranked, result["signal"], result["compound"] = compound["ranked"], compound["signal"], compound
                 record["rewrite"].update(used=True, search_queries=[p["query"] for p in parts])
+    hint_config = DEFAULTS.get("doc_hint")
+    if hint_config:
+        skipped = ("compound" if result.get("compound") else "embedding_fallback" if result["fallback"]
+                   else "vector_retriever" if index.retriever == "vector" else None)
+        if skipped:
+            record["doc_hint"] = {"applied": False, "sources": doc_hint_sources(question), "documents": [],
+                                  "reason": skipped}
+        else:
+            ranked = apply_doc_hint(question, ranked, chunks, hint_config, record)
     rerank_config = DEFAULTS.get("rerank")
     if result.get("compound"):
         pass                                   # each part was re-ranked on its own (compound_search)
