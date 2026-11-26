@@ -32,5 +32,12 @@
 !/artifacts/compound_metrics.py
 !/artifacts/compound_pdf_find.py
 !/artifacts/compound_baseline.md
+!/artifacts/compound_retrieval.py
+!/artifacts/compound_retrieval.md
+!/artifacts/compound_smoke.py
+!/artifacts/compound_peek.py
+!/artifacts/compound_k_sim.py
+!/artifacts/compound_rank_diff.py
+!/artifacts/compound_answer.py
 /.venv/
 __pycache__/

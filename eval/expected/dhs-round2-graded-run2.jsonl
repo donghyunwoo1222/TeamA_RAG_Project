@@ -1,60 +1,60 @@
-{"id": "R2-P02", "verdict": "correct", "reason": "DCP-L2640DW의 스캐너 유리에서 원고 길이 최대 300 mm라고 답해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 3.735336400102824}
-{"id": "R2-P03", "verdict": "wrong", "reason": "answerable question, abstained", "hit": false, "abstained": true, "seconds": 1.7894801998045295}
-{"id": "R2-P04", "verdict": "correct", "reason": "스캔 유형 “텍스트”의 해상도 200 × 200 dpi와 컬러 설정 흑백이 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 1.8499439000152051}
-{"id": "R2-P05", "verdict": "correct", "reason": "두 모델의 그룹당 등록 가능 번호 한도를 참조 답과 일치하게 안내했습니다.", "hit": true, "abstained": false, "seconds": 1.9747462999075651}
-{"id": "R2-P06", "verdict": "partial", "reason": "새 토너 카트리지를 주문하라는 조치는 맞지만, 인쇄를 멈출 필요 없이 계속할 수 있다는 핵심 안내는 답하지 않았습니다.", "hit": true, "abstained": false, "seconds": 2.971834700088948}
-{"id": "R2-P07", "verdict": "correct", "reason": "걸림 원인을 수동 급지 슬롯에 2매 이상 넣거나 다음 장 안내 전에 넣은 경우로 제시했고, 한 번에 한 장씩 인쇄면을 위로 하여 조정대를 맞추라고 안내해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.9060758999548852}
-{"id": "R2-P08", "verdict": "correct", "reason": "참조 답의 두 가지 의미를 모두 정확히 설명했습니다.", "hit": true, "abstained": false, "seconds": 1.8663745000958443}
-{"id": "R2-P09", "verdict": "correct", "reason": "DCP-T730DW는 제품 외부, DCP-T835DW는 스캐너 커버를 들어 올린 제품 내부라고 하여 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.4179200001526624}
-{"id": "R2-P10", "verdict": "correct", "reason": "잉크 탱크 창으로 확인하고 최소 보급 표시의 최소 라인 이하일 때 보충하라는 핵심 내용이 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.0374253999907523}
-{"id": "R2-P11", "verdict": "correct", "reason": "no-answer question, abstained", "hit": null, "abstained": true, "seconds": 1.9354157999623567}
-{"id": "R2-P12", "verdict": "correct", "reason": "no-answer question, abstained", "hit": null, "abstained": true, "seconds": 1.8012206999119371}
-{"id": "R2-P13", "verdict": "correct", "reason": "no-answer question, abstained", "hit": null, "abstained": true, "seconds": 1.8953060999047011}
-{"id": "R2-P14", "verdict": "correct", "reason": "참조 답과 같이 HL-L2464DW의 최대 대기 시간을 50분으로 답했습니다.", "hit": true, "abstained": false, "seconds": 1.8905374000314623}
-{"id": "R2-P15", "verdict": "correct", "reason": "참조 답과 같이 개봉 후 6개월 이내에 사용해야 한다고 답했습니다.", "hit": true, "abstained": false, "seconds": 1.5602772999554873}
-{"id": "R2-P16", "verdict": "correct", "reason": "제품을 켠 상태로 약 10분 기다린다고 답해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 1.8429388999938965}
-{"id": "R2-P17", "verdict": "correct", "reason": "참조 답과 같이 사용자 설정으로 추가할 수 있는 인쇄 프로파일의 최대 개수를 20개라고 답했습니다.", "hit": true, "abstained": false, "seconds": 2.1067397000733763}
-{"id": "R2-P18", "verdict": "correct", "reason": "MFC-L2885DW의 차단 목록에 번호를 최대 100개까지 등록할 수 있다는 답변이 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 1.813128599897027}
-{"id": "R2-P19", "verdict": "correct", "reason": "자동 재다이얼이 설정된 경우 기본값으로 작동하며, 5분 간격으로 최대 3회 다시 건다는 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.4675934999249876}
-{"id": "R2-P20", "verdict": "correct", "reason": "사용자 지정 메모는 최대 2개이며 [5.] 또는 [6.] 번호 자리에 저장한다는 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.536363400053233}
-{"id": "R2-P21", "verdict": "correct", "reason": "PC 표시 이름의 길이 제한이 최대 15문자라고 답해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.030884499894455}
-{"id": "R2-P22", "verdict": "correct", "reason": "SNTP 서버 동기화 간격을 1~168시간으로 답해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 1.7852928000502288}
-{"id": "R2-P23", "verdict": "correct", "reason": "최상의 인쇄 품질을 위한 권장 온도인 20~33°C가 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 1.901045700069517}
-{"id": "R2-P24", "verdict": "correct", "reason": "[설정]을 누른 뒤 [기기 정보] > [펌웨어 업데이트]를 선택한다고 안내해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.1327291999477893}
-{"id": "R2-P25", "verdict": "correct", "reason": "두 모델 모두 참조 답에 제시된 화면 메시지를 각각 정확히 답했습니다.", "hit": true, "abstained": false, "seconds": 1.9772659000009298}
-{"id": "R2-P26", "verdict": "correct", "reason": "두 모델의 메뉴 경로와 시간 설정 방식, 1~60분 범위가 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 3.2226809000130743}
-{"id": "R2-P27", "verdict": "correct", "reason": "DCP-T730DW는 [흐리게]/[진하게], MFC-T930DW는 [밝게]/[중간]/[진하게]로 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 1.8747841001022607}
-{"id": "R2-P28", "verdict": "correct", "reason": "선택 가능한 간격과 끄기 옵션을 모두 제시했고, 50개 작업이 저장되면 인쇄된다고 답해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.9964735000394285}
-{"id": "R2-P29", "verdict": "correct", "reason": "이미지 번호 입력은 최대 12자이고 파일 이름은 20자 이하여야 한다는 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.1041292999871075}
-{"id": "R2-P30", "verdict": "wrong", "reason": "질문은 릴레이 도메인으로 지정할 항목과 등록 한도를 묻지만, 시스템 답변은 동보 전송 위치 수를 제시했습니다.", "hit": false, "abstained": false, "seconds": 2.303323400206864}
-{"id": "R2-P31", "verdict": "correct", "reason": "메일당 최대 10개 문서, 총 20MB이며 기본 설정에서 이메일 내용과 첨부 파일을 모두 인쇄한다고 답해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.3124121997971088}
-{"id": "R2-E01", "verdict": "correct", "reason": "참조 답의 최대 길이인 15자와 일치하며, 영숫자 제한은 모순되지 않는 추가 설명입니다.", "hit": true, "abstained": false, "seconds": 1.8011032999493182}
-{"id": "R2-E02", "verdict": "correct", "reason": "참조 답의 최대 10장과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.141152000054717}
-{"id": "R2-E03", "verdict": "correct", "reason": "참조 답과 같이 [Scan to PC (PC로 스캔)] 다음 [Image (이미지)]를 선택하라고 답했습니다.", "hit": true, "abstained": false, "seconds": 2.2270216001197696}
-{"id": "R2-E04", "verdict": "partial", "reason": "최대 20개라는 수치는 맞지만, 그룹을 만들 때 들어가야 하는 메뉴인 ‘팩스 > 그룹 설정’을 답하지 않았습니다.", "hit": true, "abstained": false, "seconds": 1.9857233001384884}
-{"id": "R2-E05", "verdict": "wrong", "reason": "answerable question, abstained", "hit": false, "abstained": true, "seconds": 2.154438199941069}
-{"id": "R2-E06", "verdict": "wrong", "reason": "answerable question, abstained", "hit": false, "abstained": true, "seconds": 2.1353837999049574}
-{"id": "R2-E07", "verdict": "correct", "reason": "Wi-Fi 버튼을 누른 뒤 [WLAN 복구]를 선택하고 OK를 누르라는 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.33877809997648}
-{"id": "R2-E08", "verdict": "correct", "reason": "DCP-T830DW의 USB 포트가 스캐너 커버 안쪽 제품 내부에 있다는 핵심 답이 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.017277400009334}
-{"id": "R2-E09", "verdict": "correct", "reason": "잉크가 최소 라인 이하로 내려오면 다시 채우라고 답해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.8856363999657333}
-{"id": "R2-E10", "verdict": "correct", "reason": "no-answer question, abstained", "hit": null, "abstained": true, "seconds": 1.8929737999569625}
-{"id": "R2-E11", "verdict": "correct", "reason": "no-answer question, abstained", "hit": null, "abstained": true, "seconds": 1.9238432000856847}
-{"id": "R2-E12", "verdict": "correct", "reason": "no-answer question, abstained", "hit": null, "abstained": true, "seconds": 1.8666983000002801}
-{"id": "R2-E13", "verdict": "correct", "reason": "두 모델의 최대 절전 모드 소비 전력이 각각 약 0.6W와 약 0.7W로 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 1.6685593000147492}
-{"id": "R2-E14", "verdict": "correct", "reason": "DCP-T530DW의 사진 용지 인쇄면 방향과 최대 급지량이 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 1.8142911999020725}
-{"id": "R2-E15", "verdict": "correct", "reason": "용지함을 끝까지 밀어 잠그고 뒤쪽 용지 걸림 해제 커버가 닫혔는지 확인하라고 답해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.480102499946952}
-{"id": "R2-E16", "verdict": "correct", "reason": "MFC-T930DW는 최대 6개이고 DCP-T835DW에는 팩스 기능이 없다고 답해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 3.0414750000927597}
-{"id": "R2-E17", "verdict": "wrong", "reason": "주소록의 팩스/전화 번호 최대 길이인 20자를 답하지 않고 주소록 위치 수만 제시했습니다.", "hit": false, "abstained": false, "seconds": 2.5897643000353128}
-{"id": "R2-E18", "verdict": "correct", "reason": "잉크가 채워지지 않거나 너무 느리면 병을 조심스럽게 분리한 뒤 다시 삽입하라고 안내해 참조 답과 일치합니다.", "hit": false, "abstained": false, "seconds": 2.7600857000797987}
-{"id": "R2-E19", "verdict": "correct", "reason": "계속 모드에서 메모리에 저장할 수 있는 팩스 최대 수를 500개로 정확히 답했습니다.", "hit": true, "abstained": false, "seconds": 2.1088709000032395}
-{"id": "R2-E20", "verdict": "wrong", "reason": "answerable question, abstained", "hit": false, "abstained": true, "seconds": 2.0324039000552148}
-{"id": "R2-E21", "verdict": "correct", "reason": "첫 선택 화면에서 [FTP로]를 선택하라고 정확히 답했습니다.", "hit": true, "abstained": false, "seconds": 2.0794492000713944}
-{"id": "R2-E22", "verdict": "correct", "reason": "AirPrint를 사용하고 제품용 Mac 드라이버는 제공되지 않는다고 안내해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.154395200079307}
-{"id": "R2-E23", "verdict": "correct", "reason": "제품 제어판으로 직접 설정하는 방법인 [Set up using LCD (LCD를 사용해 설정)]을 선택하라고 답했습니다.", "hit": true, "abstained": false, "seconds": 2.376236099982634}
-{"id": "R2-E24", "verdict": "correct", "reason": "MFC-L2805DW는 [온훅], MFC-L2885DW는 [픽업]을 누르라고 하여 두 모델의 버튼이 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.248577600112185}
-{"id": "R2-E25", "verdict": "correct", "reason": "벨 시간 설정 위치는 팩스 > 수신 설정 > F/T 벨 시간으로 안내했고, 외선 전화에서는 온훅 버튼을 누르라고 하여 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 3.3499786001630127}
-{"id": "R2-E26", "verdict": "correct", "reason": "유휴 상태에서 무선 설정을 구성하는 용도라고 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.428275299957022}
-{"id": "R2-E27", "verdict": "correct", "reason": "한국 MFC-L2805DW의 동봉 토너 수명을 약 3,000페이지로 답해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.556246800115332}
-{"id": "R2-E28", "verdict": "correct", "reason": "참조 답과 같이 .JPG 파일만 인식하고 USB 메모리에서 최대 999개까지 읽는다고 답했습니다.", "hit": true, "abstained": false, "seconds": 2.7792593999765813}
-{"id": "R2-E29", "verdict": "correct", "reason": "원본은 ADF에 넣고 용지 크기는 A4라고 답했으며, 지원 제품군으로 MFC-L2885DW와 해당 MFC-L2880DW 계열을 포함해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 3.3471635999158025}
-{"id": "R2-E30", "verdict": "correct", "reason": "MFC-T930DW는 Progressive JPEG를 제외한 JPEG를 지원한다고 했고, DCP-T830DW는 직접 사진 인쇄 기능을 지원하지 않는다고 밝혔습니다.", "hit": true, "abstained": false, "seconds": 3.367379799950868}
+{"id": "R2-P02", "verdict": "correct", "reason": "DCP-L2640DW의 스캐너 유리에서 원고 길이 최대 300 mm라고 답해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 4.59532400011085}
+{"id": "R2-P03", "verdict": "correct", "reason": "DCP-T830DW 봉투 인쇄 시 상단 인쇄 불가능 영역을 참조 답과 동일하게 12mm라고 답했습니다.", "hit": true, "abstained": false, "seconds": 2.068413499975577}
+{"id": "R2-P04", "verdict": "correct", "reason": "스캔 유형 “텍스트”의 해상도 200 × 200 dpi와 컬러 설정 흑백이 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.0669501000083983}
+{"id": "R2-P05", "verdict": "correct", "reason": "두 모델의 그룹당 번호 한도를 참조 답과 일치하게 각각 209개와 199개로 제시했습니다.", "hit": true, "abstained": false, "seconds": 3.068247599992901}
+{"id": "R2-P06", "verdict": "correct", "reason": "인쇄를 계속할 수 있고 지금 새 토너 카트리지를 주문하라고 안내해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.7101355001796037}
+{"id": "R2-P07", "verdict": "correct", "reason": "걸림 원인으로 두 장 이상 급지하거나 다음 장 안내 전에 넣는 경우를 제시했고, 인쇄면을 위로 하여 한 장씩 넣고 조정대를 용지에 맞추라는 방법도 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 3.6075550001114607}
+{"id": "R2-P08", "verdict": "correct", "reason": "Wi‑Fi 조명이 깜박이는 상태를 무선 연결이 끊겼거나 무선 액세스 포인트에 연결 중인 것으로 설명해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.014721899991855}
+{"id": "R2-P09", "verdict": "correct", "reason": "DCP-T730DW는 제품 외부, DCP-T835DW는 스캐너 커버를 들어 올린 제품 내부에 있다고 답해 참조와 일치합니다.", "hit": true, "abstained": false, "seconds": 2.3581233001314104}
+{"id": "R2-P10", "verdict": "correct", "reason": "잉크 탱크 창으로 잔량을 확인하고 최소 보급 표시의 최소 라인 이하일 때 보충하라고 답해 참조 답과 일치합니다.", "hit": false, "abstained": false, "seconds": 2.5609915000386536}
+{"id": "R2-P11", "verdict": "correct", "reason": "no-answer question, abstained", "hit": null, "abstained": true, "seconds": 2.000472499988973}
+{"id": "R2-P12", "verdict": "correct", "reason": "no-answer question, abstained", "hit": null, "abstained": true, "seconds": 2.144463500007987}
+{"id": "R2-P13", "verdict": "correct", "reason": "no-answer question, abstained", "hit": null, "abstained": true, "seconds": 1.956745799863711}
+{"id": "R2-P14", "verdict": "correct", "reason": "HL-L2464DW의 절전 모드 대기 시간은 최대 50분으로, 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.1294174001086503}
+{"id": "R2-P15", "verdict": "correct", "reason": "참조 답과 같이 잉크병 개봉 후 6개월 이내에 사용해야 한다고 답했습니다.", "hit": true, "abstained": false, "seconds": 2.2519102999940515}
+{"id": "R2-P16", "verdict": "correct", "reason": "참조 답과 같이 제품을 켠 상태로 약 10분 기다린 뒤 뒷면 커버를 열라고 안내했습니다.", "hit": true, "abstained": false, "seconds": 2.026520299958065}
+{"id": "R2-P17", "verdict": "correct", "reason": "참조 답과 같이 사용자 설정으로 추가할 수 있는 인쇄 프로파일의 최대 개수를 20개라고 답했습니다.", "hit": true, "abstained": false, "seconds": 2.04095680010505}
+{"id": "R2-P18", "verdict": "wrong", "reason": "answerable question, abstained", "hit": false, "abstained": true, "seconds": 2.0926359000150114}
+{"id": "R2-P19", "verdict": "correct", "reason": "자동 재다이얼 설정 시 회선이 통화 중이면 다시 걸며, 기본 설정이 켜짐이고 5분 간격으로 최대 3회 재다이얼한다고 답해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 3.0633010000456125}
+{"id": "R2-P20", "verdict": "correct", "reason": "최대 2개이며 [5.] 또는 [6.] 자리에 저장한다는 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 1.947504400042817}
+{"id": "R2-P21", "verdict": "correct", "reason": "PC 표시 이름의 최대 길이를 15문자라고 답해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 1.9931602999567986}
+{"id": "R2-P22", "verdict": "correct", "reason": "참조 답과 동일하게 동기화 간격을 1~168시간으로 답했습니다.", "hit": true, "abstained": false, "seconds": 1.8284859999548644}
+{"id": "R2-P23", "verdict": "correct", "reason": "최상의 인쇄 품질을 위한 온도 범위인 20~33°C를 정확히 답했습니다.", "hit": true, "abstained": false, "seconds": 2.080175500130281}
+{"id": "R2-P24", "verdict": "correct", "reason": "[기기 정보]에서 [펌웨어 업데이트]를 선택하는 순서가 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.2638341998681426}
+{"id": "R2-P25", "verdict": "correct", "reason": "두 모델에서 표시되는 메시지를 참조 답과 일치하게 제시했습니다.", "hit": true, "abstained": false, "seconds": 2.231374400202185}
+{"id": "R2-P26", "verdict": "correct", "reason": "두 모델의 메뉴 경로와 1~60분 범위에서 시간을 선택·입력하는 방식이 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.751561100129038}
+{"id": "R2-P27", "verdict": "correct", "reason": "DCP-T730DW의 [흐리게]/[진하게]와 MFC-T930DW의 [밝게]/[중간]/[진하게]를 모두 정확히 제시했습니다.", "hit": true, "abstained": false, "seconds": 2.1637383000925183}
+{"id": "R2-P28", "verdict": "correct", "reason": "선택 가능한 모든 간격과 끄기를 제시했고, 50개의 작업이 저장되면 인쇄된다고 답했습니다.", "hit": true, "abstained": false, "seconds": 2.4328581001609564}
+{"id": "R2-P29", "verdict": "correct", "reason": "이미지 번호 입력은 쉼표·하이픈 포함 최대 12자이고, 색인 시트에 파일 이름이 제대로 인쇄되려면 20자 이하여야 한다고 답해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.2485766999889165}
+{"id": "R2-P30", "verdict": "correct", "reason": "릴레이 도메인으로 신뢰할 수 있는 도메인 이름을 지정하고 최대 10개까지 등록할 수 있다고 답해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.1640816999133676}
+{"id": "R2-P31", "verdict": "correct", "reason": "최대 10개 문서와 총 20MB 한도를 제시했고, 기본 설정에서 이메일 내용과 첨부 파일을 모두 인쇄한다고 답했습니다.", "hit": true, "abstained": false, "seconds": 2.397289599990472}
+{"id": "R2-E01", "verdict": "correct", "reason": "참조 답의 최대 길이인 15자와 일치합니다.", "hit": true, "abstained": false, "seconds": 2.154542700154707}
+{"id": "R2-E02", "verdict": "correct", "reason": "참조 답과 같이 봉투 최대 장수를 10장으로 답했습니다.", "hit": true, "abstained": false, "seconds": 2.4965399999637157}
+{"id": "R2-E03", "verdict": "correct", "reason": "참조 답과 같이 [Scan to PC (PC로 스캔)] 다음 [Image (이미지)]를 선택하라고 안내했습니다.", "hit": true, "abstained": false, "seconds": 1.9205966999288648}
+{"id": "R2-E04", "verdict": "correct", "reason": "팩스 메뉴의 그룹 설정으로 들어가는 절차와 최대 20개라는 그룹 수가 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.0263177000451833}
+{"id": "R2-E05", "verdict": "wrong", "reason": "answerable question, abstained", "hit": false, "abstained": true, "seconds": 2.144532599952072}
+{"id": "R2-E06", "verdict": "correct", "reason": "수동 급지 슬롯은 지원되지 않으며 특수 용지는 다용도 용지함을 사용한다고 답해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.2332770000211895}
+{"id": "R2-E07", "verdict": "correct", "reason": "Wi-Fi 버튼을 누른 뒤 [WLAN 복구]를 선택하고 OK를 누르라는 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.293832799885422}
+{"id": "R2-E08", "verdict": "correct", "reason": "DCP-T830DW의 USB 포트가 제품 내부, 스캐너 커버 안쪽에 있다고 답해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.3682774000335485}
+{"id": "R2-E09", "verdict": "correct", "reason": "남은 잉크가 최소 라인 이하일 때 다시 채운다고 답해 참조 답과 일치합니다.", "hit": false, "abstained": false, "seconds": 2.5243594001512975}
+{"id": "R2-E10", "verdict": "correct", "reason": "no-answer question, abstained", "hit": null, "abstained": true, "seconds": 2.61881610006094}
+{"id": "R2-E11", "verdict": "correct", "reason": "no-answer question, abstained", "hit": null, "abstained": true, "seconds": 2.4059091000817716}
+{"id": "R2-E12", "verdict": "correct", "reason": "no-answer question, abstained", "hit": null, "abstained": true, "seconds": 2.0154281998984516}
+{"id": "R2-E13", "verdict": "correct", "reason": "두 모델의 최대 절전 모드 소비 전력을 각각 약 0.6W와 약 0.7W로 정확히 답했습니다.", "hit": true, "abstained": false, "seconds": 2.4004300001543015}
+{"id": "R2-E14", "verdict": "correct", "reason": "DCP-T530DW의 사진 용지는 인쇄면 아래로 향하게 넣고 최대 20매까지 넣는다고 정확히 답했습니다.", "hit": true, "abstained": false, "seconds": 2.430745800025761}
+{"id": "R2-E15", "verdict": "correct", "reason": "용지함을 끝까지 밀어 잠그고 제품 뒷면의 용지 걸림 해제 커버가 닫혔는지 확인하라고 참조 답과 일치하게 안내했습니다.", "hit": true, "abstained": false, "seconds": 3.1405352000147104}
+{"id": "R2-E16", "verdict": "correct", "reason": "MFC-T930DW는 최대 6개이고 DCP-T835DW에는 팩스 기능이 없다고 답해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.4123903000727296}
+{"id": "R2-E17", "verdict": "correct", "reason": "참조 답의 최대 길이인 20자와 일치합니다.", "hit": true, "abstained": false, "seconds": 2.2449318999424577}
+{"id": "R2-E18", "verdict": "correct", "reason": "잉크가 흐르지 않거나 느릴 때 병을 조심스럽게 분리한 뒤 다시 삽입하라고 안내해 참조 답과 일치합니다.", "hit": false, "abstained": false, "seconds": 2.6881818999536335}
+{"id": "R2-E19", "verdict": "correct", "reason": "계속 모드에서 메모리에 저장 가능한 최대 팩스 수를 참조 답과 같은 500개로 답했습니다.", "hit": true, "abstained": false, "seconds": 1.7934618999715894}
+{"id": "R2-E20", "verdict": "correct", "reason": "참조 답과 같이 MFC-T930DW의 PC Fax 수신 기능은 macOS에서 지원되지 않는다고 답했습니다.", "hit": true, "abstained": false, "seconds": 2.0918000999372452}
+{"id": "R2-E21", "verdict": "correct", "reason": "첫 화면에서 FTP 방식을 선택한 뒤 프로파일을 고른다는 참조 답의 핵심과 일치합니다.", "hit": false, "abstained": false, "seconds": 2.6661488998215646}
+{"id": "R2-E22", "verdict": "correct", "reason": "AirPrint를 사용하고 제품용 Mac 드라이버는 제공되지 않는다고 안내해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.133434300078079}
+{"id": "R2-E23", "verdict": "correct", "reason": "제품 제어판으로 초기 설정을 계속하는 방법으로 [Set up using LCD (LCD를 사용해 설정)]을 안내해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 3.0012916999403387}
+{"id": "R2-E24", "verdict": "correct", "reason": "MFC-L2805DW는 온훅, MFC-L2885DW는 [픽업]이라고 참조 답과 일치하게 답했습니다.", "hit": true, "abstained": false, "seconds": 2.2593064000830054}
+{"id": "R2-E25", "verdict": "partial", "reason": "벨 시간 설정 메뉴와 외선 전화에서 온훅을 누르는 방법은 맞지만, 질문에서 함께 묻는 내선 전화 수신 코드 #51을 빠뜨렸습니다.", "hit": true, "abstained": false, "seconds": 5.274399999994785}
+{"id": "R2-E26", "verdict": "correct", "reason": "DCP-T730DW의 Wi-Fi 버튼이 유휴 상태에서 무선 설정을 구성하는 데 사용된다는 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.3105315000284463}
+{"id": "R2-E27", "verdict": "correct", "reason": "한국 MFC-L2805DW의 동봉 토너 수명을 약 3,000페이지로 답해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.482419499894604}
+{"id": "R2-E28", "verdict": "correct", "reason": "사진 파일 확장자는 .JPG이며 USB 메모리에서 최대 999개까지 읽는다고 답해 참조 답과 일치합니다.", "hit": true, "abstained": false, "seconds": 2.3678270999807864}
+{"id": "R2-E29", "verdict": "correct", "reason": "원본 급지 위치를 ADF, 용지 크기를 A4로 정확히 답했고, 자동 양면 복사 지원 제품군에 MFC-L2885DW와 MFC-L2880DW 계열을 포함했습니다.", "hit": true, "abstained": false, "seconds": 2.9702452002093196}
+{"id": "R2-E30", "verdict": "correct", "reason": "MFC-T930DW는 Progressive JPEG를 제외한 JPEG를 지원한다고 했고, DCP-T830DW는 직접 사진 인쇄 기능을 지원하지 않는다고 밝혔습니다.", "hit": true, "abstained": false, "seconds": 3.7621969000902027}

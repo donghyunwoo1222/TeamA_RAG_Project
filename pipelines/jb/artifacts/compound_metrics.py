@@ -31,7 +31,8 @@ LOG = ROOT / "data" / ".logs" / "jb" / "retrieval.jsonl"
 OUT = ROOT / "data" / ".eval" / "compound_baseline"
 SET_FILE = ROOT / "pipelines" / "jb" / "artifacts" / "compound_eval.jsonl"
 K = 8
-STAGE_ORDER = ("rerank", "hybrid", "vector", "bm25")
+# "compound" (compound Step 3): the merged per-part ranking whose first 8 parents are the LLM allocation.
+STAGE_ORDER = ("compound", "rerank", "hybrid", "vector", "bm25")
 
 
 def read_jsonl(path):
@@ -143,7 +144,9 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser()
     parser.add_argument("--configs", nargs="+", required=True)
+    parser.add_argument("--out", default=str(OUT), help="output folder (default data/.eval/compound_baseline)")
     args = parser.parse_args()
+    out_dir = Path(args.out)
     questions = {r["id"]: r for r in read_jsonl(SET_FILE)}
     parent_of, pages = chunk_maps()
     report, lines = {}, []
@@ -170,9 +173,9 @@ def main():
             overall = " / ".join(str(c["verdict"]) for c in cells)
             lines.append(f"| {qid} | {cells[0]['type']} | {hits} | {verd} | {overall} |")
         lines.append("")
-    OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / "item_metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
-    (OUT / "item_metrics.md").write_text("\n".join(lines), encoding="utf-8")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "item_metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+    (out_dir / "item_metrics.md").write_text("\n".join(lines), encoding="utf-8")
     print("\n".join(lines))
     return 0
 

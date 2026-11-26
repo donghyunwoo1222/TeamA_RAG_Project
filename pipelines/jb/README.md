@@ -79,7 +79,7 @@ $ragPython = '.\.venv\Scripts\python.exe'
 | --- | --- | --- | --- | --- |
 | 쿼리 리라이트 | `rewrite` | `None` (꺼짐, 11/25부터) | 켜면(`{"mode": "multi", "max_queries": 3}`) `gpt-6-luna` 1회(5초 제한)로 설명서 용어 질의 2개를 만들고, 원 질문과 각각 Hybrid 검색한 뒤 RRF로 합침. round2-pre 60문항에서 끈 쪽이 Answer 같음, Evidence@5 +0.037, P95 -4초, 질문당 입력 -474토큰이라 끔 | `stage4_rewrite.md` |
 | LLM 리랭킹(검색 C′) | `rerank` | `{"model": "gpt-6-luna", "top_n": 20, "input": "child"}` | 상위 부모 20개를 걸린 작은 청크 앞 400자로 보여 주고 `gpt-6-luna` 1회(8초 제한)로 다시 정렬. 실패하면 Hybrid 순서 | `stage4_llm_rerank.md` |
-| 답변 생성 | `prompt_version`, `llm_evidence` | `"v3"`, `{"k": 8}` | 서로 다른 부모 8개를 `[1]`~`[8]`로 붙여 `gpt-6-luna` 1회 | `stage4_baseline.md` |
+| 답변 생성 | `prompt_version`, `llm_evidence` | `"v3"`, `{"k": 3}` (11/25부터, 이전 8) | 서로 다른 부모 3개를 `[1]`~`[3]`로 붙여 `gpt-6-luna` 1회. round2-pre에서 LLM 인용이 모두 1~3번째였고, k 8 대비 생성 입력이 질문당 약 1,890토큰 줄고 점수 유지 | `stage4_baseline.md` |
 | 거절 | `abstain` | `threshold 0.0261`, `text_rule: True` | `[NO_ANSWER]` 표식, 거절 문장으로만 된 답, 점수 거절(안전망), 범위 밖 모델 → `abstained: true`, `evidence: []` | `stage4_abstain.md` |
 | 근거 순서 | `evidence_order` | `"cited_first"` | 답 끝의 `근거: [2][7]` 줄(응답 answer에서는 지움)로 인용한 부모의 쪽을 evidence 앞에 둠 | `stage4_cited_evidence.md` |
 | 같은 질문 캐시 | `cache` | 둘 다 `False` | 공식 평가는 한 질문을 한 번만 물어 효과가 없으므로 끔. 데모·재시도에서만 켬 | `stage4_cache.md` |

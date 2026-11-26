@@ -70,7 +70,7 @@ DERIVED = {
 # Read from the index meta at answer time: overriding them here would change nothing (rebuild instead).
 INDEX_KEYS = {"retriever", "chunking", "embedder", "hybrid"}
 # Read from jb.DEFAULTS by answer() at call time (no derived constant).
-CALL_TIME_KEYS = {"evidence_order", "rewrite", "cache", "rerank"}
+CALL_TIME_KEYS = {"evidence_order", "rewrite", "cache", "rerank", "compound"}
 
 # ---------------------------------------------------------------- judge prompt
 JUDGE_PROMPT_VERSION = "j3"   # j2 -> j3: page references in the key are locations, not values (D1-15)
