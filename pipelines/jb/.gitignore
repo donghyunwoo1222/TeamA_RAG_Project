@@ -39,5 +39,7 @@
 !/artifacts/compound_k_sim.py
 !/artifacts/compound_rank_diff.py
 !/artifacts/compound_answer.py
+!/artifacts/compound_retry.py
+!/artifacts/compound_retry.md
 /.venv/
 __pycache__/
