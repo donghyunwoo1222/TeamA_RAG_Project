@@ -665,6 +665,36 @@ def generate(client, question, pages, draft, embedding_model, *, grounding=None)
     return {**result, "retrieved_chunk_ids": list(context), "usage": usage(response, embedding_model)}
 
 
+def borrow_sibling_pages(output, offered, grounding, shared):
+    """v2: a compound item may cite a page that the same request sent for another item.
+
+    The page keeps its own excerpt and model scope; an item that names models needs the
+    page's trusted scope to cover them.
+    """
+    cited = list(output["citations"])
+    if output.get("limitation"):
+        cited.append(output["limitation"]["page"])
+    extra = [page for page in dict.fromkeys(cited) if page not in offered and page in shared]
+    if grounding is None or not extra:
+        # Without trusted page scopes (no row grounding) each item keeps to its own pages.
+        return offered, grounding
+    requested = set(grounding["requested_models"])
+    offered, scopes = dict(offered), {}
+    for page in extra:
+        source, source_grounding = shared[page]
+        if source_grounding is None:
+            continue
+        models = set(source_grounding["source_models"].get(page, ()))
+        if requested and not requested <= models:
+            continue
+        offered[page] = source
+        scopes[page] = sorted(models)
+    if not scopes:
+        return offered, grounding
+    record_evaluation_event("sibling_page_citation")
+    return offered, {**grounding, "source_models": {**grounding["source_models"], **scopes}}
+
+
 def generate_compound(client, question, requests, embedding_model):
     items, contexts, properties, sources = {}, {}, {}, {}
     needed = {"rows": False, "qsg": False}
@@ -705,9 +735,15 @@ def generate_compound(client, question, requests, embedding_model):
     )
     output, response = request_answer(client, request, schema, instructions, kind="compound_answer")
     lines, evidence_by_item, retrieved = [], [], {}
+    shared = {}
+    for (key, context), (_, _, _, grounding) in zip(contexts.items(), requests, strict=True):
+        for page, source_id in items[key]["pages"].items():
+            shared.setdefault(page, ({**context[page], "text": request["source_texts"][source_id]}, grounding))
     for (key, context), (item, _, draft, grounding) in zip(contexts.items(), requests, strict=True):
         offered = {page: {**context[page], "text": request["source_texts"][source_id]}
                    for page, source_id in items[key]["pages"].items()}
+        if answer_policy() == "v2":
+            offered, grounding = borrow_sibling_pages(output[key], offered, grounding, shared)
         result = validate_answer(output[key], item, offered, draft, grounding,
                                  explicit_model_limit=True, original_question=question)
         retrieved.update(dict.fromkeys(context))

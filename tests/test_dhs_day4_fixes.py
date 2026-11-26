@@ -48,5 +48,40 @@ class Day4FixesTest(unittest.TestCase):
         self.assertEqual(ink_phone_model(skip), "MFC-T930DW")
 
 
+    def test_compound_item_may_cite_sibling_page(self):
+        # D4-25: item 2 cites p440, which the same request sent for item 1.
+        key = "MAN-INKJET-CVT830#p440"
+        page = {"document_id": "MAN-INKJET-CVT830", "pdf_page": 440, "text": "자동 전원 끄기 Off"}
+        grounding = {"requested_models": ["MFC-T930DW"], "unknown_models": [], "source_models": {}, "rows": {}}
+        sibling = {**grounding, "source_models": {key: ["MFC-T930DW"]}}
+        output = {"citations": [key], "limitation": None}
+        offered, scoped = official.borrow_sibling_pages(output, {}, grounding, {key: (page, sibling)})
+        self.assertIn(key, offered)
+        self.assertEqual(scoped["source_models"][key], ["MFC-T930DW"])
+        # A sibling page scoped to other models is not borrowed.
+        other = {**grounding, "source_models": {key: ["DCP-T530DW"]}}
+        offered, _ = official.borrow_sibling_pages(output, {}, grounding, {key: (page, other)})
+        self.assertNotIn(key, offered)
+
+    def test_cross_line_first_step_keeps_procedure(self):
+        # D4-09: the inkjet page alone cannot list the laser model; its steps must stay.
+        from pipelines.dhs.generation_evidence import relevant_excerpt
+        question = "레이저 HL-L2464DW와 잉크젯 DCP-T730DW의 WPS PIN 메뉴까지 들어가는 첫 단계는 어떻게 다르며 PIN은 몇 자리인가요?"
+        text = "\n".join(["Home > 네트워크 > WPS PIN", "PIN 방법 설명입니다.", "DCP-T730DW", "1. Wi-Fi을 누릅니다.",
+                          "2. [WPS/PIN Code]를 선택합니다.", "3. 설정을 선택합니다.", "4. LCD에 8자리 PIN이 표시됩니다.",
+                          "5. IP 주소를 입력합니다.", "6. 화면 지침을 따릅니다."] * 2)
+        with patch.dict(os.environ, {"DH_EVIDENCE_RERANK": "on"}):
+            self.assertIn("1. Wi-Fi을 누릅니다.", relevant_excerpt(text, question, lambda line: "PIN" in line))
+
+    def test_named_guide_adds_guide_steps_for_the_model(self):
+        # D4-07: the question names the quick setup guide; its laser steps become candidates.
+        from pipelines.dhs import named_guide_candidates
+        index = {"chunks": [{"document_id": "QSG-LASER-CVL2480", "pdf_page": 2}], "idf": {}, "postings": {}}
+        with patch("pipelines.dhs.lexical_ranking", return_value=[0]):
+            self.assertEqual(named_guide_candidates(index, "HL-L2464DW 빠른 설정 가이드는 실패 시 무엇을 하나요?"), [0])
+            self.assertEqual(named_guide_candidates(index, "HL-L2464DW 무선 설정 실패 시 무엇을 하나요?"), [])
+            self.assertEqual(named_guide_candidates(index, "DCP-T730DW 빠른 설정 가이드는 무엇을 하나요?"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

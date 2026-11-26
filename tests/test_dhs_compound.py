@@ -1,3 +1,4 @@
+import os
 import json
 from types import SimpleNamespace
 import unittest
@@ -94,6 +95,9 @@ class CompoundAnswerTest(unittest.TestCase):
         self.assertEqual(len(result["evidence"]), 1)
         self.assertEqual(result["answer"].count("PDF 10쪽"), 2)
 
+    # v1: an item may cite only its own pages. Under DH_ANSWER_POLICY=v2 a page sent for a
+    # sibling item with a matching model scope is accepted (test_dhs_day4_fixes).
+    @patch.dict(os.environ, {"DH_ANSWER_POLICY": "v1"})
     def test_invalid_item_proof_preserves_the_supported_item(self):
         for invalid in (
             self.output("컬러는 지원하지 않습니다.", self.second),
