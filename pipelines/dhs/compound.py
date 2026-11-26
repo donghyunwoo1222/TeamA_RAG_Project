@@ -6,8 +6,11 @@ import re
 # A question ending can also introduce another request in the same sentence.
 # Require an interrogative in that clause; punctuation and conjunctions alone
 # also occur in ordinary comparisons, conditions and lists.
+# "~는지/~인지" without a comma is usually an embedded clause ("어떤 상태인지 먼저
+# 확인해야 하나요?", "언제 채워야 하는지 창으로 확인하고"), so it ends a request
+# only when a comma follows.
 QUESTION_END = re.compile(
-    r"[?？]|(?:이고|이며|는지|인지|(?<=얼마)고)(?=,?\s)|"
+    r"[?？]|(?:이고|이며|(?<=얼마)고)(?=,?\s)|(?:는지|인지)(?=,)|"
     r"(?:나요|니까|까요|인가요|인가)(?=[.!。\n]|\s)"
 )
 ASK = re.compile(
