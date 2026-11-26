@@ -1,10 +1,36 @@
+import os
 import unittest
+from unittest.mock import patch
 
 from pipelines import dhs
 from pipelines.dhs.manual_rows import add_row_evidence, capacity_answer, generation_grounding, restore_rows
+from pipelines.dhs.official import answer_input
 
 
 class CapacityAndStepTest(unittest.TestCase):
+    def test_dedup_keeps_raw_row_evidence_and_omits_the_duplicate_summary(self):
+        model = "MFC-L2885DW"
+        doc = "MAN-LASER-CVL2508"
+        question = f"{model} 동보 전송의 최대 위치는 몇 개인가요?"
+        chunks = [{
+            "document_id": doc, "pdf_page": 1,
+            "text": f"Home > 부록 > 사양\n일반 사양\n• {model}\n팩스 사양\n동보 전송 • ({model})\n250 위치",
+        }]
+        row_index = dhs.lexical_index(restore_rows(chunks, [doc]))
+        pages = add_row_evidence(chunks, question, row_index, [0])
+        grounding = generation_grounding(question, pages, row_index)
+        key = f"{doc}#p1"
+        summary = f"행 요약: {model} → 250 위치"
+        with patch.dict(os.environ, {"DH_EVIDENCE_DEDUP": "off"}):
+            request, context, _, _ = answer_input(question, pages, {"abstained": True}, grounding)
+        self.assertIn(summary, request["pages"][key].splitlines())
+        with patch.dict(os.environ, {"DH_EVIDENCE_DEDUP": "on"}):
+            request, context, _, _ = answer_input(question, pages, {"abstained": True}, grounding)
+        self.assertIn(summary, context[key]["text"])
+        self.assertNotIn("행 요약:", request["pages"][key])
+        self.assertIn("250 위치", request["pages"][key].splitlines())
+        self.assertEqual(request["grounding"]["rows"], grounding["rows"])
+
     def test_capacity_uses_each_named_item_with_its_own_value(self):
         model = "MFC-L2885DW"
         doc = "MAN-LASER-CVL2508"

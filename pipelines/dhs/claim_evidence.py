@@ -29,6 +29,13 @@ TONER_ORDER = re.compile(
     r"주문(?:해\s*두|하세요|하십시오|하는\s*(?:것|게))"
 )
 TONER_NO_ORDER = re.compile(r"주문(?:할\s*필요(?:가)?\s*없|하지\s*않아도)")
+# "[토너 교체]가 표시될 때 … 사용할 수 있도록" or "… 때 사용할 새 토너" names when the ordered
+# cartridge is used, not when to order.
+TONER_READY = re.compile(
+    r"\[?토너\s*교체\]?\s*(?:메시지)?(?:가|이)?\s*(?:표시될|나타날|뜰)\s*(?:때|경우)[^.,]*?"
+    r"(?:수\s*있도록|대비(?:해|하여)|위해(?:서)?"
+    r"|(?:사용|교체)할\s*(?=(?:새|교체용)?\s*(?:토너|카트리지))|쓸\s*(?=(?:새|교체용)?\s*(?:토너|카트리지)))"
+)
 TONER_CLAUSE_BREAK = re.compile(r"[.!?。;\n]|(?:(?<=지만)|(?<=으나)|(?<=는데)|(?<=이며)|(?<=이고))[ \t]*,?[ \t]*")
 MESSAGE_TABLE_GROUP = re.compile(
     r"^((?:[A-Z]+-[A-Z0-9]+/\s*\n?)*[A-Z]+-[A-Z0-9]+)\s*\n오류 메시지 원인 조치$", re.M
@@ -225,6 +232,10 @@ def toner_status_supported(task, answer, text, requested):
         scopes = set(TONER_STATUS.findall(clause))
         continues, stops = TONER_CONTINUES.search(clause), TONER_STOPS.search(clause)
         orders, no_order = TONER_ORDER.search(clause), TONER_NO_ORDER.search(clause)
+        ready = TONER_READY.search(clause)
+        if (orders and ready and ready.end() <= orders.start()
+                and not (continues or stops or no_order)):
+            scopes = set(TONER_STATUS.findall(clause[:ready.start()] + clause[ready.end():]))
         if len(scopes) > 1:
             if continues or stops or orders or no_order:
                 return False

@@ -339,6 +339,16 @@ def answer_input(question, pages, draft, grounding, *, original_question=None):
     }
     grounding_instructions = ""
     if grounding is not None:
+        if evidence_dedup():
+            # A restored row already in grounding.rows need not repeat as its summary line.
+            summaries = {
+                row_id: f"행 요약: {', '.join(row['models'])} → {row['display']}"
+                for row_id, row in grounding["rows"].items() if row["models"] and "display" in row
+            }
+            for key, excerpt in request["pages"].items():
+                duplicates = {summaries[row_id] for row_id in context[key].get("row_sources", {}) if row_id in summaries}
+                if duplicates:
+                    request["pages"][key] = "\n".join(line for line in excerpt.split("\n") if line not in duplicates)
         request["grounding"] = {
             **grounding,
             "source_models": {key: models for key, models in grounding["source_models"].items() if key in request["pages"]},
@@ -377,6 +387,10 @@ def answer_input(question, pages, draft, grounding, *, original_question=None):
 
 def lean_prompt():
     return get_setting("DH_LEAN_PROMPT", "off") == "on"
+
+
+def evidence_dedup():
+    return get_setting("DH_EVIDENCE_DEDUP", "off") == "on"
 
 
 def prompt_rules(request, grounding):
