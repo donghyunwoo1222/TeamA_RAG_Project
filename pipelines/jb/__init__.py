@@ -71,6 +71,9 @@ MANUAL_LABELS = {
 MODEL = re.compile(r"\b(?:DCP|MFC|HL)-[A-Z0-9]+\b", re.ASCII | re.I)
 MODEL_GROUP = re.compile(r"((?:DCP|MFC|HL)-[A-Z0-9]+(?:/\s*(?:DCP|MFC|HL)-[A-Z0-9]+)*)")
 QUIET_MODE = re.compile(r"인쇄\s*소음|(?:정숙|저소음)\s*모드|quiet\s*mode", re.I)
+# Quiet-mode questions that are NOT "how do I turn it on" (11/26, D4-19: "저소음 모드는 이미 꺼 둔 상태입니다"
+# got the extracted turn-on route): the mode is said to be off / turned off. These go to the LLM.
+QUIET_MODE_OFF = re.compile(r"(?:정숙|저소음)\s*모드[^.?!]{0,12}?(?:꺼|끈|끄|해제|off)|이미\s*(?:꺼|끈)", re.I)
 
 # ---------------------------------------------------------------- configuration (stage-3 defaults, fixed in Step 7)
 # The one place that fixes the stage-3 search configuration. Evidence: artifacts/stage3_summary.md.
@@ -129,8 +132,8 @@ DEFAULTS = {
     # the same top_n parents with the local cross-encoder of stage 3 (rerank.local_rerank, full small-chunk
     # text, 0 LLM tokens; the model loads on the first question). Stage 3 (Gemini embeddings, extended set):
     # C n20 [text] MRR 0.741 vs Hybrid 0.755, rerank 750 ms median on cuda. Not measured on the current
-    # index. Taken back out the same evening (user decision): default off, the bge option stays available.
-    "rerank": None,
+    # index. Taken out and turned back on the same evening (user decision). Set None to turn it off.
+    "rerank": {"model": "BAAI/bge-reranker-v2-m3", "top_n": 20, "input": "child"},
     # threshold: extended + dev sets, 0 false rejections. text_rule (stage-4 Step 2): an LLM answer made only
     # of refusal sentences ("확인되지 않습니다" ..., is_refusal) -> abstained=true. True keeps the behaviour of
     # 59bb9e2 (always on); False = marker-only abstention. Read at answer time; is_refusal() is logged either
@@ -175,14 +178,20 @@ DEFAULTS = {
     # Default 2 since 11/26 (user decision, not measured yet).
     # k 4 since 11/26 (rerank off: the answer page sat 4th in D4-08 / D4-20 runs); "max" caps per_ask (6 with
     # evidence clipped to ~400 tokens keeps a 3-ask question near 2,600 tokens). Token budget ~2,000.
-    "llm_evidence": {"k": 4, "per_ask": 2, "max": 6},
+    # "per_model" (11/26, D4-09: bge put three laser p.283 parents first, so the inkjet DCP-T730DW part got one
+    # parent and was answered "확인되지 않습니다"): with 2+ question models, each model first gets its best
+    # per_model parents (parent applicable_models), then the slots left follow the rank order. k is unchanged.
+    "llm_evidence": {"k": 4, "per_ask": 2, "max": 6, "per_model": 2},
     # Evidence clip (11/26, token budget): a parent longer than "tokens" (o200k) is sent as its first "head"
     # tokens (section start, table header) + " … " + a window around the small chunk the search matched
     # (starting "before" tokens above it). Parents within the limit are sent whole. None = whole parent (up to
     # EVIDENCE_TOKEN_CAP). Read at answer time; logged as generation.evidence_clipped.
     # 400 since 11/26: offline on the 11/26 20:40 D4 run (top 4 parents, no API), 300 dropped answer facts in
     # 3 of 30 questions (D4-06 / 09 / 26), 350 in 2, 400 in none; evidence 1,217 -> 1,135 tokens per question.
-    "evidence_clip": {"tokens": 400, "head": 60, "before": 40},
+    # Off since 11/26 21:43 run (bge rerank): 400 cut the answer sentence of D4-07 (QSG s8 "재시작"), D4-20
+    # (p.628 "WPA2-PSK") and D4-21 (p.284 "네 자리") for about 80 tokens saved per question. Option kept:
+    # {"tokens": 400, "head": 60, "before": 40}.
+    "evidence_clip": None,
     # Response evidence order (stage-4 Step 3, D1-07 / D1-30: the answer parent was 7th-8th of the LLM's 8,
     # outside the 5 scored pages). "retrieval" = top EVIDENCE_K distinct pages in rank order (unchanged).
     # "cited_first" = the LLM evidence is numbered [1]..[N], the model ends with "근거: [2][7]" (removed from
@@ -1453,6 +1462,34 @@ def ask_llm_k(question, n_models=0, config=None):
     return max(LLM_EVIDENCE_K, min(cap, asks * int(per_ask))), asks
 
 
+def balance_by_model(candidates, parents, targets, k, per_model=None):
+    """(candidates reordered so that the first k hold each target model's best per_model parents, models
+    filled) - only for 2+ targets; otherwise the list as is. Kept picks stay in rank order; the rest follow."""
+    if per_model is None:
+        per_model = (DEFAULTS.get("llm_evidence") or {}).get("per_model")
+    targets = sorted(targets or ())
+    if not per_model or len(targets) < 2 or not k:
+        return list(candidates), {}
+    chosen, counts = [], {m: 0 for m in targets}
+    for model in targets:
+        for pos, item in enumerate(candidates):
+            if counts[model] >= per_model or len(chosen) >= k:
+                break
+            models = parents.get(item.get("parent_chunk_id"), {}).get("applicable_models") or ()
+            if model in models and pos not in chosen:
+                chosen.append(pos)
+                counts[model] += 1
+    for pos in range(len(candidates)):                      # remaining slots: rank order
+        if len(chosen) >= k:
+            break
+        if pos not in chosen:
+            chosen.append(pos)
+    picked = sorted(chosen)
+    rest = [i for i in range(len(candidates)) if i not in set(picked)]
+    order = picked + rest
+    return [candidates[i] for i in order], {"per_model": counts, "moved": [i for i in picked if i >= k]}
+
+
 def llm_parents(candidates, chunks, parents, k=None):
     """The first k candidates (distinct parents, rank order; to_evidence already dedupes parents), pages set
     as in evidence_pages(). Two parents on one page both stay: they hold different rows of that page."""
@@ -2384,7 +2421,8 @@ def _answer(question, request_id, started, state):
         text = ABSTAIN_TEXT
     else:
         kind, text = "guide", None
-        if not QUIET_MODE_VIA_LLM and len(result["targets"]) == 1 and QUIET_MODE.search(question):
+        if (not QUIET_MODE_VIA_LLM and len(result["targets"]) == 1 and QUIET_MODE.search(question)
+                and not QUIET_MODE_OFF.search(question)):
             model = next(iter(result["targets"]))
             for pos, item in enumerate(evidence):
                 extracted = quiet_mode_answer(parents[item["parent_chunk_id"]]["text"], model)
@@ -2398,7 +2436,12 @@ def _answer(question, request_id, started, state):
             else:
                 llm_k, n_asks = ask_llm_k(question, len(result.get("targets") or ()))
                 record["llm_k"] = {"asks": n_asks, "k": llm_k}
-            llm_evidence = llm_parents(candidates, chunks, parents, llm_k)
+            llm_candidates = candidates
+            if not compound and len(result.get("targets") or ()) >= 2:
+                llm_candidates, balance = balance_by_model(candidates, parents, result["targets"], llm_k)
+                if balance:
+                    record["llm_k"]["balance"] = balance
+            llm_evidence = llm_parents(llm_candidates, chunks, parents, llm_k)
             base_llm_evidence = llm_evidence             # before attach_neighbors (compound retry rebuilds it)
             part_owners = compound["owners"] if compound else None
             if NEIGHBOR.get("enabled"):

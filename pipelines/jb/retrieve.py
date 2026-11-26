@@ -17,6 +17,7 @@ kiwipiepy, rank_bm25 and sentence_transformers are imported lazily, so this modu
 """
 
 import json
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -315,8 +316,8 @@ def load_cross_encoder(model=RERANK_MODEL, device=None, max_length=RERANK_MAX_LE
         start = time.perf_counter()
         encoder = CrossEncoder(model, device=device, max_length=max_length)
         actual = getattr(encoder, "device", None) or device
-        print(f"rerank: {model} loaded on {actual} in {time.perf_counter() - start:.1f}s "
-              f"(batch {batch_size}, max_length {max_length})")
+        print(f"rerank: {model} loaded on {actual} in {time.perf_counter() - start:.1f}s "   # stderr: keeps --eval stdout JSONL clean
+              f"(batch {batch_size}, max_length {max_length})", file=sys.stderr)
         _CROSS_ENCODERS[key] = encoder
     return _CROSS_ENCODERS[key]
 

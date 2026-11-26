@@ -921,6 +921,32 @@ class NeighborTest(unittest.TestCase):
         with patch.object(jb, "LLM_EVIDENCE_K", 8):                      # never below k
             self.assertEqual(jb.ask_llm_k("A? B?", 1, cfg), (8, 2))
 
+    def test_balance_by_model(self):
+        """11/26 D4-09: 2+ question models -> each model's best per_model parents inside the first k."""
+        parents = {"L1": {"applicable_models": ["HL-L2464DW"]}, "L2": {"applicable_models": ["HL-L2464DW"]},
+                   "L3": {"applicable_models": ["HL-L2464DW"]}, "I1": {"applicable_models": ["DCP-T730DW"]},
+                   "I2": {"applicable_models": ["DCP-T730DW"]}, "X": {"applicable_models": []}}
+        cands = [{"parent_chunk_id": p} for p in ("L1", "L2", "L3", "X", "I1", "I2")]
+        out, info = jb.balance_by_model(cands, parents, {"HL-L2464DW", "DCP-T730DW"}, 4, 2)
+        self.assertEqual([c["parent_chunk_id"] for c in out[:4]], ["L1", "L2", "I1", "I2"])   # rank order kept
+        self.assertEqual(info["per_model"], {"DCP-T730DW": 2, "HL-L2464DW": 2})
+        self.assertEqual(len(out), 6)
+        same, none = jb.balance_by_model(cands, parents, {"HL-L2464DW"}, 4, 2)                # one model: as is
+        self.assertEqual(same, cands)
+        self.assertEqual(none, {})
+        out2, _ = jb.balance_by_model(cands, parents, {"HL-L2464DW", "DCP-T730DW"}, 4, None if False else 0)
+        self.assertEqual(out2, cands)                                                          # off
+
+    def test_quiet_mode_off_questions_go_to_llm(self):
+        """11/26 D4-19: a question saying quiet mode is already off is not a turn-on question."""
+        for q in ("DCP-T830DW로 사진을 테두리 없이 인쇄하니 느립니다. 저소음 모드는 이미 꺼 둔 상태입니다. 무엇을 바꿔야 하나요?",
+                  "MFC-L2805DW의 정숙 모드를 해제하려면 어떻게 하나요?"):
+            self.assertTrue(jb.QUIET_MODE.search(q) and jb.QUIET_MODE_OFF.search(q), q)
+        for q in ("DCP-T530DW에서 인쇄 소음을 줄이려면 어디에서 설정하나요? 켜면 인쇄 속도는 어떻게 되나요?",
+                  "MFC-L2805DW의 저소음 모드는 어떻게 켜나요?",
+                  "MFC-L2805DW에서 저소음 모드로 인쇄할 때 소비 전력은 얼마입니까?"):
+            self.assertIsNone(jb.QUIET_MODE_OFF.search(q), q)
+
     def test_evidence_clip(self):
         """evidence_clip (11/26): whole within the limit; else head + window around the matched small chunk."""
         encoding = jb.token_encoding()
@@ -949,12 +975,12 @@ class NeighborTest(unittest.TestCase):
         self.assertEqual(d["prompt_version"], "v6")                         # 11/26: compact v5 rules
         self.assertIs(d["abstain"]["text_rule"], True)
         self.assertEqual(d["abstain"]["threshold"], 0.0261)
-        self.assertEqual(d["llm_evidence"], {"k": 4, "per_ask": 2, "max": 6})  # 11/26 token budget
-        self.assertEqual(d["evidence_clip"], {"tokens": 400, "head": 60, "before": 40})
+        self.assertEqual(d["llm_evidence"], {"k": 4, "per_ask": 2, "max": 6, "per_model": 2})  # 11/26
+        self.assertIsNone(d["evidence_clip"])                                # off since 11/26 (D4-07/20/21)
         self.assertEqual(d["evidence_order"], "cited_first")
         self.assertIsNone(d["rewrite"])                                     # off since 11/26 (token budget)
         self.assertIsNone(d["compound"])                                    # compound Step 6: not adopted
-        self.assertIsNone(d["rerank"])                                      # off (11/26; bge option kept)
+        self.assertEqual(d["rerank"], {"model": "BAAI/bge-reranker-v2-m3", "top_n": 20, "input": "child"})   # local bge since 11/26
         self.assertEqual(d["cache"], {"answer": False, "query_embedding": False})
         self.assertIs(jb.RERANK, d["rerank"])
         jb.check_defaults()
@@ -2228,7 +2254,7 @@ class RerankTest(unittest.TestCase):
         self.assertEqual(failed["order"], [0, 1, 2])                # Hybrid order kept
 
     def test_default_off_and_config_check(self):
-        self.assertIsNone(jb.DEFAULTS["rerank"])                            # off (11/26; bge option kept)
+        self.assertEqual(jb.DEFAULTS["rerank"]["model"], "BAAI/bge-reranker-v2-m3")   # local bge since 11/26
         check = self.rr.check_config
         self.assertEqual(check(None), [])
         self.assertEqual(check(self.CONFIG), [])
