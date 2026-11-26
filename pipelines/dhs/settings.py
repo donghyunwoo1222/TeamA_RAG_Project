@@ -18,7 +18,7 @@ SETTINGS = {
     # Reserved for the 2026-11-26 workstreams (docs/2026-11-26-dhs-retrieval-token-workstreams.md);
     # each owner implements its behaviour. Until then the values are validated but unused.
     "DH_EVIDENCE_DEDUP": ("off", {"off", "on"}),  # B (implemented): drop row-summary lines already in grounding.rows
-    "DH_EVIDENCE_RERANK": ("off", {"off", "on"}),  # C: per-subquestion rerank and typed excerpts
+    "DH_EVIDENCE_RERANK": ("off", {"off", "on"}),  # C (implemented): other-line documents out, requested model branch whole
     "DH_INDEX_VERSION": ("v2", {"v2", "v3"}),  # E: v3 index with brochures
     "DH_EMBED_CACHE": ("off", {"off", "on"}),  # A2: query embedding and search cache for internal tests
     "DH_DATA_DIR": (None, None),

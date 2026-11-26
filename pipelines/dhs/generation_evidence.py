@@ -4,6 +4,8 @@ from collections import Counter
 from math import log
 import re
 
+from .settings import get_setting
+
 
 ERROR_HEADER = "오류 메시지 원인 조치"
 ERROR_ROW = re.compile(r"^\[[^\]]+\]", re.M)
@@ -32,6 +34,20 @@ def required_pages(draft, grounding):
             keys.update(row["scope"])
             keys.update(key for notes in row["notes"].values() for key in notes)
     return keys
+
+
+def evidence_rerank():
+    return get_setting("DH_EVIDENCE_RERANK", "off") == "on"
+
+
+def model_documents(question, original_question=None):
+    """Documents whose model catalog covers a requested model, or None when no known model is named."""
+    from . import MODEL
+    from .setup_guide import INK, LASER, MODELS
+
+    catalog = {**MODELS, "MAN-INKJET-CVT830": MODELS[INK], "MAN-LASER-CVL2508": MODELS[LASER]}
+    models = {model.upper() for model in MODEL.findall(question) or MODEL.findall(original_question or "")}
+    return {doc for doc, scope in catalog.items() if models.intersection(scope.split())} or None
 
 
 def scoped_procedure_pages(question, context, grounding):
@@ -96,6 +112,29 @@ def error_excerpt(text, question):
     return None
 
 
+WRAPPED_MODELS = re.compile(r"/[ \t]*\n(?=(?:DCP|MFC|HL)-)")
+
+
+def model_branches(text, models):
+    """Split a page with per-model procedures into (lead, requested branches).
+
+    Branches are titled by a bare model list that repeats one of the page's
+    ">>" headers. Returns None unless a requested model has its own branch.
+    """
+    lines = WRAPPED_MODELS.sub("/", text).splitlines()
+    headers = {line[2:].strip() for line in lines if line.startswith(">>")}
+    starts = [index for index, line in enumerate(lines) if not line.startswith(">>") and line.strip() in headers]
+    if len(starts) < 2:
+        return None
+    from . import MODEL
+
+    kept = []
+    for start, end in zip(starts, [*starts[1:], len(lines)]):
+        if models.intersection(model.upper() for model in MODEL.findall(lines[start])):
+            kept.extend(lines[start:end])
+    return ("\n".join(lines[:starts[0]]), "\n".join(kept)) if kept else None
+
+
 def relevant_excerpt(text, question, score):
     text = REFERENCE_HEADER.split(text, maxsplit=1)[0].rstrip()
     lines = text.splitlines()
@@ -150,6 +189,10 @@ def select_excerpts(question, context, draft, grounding, original_question=None)
         required.update(key for key, text in texts.items() if "상단 (1)" in text and "봉투용지" in text)
     best = max(scores.values())
     first = next(iter(texts))
+    from . import MODEL
+
+    rerank = evidence_rerank()
+    models = {model.upper() for model in MODEL.findall(question) or MODEL.findall(original_question or "")}
     excerpts = {}
     for key, text in texts.items():
         error = error_excerpt(text, query)
@@ -163,8 +206,19 @@ def select_excerpts(question, context, draft, grounding, original_question=None)
             # Retain the strongest topic's complete procedure so lexical gaps
             # do not remove a condition or option. The short guide passages
             # already preserve step boundaries from indexing.
-            if scores[key] == best or key.startswith("QSG-"):
-                excerpts[key] = REFERENCE_HEADER.split(text, maxsplit=1)[0].rstrip()
+            full = scores[key] == best or key.startswith("QSG-")
+            body = REFERENCE_HEADER.split(text, maxsplit=1)[0].rstrip()
+            if rerank and (branches := model_branches(body, models)):
+                # Send the requested model's procedure whole, without other models' branches.
+                lead, kept = branches
+                excerpts[key] = f"{lead if full else relevant_excerpt(lead, query, score)}\n{kept}"
+            elif full:
+                excerpts[key] = body
             else:
                 excerpts[key] = relevant_excerpt(text, query, score)
-    return excerpts
+    if not rerank:
+        return excerpts
+    # Another product line's manual or guide cannot support the requested model.
+    documents = model_documents(question, original_question)
+    return {key: text for key, text in excerpts.items()
+            if documents is None or key in required or key.partition("#")[0] in documents}
