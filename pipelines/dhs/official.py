@@ -119,7 +119,63 @@ SCOPED_FEATURES = (
 )
 
 
+def answer_policy():
+    return get_setting("DH_ANSWER_POLICY", "v1")
+
+
+# v2: a question that challenges the user's premise or method, not whether a feature exists.
+PREMISE_QUESTION = re.compile(
+    r"충분|해야\s*하(?:나요|는가|나|죠|ㄹ까)|바꿔야|판단해도|맞는가|맞나요|같은가|같나요|동일하게|묶어도"
+    r"|바로\s*(?:써도|사용해도|쓸\s*수|사용할\s*수)|그대로\s*(?:넣어도|써도|계산)"
+)
+VALUE = re.compile(r"\d+(?:[.,]\d+)*")
+WORD = re.compile(r"[가-힣A-Za-z]{2,}")
+SENTENCE_BREAK = re.compile(r"(?<=[.!?。])\s+|\n")
+
+
+def numbers(text):
+    return {value.replace(",", "") for value in VALUE.findall(text)}
+
+
+def grounded_negative(question, answer, limitation, citations, context):
+    """DH_ANSWER_POLICY=v2: accept a negative answer only when the cited pages ground it.
+
+    G1  a cited page has an explicit limit sentence (EXPLICIT_LIMIT) sharing wording with the answer;
+    G2  every number in the answer comes from the cited pages or the question, at least one from the
+        pages, and any quoted limitation appears verbatim in its cited page (spec ranges and lists);
+    G3  the question challenges a premise or method ("충분한가", "바로 써도 되나요") rather than asking
+        whether the model has a feature.
+    Feature-absence claims without such grounding still abstain.
+    """
+    pages = [" ".join(context[key]["text"].split()) for key in citations if key in context]
+    if not pages:
+        return False
+    plain = re.sub(r"[*_`]", "", answer)
+    if limitation is not None:
+        page = context.get(limitation["page"])
+        quote = " ".join(limitation["quote"].split())
+        if limitation["page"] not in citations or page is None or not quote \
+                or quote not in " ".join(page["text"].split()):
+            return False
+    answer_words = set(WORD.findall(plain))
+    for text in pages:
+        for sentence in SENTENCE_BREAK.split(text):
+            if EXPLICIT_LIMIT.search(sentence) and len(answer_words & set(WORD.findall(sentence))) >= 2:
+                return True
+    in_pages = set().union(*(numbers(text) for text in pages))
+    claimed = numbers(plain)
+    if claimed and claimed <= in_pages | numbers(question) and claimed & in_pages:
+        return True
+    return bool(PREMISE_QUESTION.search(question))
+
+
 def limitation_supported(question, answer, limitation, citations, context):
+    if answer_policy() == "v2" and not _v1_limitation_supported(question, answer, limitation, citations, context):
+        return grounded_negative(question, answer, limitation, citations, context)
+    return _v1_limitation_supported(question, answer, limitation, citations, context)
+
+
+def _v1_limitation_supported(question, answer, limitation, citations, context):
     if limitation is None:
         return not NEGATIVE_ANSWER.search(re.sub(r"[*_]", "", answer))
 
@@ -428,7 +484,16 @@ def grounding_rules(rows_rules=True, qsg_rules=True):
     )
 
 
+POLICY_V2_INSTRUCTIONS = (
+    " 질문에 여러 하위 질문이나 판단이 있으면 하나씩 모두 답하세요. 일부만 원문으로 확인되면 확인된 부분은 근거와 함께 답하고"
+    " abstained=false로 반환하며, 확인되지 않은 부분만 확인할 수 없다고 밝히세요."
+    " 사양표의 범위나 목록과 비교해 불가로 판단했다면 limitation에 그 범위나 목록이 적힌 원문 줄을 그대로 인용하세요."
+)
+
+
 def request_answer(client, request, schema, instructions, *, kind="answer"):
+    if answer_policy() == "v2":
+        instructions += POLICY_V2_INSTRUCTIONS
     response = responses_create(
         client, kind,
         model=GENERATION_MODEL,
@@ -499,7 +564,7 @@ def validate_answer(output, question, context, draft, grounding, *, explicit_mod
                 rule = "negative_without_explicit_limit" if output["limitation"] is None else "unsupported_limitation"
                 record_evaluation_event(rule)
             if not abstained and explicit_model_limit and output["limitation"]:
-                abstained = not limitation_matches_models(question, output["limitation"], context)
+                abstained = not limitation_matches_models(question, output["limitation"], context, grounding)
                 if abstained:
                     record_evaluation_event("limitation_model_scope")
         elif limited:
@@ -523,7 +588,7 @@ def validate_answer(output, question, context, draft, grounding, *, explicit_mod
     }
 
 
-def limitation_matches_models(question, limitation, context):
+def limitation_matches_models(question, limitation, context, grounding=None):
     """Require an explicit model scope for a compound item's negative claim."""
     requested = set(MODEL_ID.findall(question.upper()))
     if not requested:
@@ -538,6 +603,9 @@ def limitation_matches_models(question, limitation, context):
 
         models = {model.upper() for scope in RELATED_MODELS.findall(original)
                   for model in MODEL_ID.findall(scope)}
+    if not models and answer_policy() == "v2" and grounding is not None:
+        # v2: a page without its own model line takes its scope from the trusted page/document map.
+        models = {model.upper() for model in grounding["source_models"].get(limitation["page"], ())}
     return bool(requested & models)
 
 
