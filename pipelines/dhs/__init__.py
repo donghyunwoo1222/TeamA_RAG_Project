@@ -8,9 +8,13 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
 
+from . import llm_log
 from .compound import identify_items
-from .official import ABSTENTION, EMBEDDING_MODEL, embed, generate, generate_compound, openai_client, record_evaluation_event
-from .settings import get_setting
+from .official import (
+    ABSTENTION, EMBEDDING_MODEL, EVALUATION_EVENTS, embed, generate, generate_compound, openai_client,
+    record_evaluation_event,
+)
+from .settings import get_setting, settings_summary, validate_settings
 from .setup_guide import INK, LASER, PAGE_COUNTS, guide_chunks, include_phone_scope, phone_scope_answer, referenced_step
 
 
@@ -811,7 +815,34 @@ def extracted_answer(question, results):
     }
 
 
+def startup_report():
+    """Validate every dhs setting up front and describe what this run uses (main.py prints it)."""
+    validate_settings()
+    return settings_summary()
+
+
 def answer(question):
+    """Answer one question; with DH_LLM_LOG on, its LLM calls and validation events are logged."""
+    with llm_log.trace(question) as current:
+        events = EVALUATION_EVENTS.get()
+        token = None
+        if current is not None and events is None:
+            events = []
+            token = EVALUATION_EVENTS.set(events)
+        start = len(events) if events is not None else 0
+        try:
+            result = answer_question(question)
+        finally:
+            if current is not None:
+                current.events = list(events[start:])
+            if token is not None:
+                EVALUATION_EVENTS.reset(token)
+        if current is not None:
+            current.finish(result)
+    return result
+
+
+def answer_question(question):
     if official_mode():
         client = openai_client()
         items = compound_items(question)

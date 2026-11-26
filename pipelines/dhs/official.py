@@ -5,6 +5,7 @@ from functools import lru_cache
 
 from .claim_evidence import MARGIN_LABEL, TONER_STOP_ASK, selected_citations, toner_status_task
 from .generation_evidence import select_excerpts
+from .llm_log import embeddings_create, responses_create
 from .settings import get_setting
 from .setup_guide import ink_tank_cap_answer, qsg_limited_answer
 
@@ -50,7 +51,7 @@ def openai_client():
 
 
 def embed(client, texts, timeout):
-    response = client.embeddings.create(model=EMBEDDING_MODEL, input=texts, timeout=timeout)
+    response = embeddings_create(client, model=EMBEDDING_MODEL, input=texts, timeout=timeout)
     rows = sorted(response.data, key=lambda row: row.index)
     if response.model != EMBEDDING_MODEL or [row.index for row in rows] != list(range(len(texts))):
         raise ValueError("Unexpected embedding response model or row indexes")
@@ -389,8 +390,9 @@ def answer_input(question, pages, draft, grounding, *, original_question=None):
     return request, context, schema, grounding_instructions
 
 
-def request_answer(client, request, schema, instructions):
-    response = client.responses.create(
+def request_answer(client, request, schema, instructions, *, kind="answer"):
+    response = responses_create(
+        client, kind,
         model=GENERATION_MODEL,
         store=False,
         reasoning={"effort": "low"},
@@ -563,7 +565,7 @@ def generate_compound(client, question, requests, embedding_model):
         "한 항목의 근거가 부족하면 그 항목만 보류하세요. 다른 항목의 모델이나 기능을 가져와 단정하지 마세요. "
         "각 항목의 직접 근거를 인용하고, 미지원 주장은 해당 항목의 모델에 대한 원문이 명시한 경우에만 답하세요."
     )
-    output, response = request_answer(client, request, schema, instructions)
+    output, response = request_answer(client, request, schema, instructions, kind="compound_answer")
     lines, evidence_by_item, retrieved = [], [], {}
     for (key, context), (item, _, draft, grounding) in zip(contexts.items(), requests, strict=True):
         offered = {page: {**context[page], "text": request["source_texts"][source_id]}

@@ -3,6 +3,7 @@
 import json
 import re
 
+from .llm_log import responses_create
 from .official import GENERATION_MODEL, record_evaluation_event
 from .setup_guide import INK, LASER, MODELS
 
@@ -28,7 +29,8 @@ MANUAL_MODELS = {
 
 def search_phrase(client, question):
     try:
-        response = client.responses.create(
+        response = responses_create(
+            client, "query_rewrite",
             model=GENERATION_MODEL,
             input=json.dumps({"question": question}, ensure_ascii=False),
             instructions=INSTRUCTIONS,

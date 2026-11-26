@@ -28,7 +28,28 @@ DH_LLM_QUERY_REWRITE=on
 
 기존 후보를 구한 뒤 `gpt-6-luna`가 짧은 검색 구절을 하나 제안합니다. 원문에 붙여 키워드 검색을 한 번 더 하고, 제안이 원문 PDF 텍스트에 있는 적용 모델의 새 페이지를 최대 두 개 추가합니다. 원문 질문을 답변 모델에 그대로 전달합니다. 제안이 비어 있거나 호출이 실패하면 기존 검색 결과로 답합니다. 기존 인덱스를 재사용합니다.
 
-옵션을 켜면 해당 질문에 생성 호출이 최대 한 번 추가됩니다. 리라이팅 호출의 타임아웃은 5초입니다. 추가 임베딩은 없고, 응답의 `usage`는 답변 생성 호출만 집계합니다. 복합 질문과 오프라인 모드는 기존 실행 경로를 사용합니다. 옵션을 끄려면 `.env`에서 `DH_LLM_QUERY_REWRITE=off`로 설정합니다.
+옵션을 켜면 해당 질문에 생성 호출이 최대 한 번 추가됩니다. 리라이팅 호출의 타임아웃은 5초입니다. 추가 임베딩은 없습니다. 응답 `usage`의 `input_tokens`·`output_tokens`는 답변 생성 호출만 집계하고, 리라이팅을 포함한 전체 생성 호출 토큰은 `usage.llm_calls`에 나옵니다(`DH_LLM_LOG`가 `off`가 아닐 때). 복합 질문과 오프라인 모드는 기존 실행 경로를 사용합니다. 옵션을 끄려면 `.env`에서 `DH_LLM_QUERY_REWRITE=off`로 설정합니다.
+
+## 설정 확인과 LLM 호출 로그
+
+`--build`, `--question`, `--eval`, `--serve` 모두 시작할 때 모든 `DH_*` 값을 검증하고, 적용된 값과 출처(`.env` 또는 `shell`)를 stderr에 한 줄로 출력합니다. 허용되지 않은 값이 있으면 질문을 처리하기 전에 종료합니다. `OPENAI_API_KEY`는 `set`/`missing`으로만 표시합니다.
+
+다른 설정 파일로 실행하려면 셸에서 `DH_ENV_FILE`을 지정합니다. 상대 경로는 현재 폴더에서 찾고, 없으면 `pipelines/dhs/`에서 찾습니다.
+
+```powershell
+$env:DH_ENV_FILE = '.env.eval'   # pipelines/dhs/.env.eval
+python main.py --pipeline dhs --eval eval/dev-questions.jsonl
+```
+
+`DH_LLM_LOG`는 질문마다 LLM 호출 내용을 `data/.logs/dhs/llm-YYYYMMDD.jsonl`에 한 줄로 남깁니다.
+
+| 값 | 기록 내용 |
+| --- | --- |
+| `off` | 기록하지 않음 |
+| `meta` (기본값) | 적용 설정, 호출별 종류(`answer`, `compound_answer`, `query_rewrite`, `embedding`)·모델·파라미터·소요 시간·토큰(`cached_tokens`, `reasoning_tokens` 포함)·요청/응답 길이, 내부 검증 이벤트, 최종 보류 여부와 근거 |
+| `full` | `meta`에 더해 보낸 지시문과 입력(질문, 페이지 본문, draft, grounding), 검증 전 모델 원래 출력, 최종 답변. 질문당 약 10KB |
+
+응답 `usage.trace_id`로 `invoke-YYYYMMDD.jsonl`의 응답과 `llm-YYYYMMDD.jsonl`의 호출 기록을 연결합니다. API 키와 요청 헤더는 기록하지 않으며, 기록에 실패해도 답변은 정상으로 반환합니다. 임베딩은 벡터 없이 입력 텍스트만 남기고, 인덱스 빌드의 임베딩 호출은 메타 정보만 기록합니다.
 
 ## 평가 범위
 
