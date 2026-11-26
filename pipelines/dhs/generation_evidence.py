@@ -194,6 +194,14 @@ def select_excerpts(question, context, draft, grounding, original_question=None)
     if margin:
         required.update(key for key, text in texts.items() if "상단 (1)" in text and "봉투용지" in text)
     best = max(scores.values())
+    # A question naming an inkjet and a laser model weighs each manual on its own: the half with
+    # rarer words ("수동 공급 슬롯") otherwise sets a cut the other manual's pages cannot reach.
+    tops = {}
+    if len({doc for doc in model_documents(question, original_question) or () if doc.startswith("MAN-")}) == 2:
+        for key, value in scores.items():
+            if key.startswith("MAN-"):
+                document = key.partition("#")[0]
+                tops[document] = max(tops.get(document, 0), value)
     first = next(iter(texts))
     from . import MODEL
 
@@ -208,7 +216,8 @@ def select_excerpts(question, context, draft, grounding, original_question=None)
             excerpts[key] = text
         elif error:
             excerpts[key] = error
-        elif key == first or 0 < scores[key] >= best * (0.30 if key.startswith("QSG-") else 0.57):
+        elif key == first or 0 < scores[key] >= tops.get(key.partition("#")[0], best) * (
+                0.30 if key.startswith("QSG-") else 0.57):
             # Retain the strongest topic's complete procedure so lexical gaps
             # do not remove a condition or option. The short guide passages
             # already preserve step boundaries from indexing.
