@@ -8,9 +8,13 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
 
+from . import llm_log
 from .compound import identify_items
-from .official import ABSTENTION, EMBEDDING_MODEL, embed, generate, generate_compound, openai_client, record_evaluation_event
-from .settings import get_setting
+from .official import (
+    ABSTENTION, EMBEDDING_MODEL, EVALUATION_EVENTS, embed, generate, generate_compound, openai_client,
+    record_evaluation_event,
+)
+from .settings import get_setting, settings_summary, validate_settings
 from .setup_guide import INK, LASER, PAGE_COUNTS, guide_chunks, include_phone_scope, phone_scope_answer, referenced_step
 
 
@@ -52,6 +56,22 @@ def official_mode():
     if mode not in {"auto", "official", "offline"}:
         raise ValueError("DH_MODE must be auto, official, or offline")
     return mode == "official" or (mode == "auto" and bool(get_setting("OPENAI_API_KEY")))
+
+
+def rule_first():
+    return get_setting("DH_RULE_FIRST", "off") == "on"
+
+
+def no_generation_result(results, embedding_model):
+    """Base result when a deterministic rule answers before any generation call."""
+    return {
+        "answer": ABSTENTION,
+        "evidence": [],
+        "abstained": True,
+        "retrieved_chunk_ids": list(dict.fromkeys(f"{page['document_id']}#p{page['pdf_page']}" for page in results)),
+        "usage": {"model": None, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+                  "embedding_model": embedding_model, "cache_hit": False, "llm_skipped": True},
+    }
 
 
 def qsg_mode():
@@ -811,7 +831,34 @@ def extracted_answer(question, results):
     }
 
 
+def startup_report():
+    """Validate every dhs setting up front and describe what this run uses (main.py prints it)."""
+    validate_settings()
+    return settings_summary()
+
+
 def answer(question):
+    """Answer one question; with DH_LLM_LOG on, its LLM calls and validation events are logged."""
+    with llm_log.trace(question) as current:
+        events = EVALUATION_EVENTS.get()
+        token = None
+        if current is not None and events is None:
+            events = []
+            token = EVALUATION_EVENTS.set(events)
+        start = len(events) if events is not None else 0
+        try:
+            result = answer_question(question)
+        finally:
+            if current is not None:
+                current.events = list(events[start:])
+            if token is not None:
+                EVALUATION_EVENTS.reset(token)
+        if current is not None:
+            current.finish(result)
+    return result
+
+
+def answer_question(question):
     if official_mode():
         client = openai_client()
         items = compound_items(question)
@@ -844,23 +891,62 @@ def answer(question):
 
             row_index = read_row_index()
             grounding = generation_grounding(question, results, row_index)
+
+            def early_rule():
+                """Rules that never read the generated answer; the original order is kept."""
+                if paper_weight := paper_weight_answer(question, results, row_index):
+                    event = "paper_weight_unverified" if paper_weight["abstained"] else "paper_weight_verified"
+                    return paper_weight, event
+                if feed_slot := feed_slot_answer(question, results, row_index):
+                    event = "feed_slot_scope_unverified" if feed_slot["abstained"] else "feed_slot_scope_verified"
+                    return feed_slot, event
+                if legal_copy := legal_copy_answer(question, results):
+                    event = "legal_copy_scope_unverified" if legal_copy["abstained"] else "legal_copy_scope_verified"
+                    return legal_copy, event
+                if adf := adf_loading_answer(question, results):
+                    event = "adf_loading_scope_unverified" if adf["abstained"] else "adf_loading_scope_verified"
+                    return adf, event
+                if phone := phone_scope_answer(question, results):
+                    return phone, "setup_guide_phone_scope" if phone["abstained"] else None
+                return None
+
+            def late_rule():
+                """Rules after the citation checks; they also ignore the generated answer."""
+                if group_setup := fax_group_menu_and_count_answer(question, results, grounding):
+                    return group_setup, "fax_group_menu_and_count"
+                if group_limit := fax_group_table_answer(question, results, grounding):
+                    event = "fax_group_table_missing" if group_limit["abstained"] else "fax_group_table_verified"
+                    return group_limit, event
+                if fact := (grounded_fact(question, results, row_index)
+                            or regional_starter_yield(question, results) or scoped_feature(question, results)
+                            or wlan_icon_status(question, results) or manual_procedure(question, results)):
+                    answer_text, evidence = fact
+                    return {"answer": answer_text, "evidence": evidence, "abstained": False}, "verified_manual_fact"
+                if length := address_book_length_answer(question, results, grounding):
+                    event = "address_book_length_missing" if length["abstained"] else "address_book_length_verified"
+                    return length, event
+                if spec := capacity_answer(question, grounding) or specification_answer(question, grounding):
+                    return spec, None
+                if missing_item(question, row_index):
+                    return ({"answer": ABSTENTION, "evidence": [], "abstained": True, "verification": "item_absent"},
+                            "item_absent")
+                return None
+
+            def apply(base, rule):
+                payload, event = rule
+                if event:
+                    record_evaluation_event(event)
+                return {**base, **payload}
+
+            if rule_first():
+                # Skip generation when a deterministic rule decides the answer. Unlike the default
+                # order, late rules here run before the citation checks on the generated answer.
+                if rule := early_rule() or late_rule():
+                    record_evaluation_event("llm_skipped_rule_first")
+                    return apply(no_generation_result(results, embedding_model), rule)
             result = generate(client, question, results, draft, embedding_model, grounding=grounding)
-            if paper_weight := paper_weight_answer(question, results, row_index):
-                record_evaluation_event("paper_weight_unverified" if paper_weight["abstained"] else "paper_weight_verified")
-                return {**result, **paper_weight}
-            if feed_slot := feed_slot_answer(question, results, row_index):
-                record_evaluation_event("feed_slot_scope_unverified" if feed_slot["abstained"] else "feed_slot_scope_verified")
-                return {**result, **feed_slot}
-            if legal_copy := legal_copy_answer(question, results):
-                record_evaluation_event("legal_copy_scope_unverified" if legal_copy["abstained"] else "legal_copy_scope_verified")
-                return {**result, **legal_copy}
-            if adf := adf_loading_answer(question, results):
-                record_evaluation_event("adf_loading_scope_unverified" if adf["abstained"] else "adf_loading_scope_verified")
-                return {**result, **adf}
-            if phone := phone_scope_answer(question, results):
-                if phone["abstained"]:
-                    record_evaluation_event("setup_guide_phone_scope")
-                return {**result, **phone}
+            if not rule_first() and (rule := early_rule()):
+                return apply(result, rule)
             cited = {(ref["document_id"], ref["pdf_page"]) for ref in result["evidence"]}
             if missing_requested_fact(question, [page for page in results
                                                   if (page["document_id"], page["pdf_page"]) in cited]):
@@ -871,26 +957,8 @@ def answer(question):
                 record_evaluation_event("manual_feed_jam_citation_rechecked")
                 return {**result, "answer": answer_text or ABSTENTION, "evidence": evidence,
                         "abstained": not evidence}
-            if group_setup := fax_group_menu_and_count_answer(question, results, grounding):
-                record_evaluation_event("fax_group_menu_and_count")
-                return {**result, **group_setup}
-            if group_limit := fax_group_table_answer(question, results, grounding):
-                record_evaluation_event("fax_group_table_missing" if group_limit["abstained"] else "fax_group_table_verified")
-                return {**result, **group_limit}
-            if fact := (grounded_fact(question, results, row_index)
-                        or regional_starter_yield(question, results) or scoped_feature(question, results)
-                        or wlan_icon_status(question, results) or manual_procedure(question, results)):
-                answer_text, evidence = fact
-                record_evaluation_event("verified_manual_fact")
-                return {**result, "answer": answer_text, "evidence": evidence, "abstained": False}
-            if length := address_book_length_answer(question, results, grounding):
-                record_evaluation_event("address_book_length_missing" if length["abstained"] else "address_book_length_verified")
-                return {**result, **length}
-            if spec := capacity_answer(question, grounding) or specification_answer(question, grounding):
-                return {**result, **spec}
-            if missing_item(question, row_index):
-                record_evaluation_event("item_absent")
-                return {**result, "answer": ABSTENTION, "evidence": [], "abstained": True, "verification": "item_absent"}
+            if not rule_first() and (rule := late_rule()):
+                return apply(result, rule)
             verified = verify_values(result, question, grounding, row_index)
             if verified.get("verification") == "withheld":
                 record_evaluation_event("numeric_value_withheld")

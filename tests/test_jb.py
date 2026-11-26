@@ -1,4 +1,5 @@
 import json
+import re
 import time
 import unittest
 from collections import Counter
@@ -61,6 +62,13 @@ class FakeLLM:
 
 
 class JbAnswerTest(unittest.TestCase):
+    def setUp(self):
+        # These tests check how parents are sent and ordered with 8 LLM slots (the k 8 setup they were written
+        # for); the default k (3 since 11/25) is checked in test_stage4_step7_defaults.
+        target = patch.object(jb, "LLM_EVIDENCE_K", 8)
+        target.start()
+        self.addCleanup(target.stop)
+
     def test_quiet_mode_answer_reads_wrapped_chunk_steps(self):
         self.assertEqual(
             jb.quiet_mode_answer(QUIET_TEXT, "DCP-T730DW"),
@@ -198,7 +206,7 @@ class JbAnswerTest(unittest.TestCase):
         """Stage-4 Step 2 (decision 11/24): [NO_ANSWER] is no longer limited to question types."""
         from pipelines.jb import generate as gen
 
-        self.assertEqual(gen.PROMPT_VERSIONS, ("v1", "v2", "v3"))   # v2 kept next to v3
+        self.assertEqual(gen.PROMPT_VERSIONS, ("v1", "v2", "v3", "v4"))   # v2 kept next to v3
         v2, v3 = (gen.answer_prompt(jb.ANSWER_PROMPT, v) for v in ("v2", "v3"))
         rule3 = next(line for line in v3.splitlines() if line.startswith("3. "))
         # missing value / procedure anywhere in the evidence -> marker alone, whatever the question type
@@ -249,6 +257,57 @@ class JbAnswerTest(unittest.TestCase):
         response = self.run_answer(self.llm_result(), generation=True, llm=FakeLLM(refusal, 900, 5))
         self.assertTrue(response["abstained"])                           # on (default)
         self.assertTrue(self.logged[0]["generation"]["text_rule"])
+
+    EXP_039_Q = "DCP-T730DW에서 카카오톡으로 받은 사진을 앱에서 바로 인쇄하는 공식 기능이 있나요?"
+    EXP_039_A = ("설명서에는 카카오톡에서 받은 사진을 앱에서 바로 인쇄하는 공식 기능이 명시되어 있지 않습니다. "
+                 "다만 Brother iPrint&Scan으로 사진을 인쇄하는 절차는 안내되어 있습니다. "
+                 "앱을 시작하고 제품을 선택한 뒤 **인쇄**를 눌러 사진 파일을 선택하고, 필요한 설정을 변경한 다음 "
+                 "**인쇄**를 누르세요. 카카오톡 사진을 이 절차에서 직접 선택할 수 있는지는 설명서에서 확인되지 않습니다.")
+
+    def test_alternative_rule_examples(self):
+        """DEFAULTS["abstain"]["alternative_rule"]: refusal + "다만/대신/대안으로/참고로" alternative."""
+        self.assertIs(jb.DEFAULTS["abstain"]["alternative_rule"], False)            # default off
+        refusals = (
+            (self.EXP_039_Q, self.EXP_039_A),                                        # EXP-039
+            ("DCP-T730DW로 NFC 인쇄를 할 수 있나요?",
+             "설명서에서 NFC 인쇄는 확인되지 않습니다. 대신 Wi-Fi Direct로 모바일 기기에서 인쇄할 수 있습니다."),
+            ("자동 양면 스캔 방법을 알려 주세요.",
+             "자동 양면 스캔은 설명서에 나와 있지 않습니다. 대안으로 한 면씩 스캔한 뒤 파일을 합치는 방법이 있습니다."),
+            ("에어프린트 설정은 어떻게 하나요?",
+             "에어프린트 설정은 설명서에서 확인할 수 없습니다. 참고로 Brother Mobile Connect 앱으로 인쇄할 수 있습니다."),
+            (None, "설명서에 해당 내용이 명시되어 있지 않습니다. 다만, 수동 급지 슬롯 사용 절차는 안내되어 있습니다."),
+        )
+        answers = (
+            ("A와 B의 페이지는?", "A는 확인되지 않습니다. B는 30페이지입니다."),        # partial answer
+            ("DCP-T530DW 다용도 용지함 용량은?",
+             "다용도 용지함이 없습니다. 수동 급지 슬롯에 1매 넣을 수 있습니다."),       # missing feature
+            ("A와 B의 페이지는?", "A는 확인되지 않습니다. 참고로 B는 30페이지입니다."),  # marker, but B is asked
+            ("DCP-T730DW의 ADF 용량은?",
+             "설명서에서 확인되지 않습니다. 다만 ADF 용량은 최대 20장입니다."),            # the asked value
+            ("흑백과 컬러 인쇄 속도는?",
+             "흑백 인쇄 속도는 확인되지 않습니다. 컬러는 분당 최대 6매입니다."),          # no marker
+            ("NFC 인쇄가 되나요?",
+             "다만 NFC는 지원하지 않습니다. 설명서에서 확인되지 않습니다."),              # marker first, no refusal first
+            ("드라이버 설치 방법은?",
+             "Brother 웹 사이트에서 드라이버를 내려받으세요. 참고로 설치 후 다시 시작합니다."),
+        )
+        for question, text in refusals:
+            self.assertTrue(jb.is_refusal(text, question, alternative=True), text)
+            self.assertFalse(jb.is_refusal(text, question, alternative=False), text)  # needs the rule
+        for question, text in answers:
+            self.assertFalse(jb.is_refusal(text, question, alternative=True), text)
+
+    def test_alternative_rule_option(self):
+        abstain = {**jb.DEFAULTS["abstain"], "alternative_rule": True}
+        with patch.dict(jb.DEFAULTS, {"abstain": abstain}):
+            self.assertTrue(jb.is_refusal(self.EXP_039_A, self.EXP_039_Q))
+            response = self.run_answer(self.llm_result(), generation=True, llm=FakeLLM(self.EXP_039_A, 900, 5))
+            self.assertTrue(response["abstained"])
+            self.assertEqual(response["answer"], jb.ABSTAIN_TEXT)
+            self.assertTrue(self.logged[0]["generation"]["natural_abstention"])
+        self.assertFalse(jb.is_refusal(self.EXP_039_A, self.EXP_039_Q))             # default off
+        response = self.run_answer(self.llm_result(), generation=True, llm=FakeLLM(self.EXP_039_A, 900, 5))
+        self.assertFalse(response["abstained"])
 
     def test_llm_failure_falls_back_to_guide(self):
         for error in (TimeoutError("slow"), RuntimeError("OPENAI_API_KEY not set"), ValueError("bad")):
@@ -510,6 +569,68 @@ class JbAnswerTest(unittest.TestCase):
         with patch.dict(jb.DEFAULTS, {"evidence_order": "cited"}), self.assertRaises(ValueError):
             jb.check_defaults()
 
+    # ------------------------------------------------------------ evidence_page "answer_match" (EXP-012 / EXP-022)
+
+    def two_page_result(self):
+        """[1] = a parent over PDF p.622-623 whose 470 W row is on p.623, [2] = a one-page parent (p.630)."""
+        doc = "MAN-LASER-L2000"
+        wide = {**parent("L#p622#01", 622, "소비 전력", doc=doc), "pdf_page_end": 623}
+        single = parent("L#p630#01", 630, "용지 용량", doc=doc)
+        children = [
+            {"chunk_id": "L#p622#01-c1", "document_id": doc, "parent_chunk_id": "L#p622#01",
+             "pdf_page_start": 622, "pdf_page_end": 622, "text": "소비 전력 | 대기 | 6.5 W"},
+            {"chunk_id": "L#p622#01-c2", "document_id": doc, "parent_chunk_id": "L#p622#01",
+             "pdf_page_start": 623, "pdf_page_end": 623, "text": "| 인쇄 중 | 470 W |"},
+            {"chunk_id": "L#p630#01-c1", "document_id": doc, "parent_chunk_id": "L#p630#01",
+             "pdf_page_start": 630, "pdf_page_end": 630, "text": "용지함 250매 인쇄 중 470 W"},
+        ]
+        index = FakeIndex([wide, single])
+        index.chunks += children
+        return fake_result(index, [(0, 0.05), (1, 0.04)])
+
+    def answer_match(self, text, rule="answer_match"):
+        with patch.object(jb, "NEIGHBOR", {"enabled": False}), \
+                patch.dict(jb.DEFAULTS, {"evidence_order": "cited_first", "evidence_page": rule}):
+            return self.run_answer(self.two_page_result(), generation=True, llm=FakeLLM(text))
+
+    def test_answer_match_moves_to_value_page(self):
+        response = self.answer_match("인쇄 중 소비 전력은 470 W입니다.\n근거: [1]")
+        # value page first; the retrieval-order fill still lists the parent start (another page, dedup as before)
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [623, 622, 630])
+        self.assertEqual(self.logged[0]["evidence_page"]["moved"],
+                         [{"number": 1, "parent_chunk_id": "L#p622#01", "from": 622, "to": 623}])
+        response = self.answer_match("인쇄 중 소비 전력은 470 W입니다.\n근거: [1]", rule="start")   # off: as before
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [622, 630])
+        self.assertNotIn("evidence_page", self.logged[0])
+
+    def test_answer_match_without_overlap_keeps_start(self):
+        response = self.answer_match("제어판에서 변경할 수 있습니다.\n근거: [1]")
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [622, 630])
+        self.assertEqual(self.logged[0]["evidence_page"]["moved"], [])
+        index = self.two_page_result()["index"]
+        item = {"parent_chunk_id": "L#p622#01", "pdf_page": 622}
+        self.assertIsNone(jb.answer_page(item, "70 W입니다.", index))        # 70 W is not 470 W / 6.5 W
+        self.assertEqual(jb.answer_page(item, "6.5 W입니다.", index), 622)
+
+    def test_answer_match_single_page_parent_unchanged(self):
+        response = self.answer_match("용지함에는 250매를 넣을 수 있습니다.\n근거: [2]")
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [630, 622])
+        self.assertEqual(self.logged[0]["evidence_page"]["moved"], [])
+        index = self.two_page_result()["index"]
+        index.chunks[-1] = {**index.chunks[-1], "pdf_page_start": 631}       # even a stray child page
+        self.assertIsNone(jb.answer_page({"parent_chunk_id": "L#p630#01"}, "250매", index))
+
+    def test_answer_match_refusal_has_no_evidence(self):
+        for text in ("[NO_ANSWER]\n근거: [1]", "설명서에서 확인되지 않습니다.\n근거: [1]"):
+            response = self.answer_match(text)
+            self.assertTrue(response["abstained"], text)
+            self.assertEqual(response["evidence"], [])
+            self.assertNotIn("evidence_page", self.logged[0])
+
+    def test_evidence_page_is_checked(self):
+        with patch.dict(jb.DEFAULTS, {"evidence_page": "answer"}), self.assertRaises(ValueError):
+            jb.check_defaults()
+
 
 class MergePageTablesTest(unittest.TestCase):
     """parse.py --merge-page-tables: rules for a table continued on the next page."""
@@ -722,9 +843,29 @@ class NeighborTest(unittest.TestCase):
         self.assertTrue(v2.startswith(jb.ANSWER_PROMPT))
         self.assertEqual([n for n in range(1, 10) if f"\n{n}. " in "\n" + v2], list(range(1, 10)))
         with self.assertRaises(ValueError):
-            gen.answer_prompt(jb.ANSWER_PROMPT, "v4")
+            gen.answer_prompt(jb.ANSWER_PROMPT, "v5")
         self.assertEqual(jb.DEFAULTS["neighbor"], {"enabled": True, "max_added": 2})
         self.assertEqual(jb.DEFAULTS["prompt_version"], "v3")
+
+    def test_prompt_v4_table_cell_rule(self):
+        """v4 (EXP-008) = v3 + one rule: use only the cell whose row and column headers both match."""
+        from pipelines.jb import generate as gen
+
+        v3, v4 = (gen.answer_prompt(jb.ANSWER_PROMPT, v) for v in ("v3", "v4"))
+        rule = gen.PROMPT_RULE_V4_TABLE_CELL
+        self.assertIn("행 머리(예: '스캐너 유리에서', 'ADF에서', 모델 목록)와 열 머리를 모두 확인한 칸의 값만", rule)
+        self.assertIn("바로 위아래 행의 값과 혼동하지 마세요", rule)
+        last = max(int(n) for n in re.findall(r"^(\d+)\. ", v3, re.M))
+        self.assertEqual(v4, v3 + f"\n{last + 1}. {rule}")          # v3 rules kept, new rule appended
+        self.assertIn(gen.PROMPT_RULE3_V3, v4)
+        for r in gen.PROMPT_RULES_V2:
+            self.assertIn(r, v4)
+        self.assertNotIn(rule, v3)
+        cited3, cited4 = (gen.answer_prompt(jb.ANSWER_PROMPT, v, cite=True) for v in ("v3", "v4"))
+        self.assertEqual(cited4, cited3 + f"\n{last + 1}. {rule}")
+        # default stays v3
+        self.assertEqual(jb.DEFAULTS["prompt_version"], "v3")
+        self.assertEqual(jb.PROMPT_VERSION, "v3")
 
     def test_stage4_step7_defaults(self):
         """Adopted configuration (artifacts/stage4_summary.md): s7_rerank; only official models; cache off."""
@@ -732,9 +873,9 @@ class NeighborTest(unittest.TestCase):
         self.assertEqual(d["prompt_version"], "v3")
         self.assertIs(d["abstain"]["text_rule"], True)
         self.assertEqual(d["abstain"]["threshold"], 0.0261)
-        self.assertEqual(d["llm_evidence"], {"k": 8})
+        self.assertEqual(d["llm_evidence"], {"k": 3})                         # 11/25 token reduction (round2 r2_k3)
         self.assertEqual(d["evidence_order"], "cited_first")
-        self.assertEqual(d["rewrite"], {"mode": "multi", "max_queries": 3})
+        self.assertIsNone(d["rewrite"])                                     # off since 11/25 (round2 r2_norewrite)
         self.assertEqual(d["rerank"], {"model": "gpt-6-luna", "top_n": 20, "input": "child"})
         self.assertEqual(d["cache"], {"answer": False, "query_embedding": False})
         self.assertIs(jb.RERANK, d["rerank"])
@@ -1282,7 +1423,7 @@ class RewriteTest(unittest.TestCase):
     # ------------------------------------------------------------ config
 
     def test_default_off_and_config_check(self):
-        self.assertEqual(jb.DEFAULTS["rewrite"], {"mode": "multi", "max_queries": 3})   # stage-4 Step 7 default
+        self.assertIsNone(jb.DEFAULTS["rewrite"])   # off since 11/25 (round2 r2_norewrite); multi before
         check = self.rw.check_config
         self.assertEqual(check(None), [])
         self.assertEqual(check({"mode": "expand", "max_queries": 3}), [])
@@ -1394,6 +1535,19 @@ class RewriteTest(unittest.TestCase):
         for term in ("자동 전원 끄기", "지연 팩스", "활성화", "최대 3개"):
             self.assertIn(term, system)
         self.assertEqual(self.rw.messages_for(self.QUESTION, 1)[0]["content"], self.rw.PROMPT.format(n=1))
+
+    def test_rewrite_prompts_forbid_new_targets(self):
+        """EXP-048: no target / organisation / contact the question does not name (e.g. 고객 지원)."""
+        rule = self.rw.NO_NEW_TARGET_RULE
+        self.assertEqual(rule, "질문에 없는 대상·기관·담당자(고객 지원, 서비스 센터, 대리점 등)를 질의에 넣지 마세요.")
+        plain = self.rw.messages_for(self.QUESTION, 2)[0]["content"]
+        lines = plain.splitlines()
+        self.assertTrue(lines[lines.index(f"2. {rule}") - 1].startswith("1. 질문에 있는 모델 코드"))  # right after rule 1
+        decompose = self.rw.messages_for(self.TWO, 3, "decompose")[0]["content"]
+        self.assertIn(f"\n4. {rule}\n", decompose)
+        for system in (plain, decompose):
+            numbers = [int(n) for n in re.findall(r"^(\d+)\. ", system, re.M)]
+            self.assertEqual(numbers, list(range(1, 8)))                     # renumbered 1..7, no gaps
 
     def test_decompose_ok_two_models(self):
         text = self.parts_json(("DCP-T730DW 와이파이 켜기/끄기", "DCP-T730DW WLAN 활성화 설정/해제", ["DCP-T730DW"]),
@@ -1622,6 +1776,345 @@ class RewriteTest(unittest.TestCase):
         self.assertTrue(response["abstained"])
         self.assertEqual((response["usage"]["input_tokens"], response["usage"]["output_tokens"]), (400, 60))
         self.assertEqual(self.logged[0]["abstain_reason"], "low_score")
+
+
+class CompoundTest(unittest.TestCase):
+    """Compound Step 3: per-part search of decomposed questions, LLM / evidence / retrieved-id allocation,
+    the score-abstention rule. The real API is never called."""
+
+    Q = "DCP-T730DW와 MFC-T930DW에서 와이파이 켜기/끄기 메뉴는 각각?"
+    P1 = {"ask": "DCP-T730DW 와이파이 켜기/끄기", "query": "DCP-T730DW WLAN 활성화", "models": ["DCP-T730DW"]}
+    P2 = {"ask": "MFC-T930DW 와이파이 켜기/끄기", "query": "MFC-T930DW WLAN 활성화", "models": ["MFC-T930DW"]}
+    P3 = {"ask": "기본값", "query": "DCP-T730DW MFC-T930DW WLAN 기본 설정", "models": []}
+    CONFIG = {"min_parents_per_part": 2, "min_pages_per_part": 1}
+
+    def setUp(self):
+        # These tests check how parents are sent and ordered with 8 LLM slots (the k 8 setup they were written
+        # for); the default k (3 since 11/25) is checked in test_stage4_step7_defaults.
+        target = patch.object(jb, "LLM_EVIDENCE_K", 8)
+        target.start()
+        self.addCleanup(target.stop)
+
+    # ------------------------------------------------------------ config
+
+    def test_default_off_and_config_check(self):
+        self.assertIsNone(jb.DEFAULTS["compound"])
+        check = jb.check_compound
+        self.assertEqual(check(None), [])
+        self.assertEqual(check(self.CONFIG), [])
+        self.assertEqual(check({"min_parents_per_part": 1, "min_pages_per_part": 0}), [])
+        for bad in ({"min_parents_per_part": 0, "min_pages_per_part": 1}, {"min_parents_per_part": 2},
+                    {**self.CONFIG, "x": 1}, {"min_parents_per_part": True, "min_pages_per_part": 1}, "on"):
+            with self.subTest(bad):
+                self.assertTrue(check(bad))
+        with patch.dict(jb.DEFAULTS, {"compound": {"min_parents_per_part": 0}}), \
+                self.assertRaisesRegex(ValueError, "compound"):
+            jb.check_defaults()
+
+    # ------------------------------------------------------------ allocation
+
+    def pick(self, lists, k=8, min_per=2):
+        picks, owners = jb.round_robin_pick(lists, k, min_per)
+        return [item for item, _p, _phase in picks], owners
+
+    def test_two_parts(self):
+        items, owners = self.pick([list("abcdef"), list("uvwxyz")])
+        self.assertEqual(items, list("aubvcwdx"))          # top 2 each first, then in turn
+        picks, _ = jb.round_robin_pick([list("abcdef"), list("uvwxyz")], 8, 2)
+        self.assertEqual([phase for _i, _p, phase in picks], [1, 1, 1, 1, 2, 2, 2, 2])
+        self.assertEqual((owners["a"], owners["u"]), ({0}, {1}))
+
+    def test_three_parts(self):
+        items, _ = self.pick([list("abcdef"), list("uvwxyz"), list("mnopq")])
+        self.assertEqual(items, list("aumbvncw"))          # 3 x 2 minimum = 6, then 2 in turn
+        items, _ = self.pick([list("abc"), list("uvw"), list("mno")], k=4, min_per=2)
+        self.assertEqual(items, list("aumb"))              # minimum larger than k: depth by depth, cut at k
+
+    def test_duplicate_parent_counts_for_both_parts(self):
+        items, owners = self.pick([list("abcdef"), list("auvwxy")])
+        self.assertEqual(items, list("abucvdwe"))
+        self.assertEqual(len(items), len(set(items)))      # no parent twice
+        self.assertEqual(owners["a"], {0, 1})
+        per_part = [sum(1 for i in items if p in owners[i]) for p in (0, 1)]
+        self.assertEqual(per_part, [5, 4])                 # part 2 has a and u in its top 2
+
+    def test_empty_part_gives_its_slots_away(self):
+        items, _ = self.pick([list("abcdefghij"), []])
+        self.assertEqual(items, list("abcdefgh"))
+        items, _ = self.pick([list("ab"), list("uv")])
+        self.assertEqual(items, list("aubv"))              # both ran out: fewer than k
+        self.assertEqual(self.pick([[], []])[0], [])
+
+    # ------------------------------------------------------------ search path
+
+    def index(self, n=60):
+        import types
+
+        chunks = [{"chunk_id": f"c{i}", "document_id": "MAN-INKJET-CVT830", "parent_chunk_id": None,
+                   "pdf_page_start": i, "pdf_page_end": i, "applicable_models": ["DCP-T730DW", "MFC-T930DW"]}
+                  for i in range(n)]
+        return types.SimpleNamespace(
+            chunks=chunks, parents={c["chunk_id"]: c for c in chunks}, retriever="hybrid",
+            hybrid=types.SimpleNamespace(k_rrf=60), multi_model="union",
+            meta={"index_run_id": "run-a", "config": {"hybrid": {}, "embedding": {"model": "m", "key": "openai"}}})
+
+    @staticmethod
+    def ranking(ids, top=0.03):
+        return [(i, top - n * 0.0001) for n, i in enumerate(ids)]
+
+    def run_search(self, parts, rankings, compound=CONFIG, rerank=None, failed_embed=(), rewrite_mode="decompose"):
+        import numpy as np
+
+        from pipelines.jb import rewrite as rw
+
+        searched = []
+
+        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail):
+            searched.append((text, set(targets or ())))
+            ranked = rankings[text]
+            detail.update({"stages": {"bm25": ranked, "vector": ranked, "hybrid": ranked}, "timings": {},
+                           "components": {}})
+            return ranked
+
+        def embed(index, text, info=None):
+            return (None, 0.01, "RuntimeError: x") if text in failed_embed else (np.array([1.0]), 0.01, None)
+
+        out = {"mode": rewrite_mode, "ok": bool(parts), "queries": [], "parts": parts, "dropped": [],
+               "seconds": 1.0, "tokens": {"input_tokens": 400, "output_tokens": 60}, "error": None}
+        with patch.dict(jb.DEFAULTS, {"rewrite": {"mode": rewrite_mode}, "rerank": rerank,
+                                      "compound": compound}), \
+                patch.object(jb, "current_index", return_value=self.index()), \
+                patch.object(jb, "embed_question", side_effect=embed), \
+                patch("pipelines.jb.retrieve.search_question", search_question), \
+                patch.object(rw, "rewrite", return_value=out):
+            result = jb.run_search(self.Q)
+        return result, searched
+
+    def parents_of(self, result, k=8):
+        chunks = result["index"].chunks
+        return [chunks[i]["chunk_id"] for i, _s in result["ranked"][:k]]
+
+    def test_each_part_searched_with_its_query_and_models(self):
+        rankings = {self.Q: self.ranking(range(40, 50)), self.P1["query"]: self.ranking(range(0, 10)),
+                    self.P2["query"]: self.ranking(range(10, 20), 0.031)}
+        result, searched = self.run_search([self.P1, self.P2], rankings)
+        self.assertEqual(searched, [(self.Q, {"DCP-T730DW", "MFC-T930DW"}),       # whole question once
+                                    (self.P1["query"], {"DCP-T730DW"}), (self.P2["query"], {"MFC-T930DW"})])
+        self.assertEqual(self.parents_of(result), ["c0", "c10", "c1", "c11", "c2", "c12", "c3", "c13"])
+        record = result["record"]
+        info = record["compound"]
+        self.assertEqual([(e["parent_chunk_id"], e["part"]) for e in info["llm_parents"][:4]],
+                         [("c0", 1), ("c10", 2), ("c1", 1), ("c11", 2)])
+        self.assertEqual(info["llm_parents_per_part"], [4, 4])
+        self.assertEqual([p["top"][0]["chunk_id"] for p in info["parts"]], ["c0", "c10"])
+        self.assertEqual(info["whole_top"][0]["chunk_id"], "c40")
+        self.assertEqual(record["stages"]["part2"][0]["chunk_id"], "c10")
+        self.assertEqual(record["stages"]["compound"][0]["chunk_id"], "c0")
+        self.assertEqual(record["stages"]["hybrid"][0]["chunk_id"], "c40")       # the whole-question search
+        self.assertEqual((record["rewrite"]["used"], record["rewrite"]["search_queries"]),
+                         (True, [self.P1["query"], self.P2["query"]]))
+        self.assertIn("compound", record["timings_ms"])
+        self.assertEqual(result["signal"]["rrf_top1"], 0.031)
+        self.assertEqual(result["signal"]["whole_rrf_top1"], 0.03)
+
+    def test_part_without_models_uses_question_models(self):
+        rankings = {self.Q: self.ranking([40]), self.P1["query"]: self.ranking([0]),
+                    self.P3["query"]: self.ranking([20])}
+        _result, searched = self.run_search([self.P1, self.P3], rankings)
+        self.assertEqual(searched[2], (self.P3["query"], {"DCP-T730DW", "MFC-T930DW"}))
+
+    def test_three_parts_and_duplicate_parent(self):
+        rankings = {self.Q: self.ranking([40]), self.P1["query"]: self.ranking(range(0, 10)),
+                    self.P2["query"]: self.ranking([0, *range(10, 19)]), self.P3["query"]: self.ranking(range(20, 30))}
+        result, _ = self.run_search([self.P1, self.P2, self.P3], rankings)
+        self.assertEqual(self.parents_of(result), ["c0", "c20", "c1", "c10", "c21", "c2", "c11", "c22"])
+        first = result["record"]["compound"]["llm_parents"][0]
+        self.assertEqual((first["parent_chunk_id"], first["parts"]), ("c0", [1, 2]))
+        self.assertEqual(len(set(self.parents_of(result, 50))), len(self.parents_of(result, 50)))
+
+    def test_empty_part_and_failed_part_embedding(self):
+        rankings = {self.Q: self.ranking([40]), self.P1["query"]: self.ranking(range(0, 10)),
+                    self.P2["query"]: []}
+        result, _ = self.run_search([self.P1, self.P2], rankings)
+        self.assertEqual(self.parents_of(result), [f"c{i}" for i in range(8)])
+        self.assertEqual(result["record"]["compound"]["parts"][1]["n_ranked"], 0)
+        rankings[self.P2["query"]] = self.ranking(range(10, 20))
+        result, searched = self.run_search([self.P1, self.P2], rankings, failed_embed=(self.P2["query"],))
+        self.assertNotIn(self.P2["query"], [t for t, _ in searched])
+        self.assertEqual(self.parents_of(result), [f"c{i}" for i in range(8)])
+        self.assertIn("embed_error", result["record"]["compound"]["parts"][1])
+        # every part embedding failed: whole-question ranking, no compound result
+        result, _ = self.run_search([self.P1, self.P2], rankings, failed_embed=(self.P1["query"], self.P2["query"]))
+        self.assertNotIn("compound", result)
+        self.assertEqual(result["record"]["compound"]["skipped"], "part_embeddings_failed")
+        self.assertEqual(self.parents_of(result, 1), ["c40"])
+
+    def test_one_part_keeps_the_current_behaviour(self):
+        rankings = {self.Q: self.ranking(range(40, 50)), self.P1["query"]: self.ranking(range(0, 10))}
+        on, searched_on = self.run_search([self.P1], rankings)
+        off, searched_off = self.run_search([self.P1], rankings, compound=None)
+        self.assertEqual(searched_on, [(self.Q, {"DCP-T730DW", "MFC-T930DW"})])
+        self.assertEqual(searched_on, searched_off)
+        self.assertEqual((on["ranked"], on["signal"]), (off["ranked"], off["signal"]))
+        self.assertNotIn("compound", on)
+        self.assertNotIn("compound", on["record"])
+        self.assertFalse(on["record"]["rewrite"]["used"])
+        # compound set but another rewrite mode: unchanged as well
+        result, searched = self.run_search([self.P1, self.P2], {**rankings, self.P2["query"]: []},
+                                           rewrite_mode="expand")
+        self.assertEqual([t for t, _ in searched], [self.Q])
+        self.assertNotIn("compound", result)
+
+    def test_budget_falls_back_to_whole_question(self):
+        rankings = {self.Q: self.ranking(range(40, 50)), self.P1["query"]: self.ranking(range(0, 10)),
+                    self.P2["query"]: self.ranking(range(10, 20))}
+        with patch.object(jb, "COMPOUND_START_LIMIT_S", -1.0):
+            result, searched = self.run_search([self.P1, self.P2], rankings)
+        self.assertEqual([t for t, _ in searched], [self.Q])
+        self.assertEqual(result["record"]["compound"]["skipped"], "budget")
+        self.assertEqual(self.parents_of(result, 1), ["c40"])
+
+    def test_score_abstention_needs_every_part_low(self):
+        low, high = jb.ABSTAIN_THRESHOLD - 0.002, jb.ABSTAIN_THRESHOLD + 0.002
+        rankings = {self.Q: self.ranking([40], low), self.P1["query"]: self.ranking([0], low),
+                    self.P2["query"]: self.ranking([10], high)}
+        result, _ = self.run_search([self.P1, self.P2], rankings)
+        rule = result["record"]["compound"]["abstain_rule"]
+        self.assertEqual((rule["abstain"], rule["whole_would_abstain"], rule["parts_above"]), (False, True, 1))
+        self.assertIsNone(jb.abstain_reason(result))
+        rankings[self.P2["query"]] = self.ranking([10], low)
+        result, _ = self.run_search([self.P1, self.P2], rankings)
+        self.assertTrue(result["record"]["compound"]["abstain_rule"]["abstain"])
+        self.assertEqual(jb.abstain_reason(result), "low_score")
+
+    def test_per_part_rerank_uses_ask_and_sums_tokens(self):
+        calls = []
+
+        def fake_rerank(index, question, targets, ranked, config, record):
+            calls.append((question, set(targets)))
+            record["rerank"] = {"ok": True, "tokens": {"input_tokens": 300, "output_tokens": 20}}
+            return list(reversed(ranked)), {"ok": True, "tokens": {"input_tokens": 300, "output_tokens": 20}}
+        low = jb.ABSTAIN_THRESHOLD - 0.002
+        rankings = {self.Q: self.ranking([40]), self.P1["query"]: self.ranking([0, 1, 2]),
+                    self.P2["query"]: self.ranking([10, 11]), self.P3["query"]: self.ranking([20], low)}
+        with patch.object(jb, "llm_rerank", side_effect=fake_rerank):
+            result, _ = self.run_search([self.P1, self.P2, self.P3], rankings,
+                                        rerank={"model": "gpt-6-luna", "top_n": 20, "input": "child"})
+        self.assertEqual(sorted(calls), sorted([(self.P1["ask"], {"DCP-T730DW"}), (self.P2["ask"], {"MFC-T930DW"})]))
+        self.assertEqual(result["compound"]["tokens"], {"input_tokens": 600, "output_tokens": 40})
+        self.assertEqual(result["record"]["compound"]["parts"][2]["rerank"], {"skipped": "low_score"})
+        self.assertNotIn("rerank", result["record"])                       # no whole-question rerank call
+        self.assertEqual(self.parents_of(result, 2), ["c2", "c11"])         # re-ranked part orders
+
+    # ------------------------------------------------------------ answer: evidence, retrieved ids, usage
+
+    def answer(self, llm_text, min_pages=1, evidence_order="cited_first", llm_k=None):
+        part1 = [parent(f"A#p{p}#01", p, f"항목1 {p}") for p in range(10, 25)]
+        part2 = [parent(f"A#p{p}#01", p, f"항목2 {p}") for p in range(30, 45)]
+        index = FakeIndex(part1 + part2)
+        ranked1 = [(i, 0.03 - i * 0.0001) for i in range(15)]
+        ranked2 = [(15 + i, 0.03 - i * 0.0001) for i in range(15)]
+        picks, owners = jb.round_robin_pick([[f"A#p{p}#01" for p in range(10, 25)],
+                                             [f"A#p{p}#01" for p in range(30, 45)]], jb.SEARCH_K, 2)
+        pos = {c["chunk_id"]: i for i, c in enumerate(index.chunks)}
+        merged = [(pos[pid], 0.03) for pid, _p, _ph in picks]
+        result = fake_result(index, merged)
+        result["record"]["compound"] = {}
+        result["compound"] = {"part_ranked": [ranked1, ranked2], "min_pages_per_part": min_pages,
+                              "owners": {pid: sorted(q + 1 for q in owners[pid]) for pid, _p, _ph in picks},
+                              "tokens": {"input_tokens": 500, "output_tokens": 50}}
+        if llm_k is not None:
+            result["compound"]["llm_k"] = llm_k
+        self.logged = []
+        llm = FakeLLM(llm_text, 3000, 100)
+        with patch.object(jb, "run_search", return_value=result), \
+                patch.object(jb, "write_log", side_effect=self.logged.append), \
+                patch.object(jb, "GENERATION", True), patch("pipelines.jb.generate.generate", llm), \
+                patch.dict(jb.DEFAULTS, {"evidence_order": evidence_order}):
+            response = jb.answer(self.Q)
+        return response, llm
+
+    def test_evidence_and_retrieved_ids_are_shared(self):
+        response, llm = self.answer("가는 A, 나는 B입니다.", evidence_order="retrieval")
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [10, 30, 11, 31, 12])
+        ids = response["retrieved_chunk_ids"]
+        self.assertEqual(len(ids), 20)
+        self.assertEqual(ids[:4], ["A#p10#01", "A#p30#01", "A#p11#01", "A#p31#01"])
+        self.assertEqual(Counter(i in {f"A#p{p}#01" for p in range(10, 25)} for i in ids)[True], 10)
+        user = llm.calls[0][0][-1]["content"]
+        pages = [int(p) for p in re.findall(r"PDF (\d+)쪽", user)]
+        self.assertEqual(pages, [10, 30, 11, 31, 12, 32, 13, 33])          # LLM input: 8, both parts
+        usage = response["usage"]
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (3500, 150))   # + per-part rerank
+        log = self.logged[0]["compound"]["evidence"]
+        self.assertEqual([(e["pdf_page"][1], e["part"]) for e in log], [(10, 1), (30, 2), (11, 1), (31, 2), (12, 1)])
+
+    def test_cited_first_keeps_part_minimum(self):
+        # LLM evidence [1]..[8] = pages 10, 30, 11, 31, 12, 32, 13, 33; the answer cites only part-1 pages
+        response, _ = self.answer("가는 A입니다. 나는 확인되지 않습니다.\n근거: [1][3][5][7]")
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [10, 11, 12, 13, 30])
+        response, _ = self.answer("가는 A입니다.\n근거: [1][3][5][7]", min_pages=2)
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [10, 11, 12, 30, 31])
+        log = self.logged[0]["compound"]["cited_evidence"]
+        self.assertEqual(log["dropped_cited"], [["MAN-INKJET-CVT830", 13]])
+        self.assertEqual([r["part"] for r in log["reserved"]], [2, 2])
+        # citations covering both parts keep the plain citation order
+        response, _ = self.answer("가는 A, 나는 B입니다.\n근거: [2][1][4]")
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [30, 10, 31, 11, 12])
+        self.assertLessEqual(len(response["evidence"]), 5)
+
+    # ------------------------------------------------------------ llm_k_per_part (k = parts x n)
+
+    def test_llm_k_per_part_config(self):
+        check = jb.check_compound
+        self.assertEqual(check({**self.CONFIG, "llm_k_per_part": 2}), [])
+        self.assertEqual(check({**self.CONFIG, "llm_k_per_part": None}), [])
+        for bad in (0, 9, True, "2"):
+            with self.subTest(bad):
+                self.assertTrue(check({**self.CONFIG, "llm_k_per_part": bad}))
+        config = {**self.CONFIG, "llm_k_per_part": 2}
+        self.assertEqual([jb.compound_llm_k(config, n) for n in (2, 3)], [4, 6])
+        self.assertEqual(jb.compound_llm_k({**self.CONFIG, "llm_k_per_part": 3}, 3), jb.MAX_COMPOUND_LLM_K)
+        with patch.object(jb, "LLM_EVIDENCE_K", 3):
+            self.assertEqual(jb.compound_llm_k(self.CONFIG, 3), 3)       # unset: the global k
+
+    def test_llm_k_per_part_allocation(self):
+        config = {**self.CONFIG, "llm_k_per_part": 2}
+        rankings = {self.Q: self.ranking(range(40, 50)), self.P1["query"]: self.ranking(range(0, 10)),
+                    self.P2["query"]: self.ranking(range(10, 20)), self.P3["query"]: self.ranking(range(20, 30))}
+        result, _ = self.run_search([self.P1, self.P2], rankings, compound=config)
+        info = result["record"]["compound"]
+        self.assertEqual((info["llm_k"], result["compound"]["llm_k"]), (4, 4))
+        self.assertEqual([e["parent_chunk_id"] for e in info["llm_parents"]], ["c0", "c10", "c1", "c11"])
+        self.assertEqual(info["llm_parents_per_part"], [2, 2])
+        result, _ = self.run_search([self.P1, self.P2, self.P3], rankings, compound=config)
+        info = result["record"]["compound"]
+        self.assertEqual([e["parent_chunk_id"] for e in info["llm_parents"]], ["c0", "c10", "c20", "c1", "c11", "c21"])
+        self.assertEqual(info["llm_parents_per_part"], [2, 2, 2])
+        # one part: the compound search does not run, so the global k applies
+        result, _ = self.run_search([self.P1], rankings, compound=config)
+        self.assertNotIn("compound", result)
+
+    def test_llm_k_reaches_the_answer_call(self):
+        response, llm = self.answer("가는 A, 나는 B입니다.", evidence_order="retrieval", llm_k=4)
+        pages = [int(p) for p in re.findall(r"PDF (\d+)쪽", llm.calls[0][0][-1]["content"])]
+        self.assertEqual(pages, [10, 30, 11, 31])
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]], [10, 30, 11, 31, 12])   # evidence still 5
+
+    def test_cited_page_shared_by_two_parts(self):
+        """Two parents of different parts on one page (portal-17: p258#01 / p258#02): the page serves both
+        parts, so no page is reserved for part 2."""
+        def item(pid, page):
+            return {"parent_chunk_id": pid, "document_id": "D", "pdf_page": page, "chunk_id": pid}
+        a, b = item("p258#01", 258), item("p258#02", 258)
+        part_pages = [[a, item("p434#01", 434)], [b, item("p442#01", 442)]]
+        owners = {"p258#01": [1], "p258#02": [2], "p434#01": [1], "p442#01": [2]}
+        base = [a, item("p442#01", 442), item("p434#01", 434)]
+        out, log = jb.compound_cited_evidence(base, [a, b], [1, 2], part_pages, owners, 1)
+        self.assertEqual([e["pdf_page"] for e in out], [258, 442, 434])
+        self.assertEqual(log["reserved"], [])
+        out, log = jb.compound_cited_evidence(base, [a, b], [1], part_pages, owners, 1)
+        self.assertEqual(log["reserved"], [])      # part 2's own top page is already listed
 
 
 class RerankTest(unittest.TestCase):
@@ -1855,6 +2348,176 @@ class RerankTest(unittest.TestCase):
         self.assertEqual((usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]),
                          (5900, 180, 6080))
         self.assertEqual([e["pdf_page"] for e in response["evidence"]], [20, 10])   # evidence follows the new order
+
+
+
+class LlmLogTest(unittest.TestCase):
+    """LLM call log (pipelines/jb/llm_log.py) written from generate.call()."""
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+
+        from pipelines.jb import generate as gen
+        from pipelines.jb import llm_log
+
+        self.gen, self.llm_log = gen, llm_log
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        for target in (patch.object(llm_log, "LOG_DIR", Path(self.tmp.name)),
+                       patch.object(gen, "client", lambda: object()),
+                       patch.object(gen, "api_name", lambda c=None: "responses"),
+                       patch.dict("os.environ", {llm_log.ENV_SWITCH: ""})):
+            target.start()
+            self.addCleanup(target.stop)
+        self.messages = [{"role": "system", "content": "규칙"}, {"role": "user", "content": "질문"}]
+
+    def ok_once(self, *args):
+        return "답", {"input_tokens": 120, "output_tokens": 7}, {"input_tokens": 120, "output_tokens": 7,
+                                                                 "output_tokens_details": {"reasoning_tokens": 3}}, \
+            "gpt-6-luna", "completed"
+
+    def rows(self):
+        path = self.llm_log.log_path()
+        if not path.is_file():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def test_off_by_default_writes_nothing(self):
+        with patch.object(self.gen, "_once", self.ok_once):
+            self.gen.call(self.messages, purpose="generate")
+        self.assertEqual(self.rows(), [])
+
+    def test_on_logs_messages_response_and_usage(self):
+        token = self.llm_log.CONTEXT.set({"log_id": "L1", "request_id": "R1", "enabled": True})
+        self.addCleanup(self.llm_log.CONTEXT.reset, token)
+        with patch.object(self.gen, "_once", self.ok_once):
+            result = self.gen.call(self.messages, purpose="rerank")
+        self.assertEqual(result["text"], "답")
+        (row,) = self.rows()
+        self.assertEqual((row["log_id"], row["request_id"], row["purpose"]), ("L1", "R1", "rerank"))
+        self.assertEqual(row["messages"], self.messages)
+        self.assertEqual(row["response_text"], "답")
+        self.assertEqual(row["usage"], {"input_tokens": 120, "output_tokens": 7, "total_tokens": 127})
+        self.assertEqual(row["raw_usage"]["output_tokens_details"]["reasoning_tokens"], 3)
+
+    def test_env_switch_turns_it_on_without_context(self):
+        with patch.dict("os.environ", {self.llm_log.ENV_SWITCH: "on"}), patch.object(self.gen, "_once", self.ok_once):
+            self.gen.call(self.messages, purpose="judge")
+        (row,) = self.rows()
+        self.assertEqual((row["purpose"], row["log_id"]), ("judge", None))
+
+    def test_failed_call_is_logged_with_error_and_reraised(self):
+        def boom(*args):
+            raise ValueError("bad request sk-abcdef123456")
+
+        token = self.llm_log.CONTEXT.set({"log_id": "L2", "request_id": None, "enabled": True})
+        self.addCleanup(self.llm_log.CONTEXT.reset, token)
+        with patch.object(self.gen, "_once", boom), self.assertRaises(ValueError):
+            self.gen.call(self.messages, purpose="generate")
+        (row,) = self.rows()
+        self.assertIsNone(row["usage"])
+        self.assertIn("ValueError", row["error"])
+        self.assertNotIn("sk-abcdef", row["error"])
+
+    def test_context_follows_the_time_limit_threads(self):
+        from pipelines.jb import rerank as rr
+        from pipelines.jb import rewrite as rw
+
+        token = self.llm_log.CONTEXT.set({"log_id": "L3", "request_id": None, "enabled": True})
+        self.addCleanup(self.llm_log.CONTEXT.reset, token)
+        with patch.object(self.gen, "_once", self.ok_once):
+            rr._call(self.messages, 5)
+            rw._call(self.messages, 5)
+            rw._call(self.messages, 5, rw.DECOMPOSE_SCHEMA, rw.DECOMPOSE_MAX_OUTPUT_TOKENS)
+            jb.call_generate(self.messages, 5)
+        rows = self.rows()
+        self.assertEqual([r["purpose"] for r in rows], ["rerank", "rewrite", "decompose", "generate"])
+        self.assertEqual({r["log_id"] for r in rows}, {"L3"})
+
+    def test_write_failure_does_not_fail_the_call(self):
+        token = self.llm_log.CONTEXT.set({"log_id": "L4", "request_id": None, "enabled": True})
+        self.addCleanup(self.llm_log.CONTEXT.reset, token)
+        with patch.object(self.gen, "_once", self.ok_once), \
+                patch.object(self.llm_log, "log_path", side_effect=OSError("disk full")):
+            result = self.gen.call(self.messages, purpose="generate")
+        self.assertEqual(result["text"], "답")
+
+    def test_llm_log_switch_not_in_answer_cache_hash(self):
+        from pipelines.jb import cache
+
+        self.assertEqual(cache.config_hash({**jb.DEFAULTS, "llm_log": True}),
+                         cache.config_hash({**jb.DEFAULTS, "llm_log": False}))
+
+
+class CompoundAnswerPromptTest(unittest.TestCase):
+    """Compound Step 4: item list, compound rule and part tags in the answer prompt (no API call)."""
+
+    PARENTS = {"p1": {"text": "예약 팩스는 최대 50건입니다.", "applicable_models": ["MFC-L2805DW"],
+                      "section_path": ["팩스", "예약"]},
+               "p2": {"text": "재설정하면 예약 팩스가 삭제됩니다.", "applicable_models": ["MFC-L2805DW"],
+                      "section_path": ["재설정"]},
+               "p3": {"text": "기타", "applicable_models": [], "section_path": ["기타"]}}
+    EVIDENCE = [{"parent_chunk_id": "p1", "document_id": "L", "pdf_page": 161},
+                {"parent_chunk_id": "p2", "document_id": "L", "pdf_page": 505},
+                {"parent_chunk_id": "p3", "document_id": "L", "pdf_page": 9}]
+    Q = "예약 팩스 최대 건수와 재설정 시 예약 팩스는?"
+    ASKS = ["예약 팩스 최대 건수", "재설정 시 예약 팩스"]
+    OWNERS = {"p1": [1], "p2": [2, 1]}
+
+    def build(self, asks=None, owners=None, cite=False):
+        from pipelines.jb import generate as gen
+
+        with patch.object(jb, "cite_mode", return_value=cite):
+            messages, info = jb.build_messages(self.Q, self.EVIDENCE, self.PARENTS, {"MFC-L2805DW"}, asks, owners)
+        return gen, messages[0]["content"], messages[1]["content"], info
+
+    def test_one_part_prompt_unchanged(self):
+        _gen, base_system, base_user, base_info = self.build()
+        for asks in (None, [], ["예약 팩스 최대 건수"], ["예약 팩스", " "]):
+            with self.subTest(asks=asks):
+                gen, system, user, info = self.build(asks, self.OWNERS)
+                self.assertEqual((system, user), (base_system, base_user))
+                self.assertNotIn(gen.PARTS_LABEL, user)
+                self.assertNotIn(gen.PROMPT_RULE_COMPOUND, system)
+                self.assertNotIn("(항목", user)
+                self.assertEqual(info["answer_parts"], 0)
+        self.assertTrue(base_user.startswith("[질문 모델] MFC-L2805DW\n\n[근거]\n[근거 1] 문서 L"))
+
+    def test_compound_items_rule_and_tags(self):
+        gen, base_system, base_user, _ = self.build()
+        _gen, system, user, info = self.build(self.ASKS, self.OWNERS)
+        self.assertTrue(user.startswith("[답할 항목] (1) 예약 팩스 최대 건수 (2) 재설정 시 예약 팩스\n\n[질문 모델]"))
+        self.assertEqual(user.count(gen.PARTS_LABEL), 1)
+        n = len(re.findall(r"^\d+\. ", base_system, re.M))
+        self.assertEqual(system, f"{base_system}\n{n + 1}. {gen.PROMPT_RULE_COMPOUND}")
+        self.assertIn("모든 항목의 근거가 없을 때만 [NO_ANSWER]", system)
+        self.assertIn("[근거 1] (항목 1) 문서 L", user)
+        self.assertIn("[근거 2] (항목 2, 1) 문서 L", user)
+        self.assertIn("[근거 3] 문서 L", user)             # not owned (e.g. an attached neighbor): no tag
+        self.assertEqual(info["answer_parts"], 2)
+        self.assertTrue(user.endswith(f"[질문] {self.Q}"))
+        # the prompt version string is not changed by the compound rule
+        self.assertEqual(info["prompt_version"], jb.PROMPT_VERSION)
+
+    def test_compound_tags_with_cite_labels(self):
+        _gen, system, user, _ = self.build(self.ASKS, self.OWNERS, cite=True)
+        self.assertIn("[1] (항목 1) 문서 L", user)
+        self.assertIn("[2] (항목 2, 1) 문서 L", user)
+
+    def test_config_check_answer_parts(self):
+        config = {"min_parents_per_part": 2, "min_pages_per_part": 1}
+        self.assertEqual(jb.check_compound({**config, "answer_parts": True}), [])
+        self.assertEqual(jb.check_compound({**config, "answer_parts": False}), [])
+        self.assertTrue(jb.check_compound({**config, "answer_parts": "on"}))
+
+    def test_one_item_unconfirmed_is_not_refusal(self):
+        text = ("(1) 예약 팩스는 최대 50건까지 설정할 수 있습니다.\n"
+                "(2) 재설정 시 예약 팩스가 어떻게 되는지는 설명서에서 확인되지 않습니다.")
+        for alternative in (False, True):
+            with self.subTest(alternative=alternative):
+                self.assertFalse(jb.is_refusal(text, self.Q, alternative=alternative))
+        self.assertTrue(jb.is_refusal("설명서에서 확인되지 않습니다.", self.Q, alternative=False))
 
 
 if __name__ == "__main__":

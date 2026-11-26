@@ -17,9 +17,12 @@ answer(question); responses follow the Team Agent API (docs/project-plan.md sect
                 pages of the parents the LLM cited ("근거: [2][7]", parse_cited) first in the evidence;
                 DEFAULTS["rewrite"] searches with gpt-6-luna rewritten queries (rewrite.py, log "rewrite");
                 DEFAULTS["rerank"] re-orders the top Hybrid parents with gpt-6-luna (search C′, rerank.py,
-                log "rerank")
+                log "rerank"); DEFAULTS["compound"] with the decompose rewrite searches each sub-question
+                on its own and shares the LLM / response evidence slots between them (compound_search,
+                log "compound")
 """
 
+import contextvars
 import gzip
 import hashlib
 import json
@@ -78,7 +81,8 @@ QUIET_MODE = re.compile(r"인쇄\s*소음|(?:정숙|저소음)\s*모드|quiet\s*
 #                                      92.1; unjust refusals 0.3/run, P95 8.5 s <= 30 s, format errors 0,
 #                                      cost ~$0.0011/question, about 2x multi)
 #   cache off                          stage4_cache.md (the official run asks each question once)
-#   llm_evidence k 8                   stage4_baseline.md (k 5: -5.0)
+#   llm_evidence k 3 (11/25)           round2 r2_k3 94.9 vs k 8 92.6, -1,890 input tokens/question
+#                                      (stage4_baseline.md: k 5 -5.0 before the re-ranking and cited_first)
 # build_index records retriever / chunking / embedding / hybrid in the index meta, so the index_run_id changes
 # with them; answer() reads them back from the index, not from here. BM25 stays in the index for the
 # embedding-failure fallback.
@@ -101,7 +105,10 @@ DEFAULTS = {
     # of refusal sentences ("확인되지 않습니다" ..., is_refusal) -> abstained=true. True keeps the behaviour of
     # 59bb9e2 (always on); False = marker-only abstention. Read at answer time; is_refusal() is logged either
     # way (generation.natural_abstention). Comparison: artifacts/stage4_abstain.md; kept True in Step 7.
-    "abstain": {"signal": "rrf_top1", "threshold": 0.0261, "text_rule": True},
+    # alternative_rule (EXP-039, default off): a refusal first sentence followed by an alternative that starts
+    # with "다만/대신/대안으로/참고로" and introduces another feature or method also counts as a refusal
+    # (is_refusal / ALTERNATIVE_START). Read at answer time.
+    "abstain": {"signal": "rrf_top1", "threshold": 0.0261, "text_rule": True, "alternative_rule": False},
     # Step 3 (page-continuation safety net, answer side): when one of the top LLM_EVIDENCE_K parents is a
     # continuation that starts at the top of a page, the previous parent of the same block goes to the LLM
     # right before it (at most max_added per question). See attach_neighbors().
@@ -121,7 +128,11 @@ DEFAULTS = {
     # page-deduplicated 5, so a second parent on an already listed page was dropped (D1-06: the 470 W row
     # parent p622#01 behind p622#02) and spec-table parents ranked 6-8 never reached it (D1-07 I458 ADF
     # 20 sheets, D1-30 L625 address book 200). k=5 restores the old parent count (still parent-deduped).
-    "llm_evidence": {"k": 8},
+    # k 3 since 11/25 (token reduction): with the re-ranking on, the answer LLM cited only blocks 1-3 on
+    # round2-pre-20261125 (r2_norewrite: 54 of 54 citing answers). round2 60 questions, one run each: k 8 ->
+    # 4 -> 3 kept Evidence@5 0.889, estimate 92.6 -> 94.3 -> 94.9 (flips within run-to-run noise), generation
+    # input 4,017 -> 2,126 tokens per question. The D1-06 / D1-07 / D1-30 day-1 cases were not re-measured.
+    "llm_evidence": {"k": 3},
     # Response evidence order (stage-4 Step 3, D1-07 / D1-30: the answer parent was 7th-8th of the LLM's 8,
     # outside the 5 scored pages). "retrieval" = top EVIDENCE_K distinct pages in rank order (unchanged).
     # "cited_first" = the LLM evidence is numbered [1]..[N], the model ends with "근거: [2][7]" (removed from
@@ -146,9 +157,46 @@ DEFAULTS = {
     # Default multi since stage-4 Step 7 (expand: 88.3 with 12 flipping questions, not adopted).
     # {"mode": "decompose"} (compound Step 2): the same call returns sub-question parts ({ask, query, models},
     # up to 3), logged as rewrite.n_parts / parts / dropped; the search is not changed yet (whole question).
-    "rewrite": {"mode": "multi", "max_queries": 3},
+    # Off since 11/25 (round2-pre-20261125, 60 questions, stage4_eval r2_base vs r2_norewrite): Answer 0.942
+    # both, Evidence@5 0.852 -> 0.889 (R2-P18 and R2-E20: the fused rewritten queries pushed the gold page
+    # down), estimate 91.5 -> 92.6, P95 9.96 s -> 5.88 s, -474 input tokens per question. One run each; the
+    # previous {"mode": "multi", "max_queries": 3} default came from a set with more everyday wording.
+    "rewrite": None,
+    # LLM call log (pipelines/jb/llm_log.py): True writes every gpt-6-luna call of an answer() call (messages,
+    # raw response, SDK usage) to data/.logs/jb/llm-YYYYMMDD.jsonl, linked by retrieval.jsonl log_id. Off by
+    # default (large lines, question text); JB_LLM_LOG=on also turns it on. Read per answer() call; excluded
+    # from the answer-cache config hash (it does not change answers).
+    "llm_log": False,
+    # Page reported for a CITED parent (cited_first only; EXP-012 laser value p.623 / evidence p.622, EXP-022
+    # inkjet p.33 / p.32). "start" = as before (with_pages: the best small chunk's start page). "answer_match"
+    # (default off): when the cited parent spans 2+ PDF pages, the page of its small chunk that shares the most
+    # answer numbers (with unit, then bare) and key words with the answer text (answer_page); no overlap ->
+    # "start". Page dedup and the EVIDENCE_K cap unchanged. Read at answer time; logged as evidence_page.
+    "evidence_page": "start",
+    # Compound questions (compound Step 3, artifacts/compound_retrieval.md). None = off. With
+    # {"min_parents_per_part": 2, "min_pages_per_part": 1} and DEFAULTS["rewrite"] {"mode": "decompose"}, a
+    # question the decompose call split into 2+ parts is searched once per part (part query for BM25 and
+    # Vector, part models or the question's models as the filter, per-part gpt-6-luna rerank with the part's
+    # ask when "rerank" is on); the whole question is still searched once (log, abstain comparison). LLM input
+    # (LLM_EVIDENCE_K parents): each part's top min_parents_per_part parents first, then the parts' rankings
+    # in turn (round_robin_pick). Response evidence: each part's top min_pages_per_part pages first, then in
+    # turn; cited_first keeps the citation order but still gives every part its minimum pages. Score
+    # abstention only when every part's top-1 is below the threshold. retrieved_chunk_ids: the parts' top
+    # chunks in turn. One part (or a failed decompose call) -> unchanged whole-question search. Read at call
+    # time; logged as record["compound"].
+    "compound": None,
 }
+COMPOUND_KEYS = ("min_parents_per_part", "min_pages_per_part", "answer_parts", "llm_k_per_part")
+# "llm_k_per_part" (optional, default None = LLM_EVIDENCE_K): parents sent to the answer LLM for a compound
+# question = number of parts x llm_k_per_part (2 parts -> 4, 3 parts -> 6 with 2), capped at MAX_COMPOUND_LLM_K.
+# Single-part questions keep LLM_EVIDENCE_K. Offline what-if: artifacts/compound_k_sim.py (k = 2 x parts kept
+# every item hit of k 8 on compound_eval; k 4 for all compound questions lost 3 items of 3-part questions).
+MAX_COMPOUND_LLM_K = 8
+# "answer_parts" (compound Step 4, optional, default False): when the compound search ran, the answer call gets
+# the "[답할 항목] (1) ... (2) ..." list, generate.PROMPT_RULE_COMPOUND and "(항목 n)" evidence tags.
+COMPOUND_START_LIMIT_S = 20.0   # rewrite + embeddings took longer than this: whole-question search instead
 EVIDENCE_ORDERS = ("retrieval", "cited_first")
+EVIDENCE_PAGE_RULES = ("start", "answer_match")
 MANUAL_CHUNKS_FILE = ARTIFACTS / "chunks.jsonl"
 MANUAL_PARENTS_FILE = ARTIFACTS / "chunks_B.jsonl"
 QSG_ARTIFACTS = ARTIFACTS / "qsg"
@@ -251,11 +299,42 @@ def check_defaults():
         problems.append(f"PROMPT_VERSION {PROMPT_VERSION!r} not in {gen.PROMPT_VERSIONS}")
     if DEFAULTS.get("evidence_order", "retrieval") not in EVIDENCE_ORDERS:
         problems.append(f"evidence_order {DEFAULTS.get('evidence_order')!r} not in {EVIDENCE_ORDERS}")
+    if DEFAULTS.get("evidence_page", "start") not in EVIDENCE_PAGE_RULES:
+        problems.append(f"evidence_page {DEFAULTS.get('evidence_page')!r} not in {EVIDENCE_PAGE_RULES}")
     from pipelines.jb import rewrite as rw
 
     problems += rw.check_config(DEFAULTS.get("rewrite"))
+    problems += check_compound(DEFAULTS.get("compound"))
     if problems:
         raise ValueError("jb defaults disagree: " + "; ".join(problems))
+
+
+def check_compound(config):
+    """Problems (list of str) with a DEFAULTS["compound"] value; [] when valid (None = off is valid)."""
+    if config is None:
+        return []
+    if not isinstance(config, dict):
+        return [f"compound must be None or a dict, not {type(config).__name__}"]
+    problems = [f"compound key {key!r} unknown" for key in sorted(set(config) - set(COMPOUND_KEYS))]
+    for key, low in (("min_parents_per_part", 1), ("min_pages_per_part", 0)):
+        value = config.get(key)
+        if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= EVIDENCE_K + 3:
+            problems.append(f"compound.{key} {value!r} must be an int in {low}..{EVIDENCE_K + 3}")
+    if not isinstance(config.get("answer_parts", False), bool):
+        problems.append(f"compound.answer_parts {config['answer_parts']!r} must be a bool")
+    per_part = config.get("llm_k_per_part")
+    if per_part is not None and (not isinstance(per_part, int) or isinstance(per_part, bool)
+                                 or not 1 <= per_part <= MAX_COMPOUND_LLM_K):
+        problems.append(f"compound.llm_k_per_part {per_part!r} must be None or an int in 1..{MAX_COMPOUND_LLM_K}")
+    return problems
+
+
+def compound_llm_k(config, n_parts):
+    """Parents sent to the answer LLM for a compound question of n_parts parts (see "llm_k_per_part")."""
+    per_part = (config or {}).get("llm_k_per_part")
+    if per_part is None:
+        return LLM_EVIDENCE_K
+    return max(1, min(MAX_COMPOUND_LLM_K, n_parts * int(per_part)))
 
 
 def terms(text):
@@ -528,7 +607,7 @@ def run_search(question, request_id=None):
     unknown = rt.question_unknown_models(question)
     record = {
         "ts": datetime.now().isoformat(timespec="milliseconds"),
-        "log_id": uuid.uuid4().hex,
+        "log_id": (llm_log_context() or {}).get("log_id") or uuid.uuid4().hex,
         "request_id": request_id,
         "index_run_id": index.meta["index_run_id"],
         "question": question,
@@ -558,7 +637,7 @@ def run_search(question, request_id=None):
         from pipelines.jb import rewrite as rw
 
         pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jb-rewrite")
-        pending = pool.submit(rw.rewrite, question, config["mode"], config.get("max_queries", 3))
+        pending = pool.submit(contextvars.copy_context().run, rw.rewrite, question, config["mode"], config.get("max_queries", 3))
         pool.shutdown(wait=False)
     embed_info = {}
     vector, seconds, error = embed_question(index, question, embed_info)
@@ -602,8 +681,23 @@ def run_search(question, request_id=None):
     if vector is not None and (result.get("rewrite") or {}).get("queries"):
         ranked, result["signal"] = rewrite_search(index, question, targets, ranked, result["signal"],
                                                   result["rewrite"]["queries"], config["mode"], record)
+    compound_config = DEFAULTS.get("compound")
+    parts = (result.get("rewrite") or {}).get("parts") or []
+    if compound_config and config and config.get("mode") == "decompose" and len(parts) >= 2:
+        elapsed = time.perf_counter() - started
+        if vector is None:
+            record["compound"] = {"skipped": "embedding_fallback", "n_parts": len(parts)}
+        elif elapsed > COMPOUND_START_LIMIT_S:
+            record["compound"] = {"skipped": "budget", "n_parts": len(parts), "elapsed_s": round(elapsed, 3)}
+        else:
+            compound = compound_search(index, targets, parts, ranked, result["signal"], compound_config, record)
+            if compound is not None:
+                ranked, result["signal"], result["compound"] = compound["ranked"], compound["signal"], compound
+                record["rewrite"].update(used=True, search_queries=[p["query"] for p in parts])
     rerank_config = DEFAULTS.get("rerank")
-    if rerank_config and ranked:
+    if result.get("compound"):
+        pass                                   # each part was re-ranked on its own (compound_search)
+    elif rerank_config and ranked:
         signal = result["signal"] or {}
         if result["fallback"]:
             record["rerank"] = {"skipped": "embedding_fallback"}
@@ -696,6 +790,275 @@ def rewrite_search(index, question, targets, ranked, signal, queries, mode, reco
     record["timings_ms"]["rewrite_rrf"] = round(seconds * 1000, 3)
     info.update(used=True, search_queries=used)
     return fused, {**signal, "fused_top1": fused[0][1] if fused else 0.0}
+
+
+# ---------------------------------------------------------------- compound questions (compound Step 3)
+
+def round_robin_pick(lists, k, min_per=0, key=None):
+    """(picks, owners) from per-part ranked lists. picks = [(item, part index, phase)], at most k, no key
+    twice. Phase 1: each part's first `min_per` items, depth by depth (part 1's 1st, part 2's 1st, ..., part
+    1's 2nd, ...); an item another part already put in is not added again (it serves both parts, no
+    replacement). Phase 2: the free slots, one item per part in turn from where that part left off, skipping
+    items already picked and parts that ran out. owners = {key: set of part indices that put the item in or
+    passed over it in their own top items}."""
+    key = key or (lambda item: item)
+    picks, owners = [], {}
+    for depth in range(min_per):
+        for p, items in enumerate(lists):
+            if len(picks) >= k or depth >= len(items):
+                continue
+            kk = key(items[depth])
+            if kk in owners:
+                owners[kk].add(p)
+                continue
+            owners[kk] = {p}
+            picks.append((items[depth], p, 1))
+    pos = [min(min_per, len(items)) for items in lists]
+    while len(picks) < k:
+        progressed = False
+        for p, items in enumerate(lists):
+            if len(picks) >= k:
+                break
+            while pos[p] < len(items) and key(items[pos[p]]) in owners:
+                owners[key(items[pos[p]])].add(p)
+                pos[p] += 1
+            if pos[p] < len(items):
+                owners[key(items[pos[p]])] = {p}
+                picks.append((items[pos[p]], p, 2))
+                pos[p] += 1
+                progressed = True
+        if not progressed:
+            break
+    return picks, owners
+
+
+def best_by_parent(ranked, chunks, parents):
+    """[(parent_chunk_id, (chunk index, score))]: each parent once, at its best small chunk, rank order."""
+    from pipelines.jb import retrieve as rt
+
+    out, seen = [], set()
+    for i, score in ranked:
+        pid = rt.parent_of(chunks[i], parents)["chunk_id"]
+        if pid not in seen:
+            seen.add(pid)
+            out.append((pid, (i, score)))
+    return out
+
+
+def _top(ranked, chunks, n=5):
+    return [{"chunk_id": chunks[i]["chunk_id"], "score": round(float(s), 6)} for i, s in ranked[:n]]
+
+
+def compound_search(index, targets, parts, whole_ranked, whole_signal, config, record):
+    """Per-part search of a decomposed question (DEFAULTS["compound"]). Returns None when no part could be
+    searched (every part embedding failed: the whole-question ranking stays), else {"ranked": one entry per
+    parent, the LLM allocation first (round_robin_pick over the parts' parent rankings, LLM_EVIDENCE_K slots,
+    min_parents_per_part each) then the rest in turn; "signal": per signal key the best part value, plus
+    whole_<key>; "part_ranked": each part's final chunk ranking; "owners": {parent: [part numbers]};
+    "tokens": summed per-part rerank tokens}. record["compound"] gets the per-part top chunks and scores, the
+    allocation and the abstain decision; record["stages"]["part<n>"] each part's ranking and
+    record["stages"]["compound"] the merged one."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    chunks, parents = index.chunks, index.parents
+    started = time.perf_counter()
+    min_parents = int(config.get("min_parents_per_part", 2))
+    info = {"n_parts": len(parts), "min_parents_per_part": min_parents,
+            "min_pages_per_part": int(config.get("min_pages_per_part", 1)), "parts": [],
+            "whole_top": _top(whole_ranked, chunks)}
+    texts = [p["query"] for p in parts]
+    with ThreadPoolExecutor(max_workers=len(texts), thread_name_prefix="jb-compound-embed") as pool:
+        embedded = list(pool.map(lambda text: embed_question(index, text), texts))
+    record["timings_ms"]["compound_embed"] = round((time.perf_counter() - started) * 1000, 3)
+    part_ranked, part_signals, part_models = [], [], []
+    for n, (part, (vector, seconds, error)) in enumerate(zip(parts, embedded), 1):
+        models = {m for m in part.get("models") or () if m in targets} or set(targets)
+        entry = {"part": n, "ask": part.get("ask"), "query": part["query"], "models": sorted(models),
+                 "embed_ms": round(seconds * 1000, 3)}
+        if vector is None:
+            entry["embed_error"] = error
+            ranked, signal = [], None
+        else:
+            ranked, _detail, signal = search_one(index, part["query"], vector, models)
+        part_ranked.append(ranked)
+        part_signals.append(signal)
+        part_models.append(models)
+        info["parts"].append(entry)
+    if all(signal is None for signal in part_signals):
+        info["skipped"] = "part_embeddings_failed"
+        record["compound"] = info
+        return None
+
+    # Per-part LLM rerank (same rule as the whole-question path: skipped on a low part score), in parallel.
+    rerank_config, tokens = DEFAULTS.get("rerank"), {"input_tokens": 0, "output_tokens": 0}
+    jobs = {}
+    if rerank_config:
+        for p, (ranked, signal) in enumerate(zip(part_ranked, part_signals)):
+            if not ranked:
+                continue
+            if ABSTAIN_THRESHOLD is not None and (signal or {}).get(ABSTAIN_SIGNAL, 1.0) < ABSTAIN_THRESHOLD:
+                info["parts"][p]["rerank"] = {"skipped": "low_score"}
+                continue
+            jobs[p] = {"stages": {}, "timings_ms": {}}
+    if jobs:
+        t0 = time.perf_counter()
+
+        def run(p):
+            return llm_rerank(index, parts[p].get("ask") or parts[p]["query"], part_models[p], part_ranked[p],
+                              rerank_config, jobs[p])
+        with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="jb-compound-rerank") as pool:
+            futures = {p: pool.submit(contextvars.copy_context().run, run, p) for p in jobs}
+            for p, future in futures.items():
+                try:
+                    part_ranked[p], rr_info = future.result()
+                    for k in tokens:
+                        tokens[k] += int((rr_info.get("tokens") or {}).get(k, 0))
+                except Exception as error:  # noqa: BLE001  keep the part's Hybrid order
+                    jobs[p]["rerank"] = {"ok": False, "error": error_text(error)}
+                rr_log = jobs[p].get("rerank") or {}
+                info["parts"][p]["rerank"] = {k: rr_log.get(k) for k in
+                                              ("ok", "candidates", "listed", "seconds", "tokens", "error")}
+        record["timings_ms"]["compound_rerank"] = round((time.perf_counter() - t0) * 1000, 3)
+
+    for p, ranked in enumerate(part_ranked):
+        record["stages"][f"part{p + 1}"] = _stage_list(ranked, chunks)
+        info["parts"][p].update(n_ranked=len(ranked), top=_top(ranked, chunks),
+                                signal={k: round(float(v), 6) for k, v in (part_signals[p] or {}).items()})
+
+    # Abstain signal: the best part (one weak item must not refuse the whole question).
+    keys = list(whole_signal or {})
+    signal = {k: max((s or {}).get(k, 0.0) for s in part_signals) for k in keys}
+    signal.update({f"whole_{k}": v for k, v in (whole_signal or {}).items()})
+    if ABSTAIN_SIGNAL in keys and ABSTAIN_THRESHOLD is not None:
+        values = [round(float((s or {}).get(ABSTAIN_SIGNAL, 0.0)), 6) for s in part_signals]
+        info["abstain_rule"] = {"signal": ABSTAIN_SIGNAL, "threshold": ABSTAIN_THRESHOLD, "parts": values,
+                                "whole": round(float(whole_signal[ABSTAIN_SIGNAL]), 6),
+                                "parts_above": sum(v >= ABSTAIN_THRESHOLD for v in values),
+                                "abstain": max(values) < ABSTAIN_THRESHOLD,
+                                "whole_would_abstain": whole_signal[ABSTAIN_SIGNAL] < ABSTAIN_THRESHOLD}
+
+    # LLM input allocation; the merged ranking keeps one entry (best chunk of the part that placed it) per parent.
+    by_parent = [best_by_parent(ranked, chunks, parents) for ranked in part_ranked]
+    best = [dict(items) for items in by_parent]
+    picks, owners = round_robin_pick([[pid for pid, _ in items] for items in by_parent], SEARCH_K, min_parents)
+    merged = [best[p][pid] for pid, p, _phase in picks]
+    llm_k = compound_llm_k(config, len(parts))
+    info["llm_k"] = llm_k
+    info["llm_parents"] = [{"parent_chunk_id": pid, "part": p + 1, "phase": phase,
+                            "parts": sorted(q + 1 for q in owners[pid])}
+                           for pid, p, phase in picks[:llm_k]]
+    info["llm_parents_per_part"] = [sum(1 for e in info["llm_parents"] if p + 1 in e["parts"])
+                                    for p in range(len(parts))]
+    record["stages"]["compound"] = _stage_list(merged, chunks)
+    info["tokens"] = tokens
+    info["seconds"] = round(time.perf_counter() - started, 3)
+    record["timings_ms"]["compound"] = round(info["seconds"] * 1000, 3)
+    record["compound"] = info
+    return {"ranked": merged, "signal": signal, "part_ranked": part_ranked,
+            "owners": {pid: sorted(q + 1 for q in owners[pid]) for pid, _p, _phase in picks},
+            "min_pages_per_part": info["min_pages_per_part"], "tokens": tokens, "llm_k": llm_k}
+
+
+def compound_part_pages(compound, chunks, parents):
+    """Per part: its candidate evidence items (rank order, distinct parents, then distinct pages), pages set
+    as in evidence_pages()."""
+    from pipelines.jb import retrieve as rt
+
+    lists = []
+    for ranked in compound["part_ranked"]:
+        candidates, _ids = rt.to_evidence(ranked, chunks, parents, SEARCH_K, 0)
+        items, pages = [], set()
+        for item in with_pages(candidates, chunks, parents):
+            key = (item["document_id"], item["pdf_page"])
+            if key not in pages:
+                pages.add(key)
+                items.append(item)
+        lists.append(items)
+    return lists
+
+
+def _page_key(item):
+    return (item["document_id"], item["pdf_page"])
+
+
+def compound_evidence(part_pages, min_pages, limit=EVIDENCE_K):
+    """(response evidence, log): each part's top min_pages pages first, then the parts in turn; distinct
+    pages, at most `limit`."""
+    picks, owners = round_robin_pick(part_pages, limit, min_pages, key=_page_key)
+    evidence = [item for item, _p, _phase in picks]
+    return evidence, [{"pdf_page": [item["document_id"], item["pdf_page"]], "part": p + 1,
+                       "parts": sorted(q + 1 for q in owners[_page_key(item)])} for item, p, _phase in picks]
+
+
+def compound_retrieved(part_ranked, chunks, limit=MAX_RETRIEVED_IDS):
+    """retrieved_chunk_ids: the parts' top small chunks in turn (no id twice), at most `limit`."""
+    picks, _owners = round_robin_pick([[chunks[i]["chunk_id"] for i, _s in ranked] for ranked in part_ranked],
+                                      limit)
+    return [cid for cid, _p, _phase in picks]
+
+
+def compound_cited_evidence(evidence, llm_evidence, numbers, part_pages, owners, min_pages, limit=EVIDENCE_K):
+    """(evidence, log) for cited_first on a compound question: the cited LLM evidence (1-based `numbers`,
+    citation order) first, as long as every part can still get min_pages pages; then each part's top pages
+    up to its minimum; then `evidence` (the compound retrieval allocation). A cited item counts for the parts
+    that own its parent (owners, {parent_chunk_id: [part numbers]}; an attached neighbor counts for the
+    parent it precedes). Distinct pages, at most `limit`."""
+    n = len(part_pages)
+    out, keys, covered = [], set(), [0] * n
+    log = {"cited": [], "dropped_cited": [], "reserved": []}
+
+    def parts_of(item):
+        pid = item.get("neighbor_of") or item.get("parent_chunk_id")
+        return {p - 1 for p in owners.get(pid, ())}
+
+    def outstanding(extra_key=None, extra_parts=()):
+        total = 0
+        for p in range(n):
+            want = max(0, min_pages - covered[p] - (p in extra_parts))
+            avail = sum(1 for it in part_pages[p] if _page_key(it) not in keys and _page_key(it) != extra_key)
+            total += min(want, avail)
+        return total
+
+    def add(item, part_set):
+        keys.add(_page_key(item))
+        out.append({k: v for k, v in item.items() if k != "_record"})
+        for p in part_set:
+            covered[p] += 1
+
+    cited = [llm_evidence[m - 1] for m in numbers if 1 <= m <= len(llm_evidence)]
+    credited = {}                    # page -> parts it already counts for
+    for item in (c for c in cited if c.get("pdf_page") is not None):
+        key = _page_key(item)
+        part_set = parts_of(item)
+        if key in keys:              # page already listed (another parent on it): it serves this part too
+            for p in part_set - credited.get(key, set()):
+                covered[p] += 1
+            credited.setdefault(key, set()).update(part_set)
+            continue
+        if len(out) + 1 + outstanding(key, part_set) > limit:
+            log["dropped_cited"].append(list(key))
+            continue
+        add(item, part_set)
+        credited[key] = set(part_set)
+        log["cited"].append(list(key))
+    for p in range(n):
+        for item in part_pages[p]:
+            if covered[p] >= min_pages or len(out) >= limit:
+                break
+            if _page_key(item) in keys:      # one of this part's top pages is listed already
+                if p not in credited.get(_page_key(item), set()):
+                    covered[p] += 1
+                    credited.setdefault(_page_key(item), set()).add(p)
+                continue
+            add(item, {p})
+            credited[_page_key(item)] = {p}
+            log["reserved"].append({"pdf_page": list(_page_key(item)), "part": p + 1})
+    for item in evidence:
+        if len(out) >= limit:
+            break
+        if _page_key(item) not in keys:
+            add(item, ())
+    return out, log
 
 
 @lru_cache(maxsize=1)
@@ -1082,6 +1445,92 @@ def cited_evidence(evidence, llm_evidence, numbers, limit=EVIDENCE_K):
     return merge_evidence(cited, evidence, limit)
 
 
+# ---------------------------------------------------------------- answer-matched page (DEFAULTS["evidence_page"])
+# A number with its unit as the answer writes it ("470 W", "20매", "1.5 m"); compared without spaces.
+ANSWER_NUMBER = re.compile(r"(?<![\d.,])(\d+(?:[.,]\d+)*)\s*([A-Za-z%°㎜㎝㎏]+|매|쪽|초|분|시간|개|장|줄|자|회|단계|ppm|dpi)?")
+ANSWER_WORD = re.compile(r"[가-힣]{2,}|[A-Za-z][A-Za-z0-9-]+")
+ANSWER_PARTICLE = re.compile(r"(?:은|는|이|가|을|를|의|에|에서|으로|로|와|과|도|만|까지|부터|입니다|이며|이고|합니다|됩니다)$")
+ANSWER_STOPWORDS = {"설명서", "확인되지", "않습니다", "있습니다", "입니다", "합니다", "됩니다", "경우", "다음", "해당",
+                    "모델", "최대", "최소", "가능", "사용", "근거"}
+
+
+def _squash(text):
+    return re.sub(r"\s+", "", text or "")
+
+
+def answer_keys(text):
+    """(numbers with unit, bare numbers, key words) of an answer text, each a set (spaces removed)."""
+    with_unit, bare = set(), set()
+    for match in ANSWER_NUMBER.finditer(text or ""):
+        bare.add(match[1])
+        if match[2]:
+            with_unit.add(match[1] + match[2])
+    words = set()
+    for word in ANSWER_WORD.findall(text or ""):
+        if re.fullmatch(r"[가-힣]+", word):
+            stem = ANSWER_PARTICLE.sub("", word)
+            word = stem if len(stem) >= 2 else word
+        if word not in ANSWER_STOPWORDS and not re.fullmatch(r"(?:DCP|MFC|HL)-.*", word, re.I):
+            words.add(word)
+    return with_unit, bare, words
+
+
+def _has_number(squashed, number):
+    return re.search(rf"(?<![\d.,]){re.escape(number)}(?![\d])", squashed) is not None
+
+
+def overlap_score(keys, text):
+    """(numbers with unit, bare numbers, key words) of the answer found in `text`."""
+    with_unit, bare, words = keys
+    squashed = _squash(text)
+    return (sum(_has_number(squashed, n) for n in with_unit), sum(_has_number(squashed, n) for n in bare),
+            sum(word in squashed for word in words))
+
+
+def answer_page(item, answer_text, index, texts=None):
+    """Page of the small chunk of item's parent that best overlaps the answer, or None (single-page parent,
+    no small chunk text, or no overlap). Ties keep the earliest page. `texts`: {chunk_id: text} for
+    chunks without inline text (the index payload keeps none; child_texts)."""
+    parent = index.parents.get(item.get("parent_chunk_id"))
+    if not parent:
+        return None
+    start, end = parent.get("pdf_page_start"), parent.get("pdf_page_end") or parent.get("pdf_page_start")
+    if start is None or end is None or end - start < 1:
+        return None
+    keys = answer_keys(answer_text)
+    if not any(keys):
+        return None
+    best, best_score = None, (0, 0, 0)
+    children = [c for c in index.chunks if c.get("parent_chunk_id") == parent["chunk_id"]]
+    for child in sorted(children, key=lambda c: c.get("pdf_page_start") or 0):
+        text = child.get("text") or (texts or {}).get(child["chunk_id"]) or ""
+        score = overlap_score(keys, text)
+        if score > best_score and child.get("pdf_page_start") is not None:
+            best, best_score = child.get("pdf_page_start"), score
+    return best
+
+
+def match_cited_pages(llm_evidence, numbers, answer_text, index):
+    """(llm_evidence with the cited items' pdf_page moved to answer_page where found, log info)."""
+    texts = None
+    if any(c.get("parent_chunk_id") and not c.get("text") for c in index.chunks):
+        try:
+            texts = child_texts(index)
+        except Exception:  # noqa: BLE001  no texts -> start pages
+            texts = None
+    out, moved = list(llm_evidence), []
+    for n in numbers:
+        if not 1 <= n <= len(out):
+            continue
+        item = out[n - 1]
+        page = answer_page(item, answer_text, index, texts)
+        if page is not None and page != item.get("pdf_page"):
+            moved.append({"number": n, "parent_chunk_id": item.get("parent_chunk_id"),
+                          "from": item.get("pdf_page"), "to": page})
+            out[n - 1] = {**item, "pdf_page": page, "printed_page": None}
+    return out, {"rule": "answer_match", "moved": moved}
+
+
 # ---------------------------------------------------------------- answer
 
 _LOG_LOCK = threading.Lock()
@@ -1129,10 +1578,53 @@ SENTENCE_BREAK = re.compile(r"(?<=[.!?。])\s+|\n+")
 MARKUP = re.compile(r"\*\*|__|`|^\s*(?:[-*•]|\d+\.)\s+", re.M)
 
 
-def is_refusal(text):
-    """True when the answer is only refusal sentences (see REFUSAL_PHRASE)."""
+# alternative_rule (EXP-039): "설명서에는 X가 명시되어 있지 않습니다. 다만 Y 절차는 안내되어 있습니다. ..."
+ALTERNATIVE_START = re.compile(r"^(?:다만|대신|대안으로|참고로)(?=[\s,]|$)")
+QUESTION_TERM = re.compile(r"[0-9A-Za-z가-힣][0-9A-Za-z가-힣&+\-]*")
+TERM_PARTICLE = re.compile(
+    r"(?:에서는|에서|으로는|으로|에는|에게|까지|부터|이나|이란|인가요|나요|은|는|이|가|을|를|에|의|로|와|과|도|만)$")
+TERM_STOPWORDS = frozenset({"방법", "어떻게", "무엇", "어떤", "알려", "설명서", "있나요", "있는지", "가능",
+                            "가능한가요", "하나요", "되나요", "어디", "얼마", "얼마나"})
+
+
+def question_terms(question):
+    """Content words of the question (trailing particle stripped, 2+ characters, stopwords dropped)."""
+    terms = set()
+    for token in QUESTION_TERM.findall(question or ""):
+        stem = TERM_PARTICLE.sub("", token)
+        if len(stem) >= 2 and stem not in TERM_STOPWORDS:
+            terms.add(stem.lower())
+    return terms
+
+
+def _alternative_refusal(sentences, question):
+    """Refusal first sentence, then only refusal sentences until an alternative sentence that starts with
+    ALTERNATIVE_START; everything from there on is the alternative (procedure steps, a closing refusal).
+    With a question, the alternative must not mention a question term that the refusal sentences left out:
+    "A는 확인되지 않습니다. 참고로 B는 30페이지입니다." (question on A and B) answers B and stays an answer."""
+    if not REFUSAL_PHRASE.search(sentences[0]) or ALTERNATIVE_START.match(sentences[0]):
+        return False
+    start = next((i for i, s in enumerate(sentences) if ALTERNATIVE_START.match(s)), None)
+    if start is None or not all(REFUSAL_PHRASE.search(s) for s in sentences[1:start]):
+        return False
+    refused = " ".join(sentences[:start]).lower()
+    alternative = " ".join(s for s in sentences[start:] if not REFUSAL_PHRASE.search(s)).lower()
+    uncovered = {t for t in question_terms(question) if t not in refused}
+    return not any(t in alternative for t in uncovered)
+
+
+def is_refusal(text, question=None, alternative=None):
+    """True when the answer is only refusal sentences (see REFUSAL_PHRASE). With the alternative rule
+    (`alternative`, default DEFAULTS["abstain"]["alternative_rule"] read now) a refusal followed by a
+    "다만/대신/대안으로/참고로" alternative also counts (_alternative_refusal)."""
     sentences = [s.strip() for s in SENTENCE_BREAK.split(MARKUP.sub("", text)) if s.strip(" .")]
-    return bool(sentences) and all(REFUSAL_PHRASE.search(s) for s in sentences)
+    if not sentences:
+        return False
+    if all(REFUSAL_PHRASE.search(s) for s in sentences):
+        return True
+    if alternative is None:
+        alternative = bool(DEFAULTS["abstain"].get("alternative_rule", False))
+    return alternative and _alternative_refusal(sentences, question)
 
 
 _ENCODING = []          # [tiktoken encoding or None]; a failed load is remembered (no download per question)
@@ -1174,12 +1666,19 @@ def section_label(parent):
     return path or parent.get("title") or ""
 
 
-def build_messages(question, evidence, parents, targets):
-    """(messages, log info). One block per evidence parent: document, PDF page, section path, models, text."""
+def build_messages(question, evidence, parents, targets, asks=None, owners=None):
+    """(messages, log info). One block per evidence parent: document, PDF page, section path, models, text.
+    Compound Step 4: with 2+ `asks` (the decompose parts) the user message starts with the item list
+    (gen.parts_header), the system prompt gets gen.PROMPT_RULE_COMPOUND, and a block whose parent is in
+    `owners` ({parent_chunk_id: [part numbers]}) is tagged "(항목 2)" / "(항목 1, 2)". Otherwise unchanged."""
     from pipelines.jb import generate as gen
 
     cite = cite_mode()
     system = gen.answer_prompt(ANSWER_PROMPT, PROMPT_VERSION, cite=cite)
+    header = gen.parts_header(asks)
+    if header:
+        system = gen.compound_prompt(system)
+    owners = (owners or {}) if header else {}
     blocks, clipped = [], 0
     for pos, item in enumerate(evidence, 1):
         parent = item.get("_record") or parents[item["parent_chunk_id"]]   # _record: attached neighbor
@@ -1189,16 +1688,21 @@ def build_messages(question, evidence, parents, targets):
         manual = MANUAL_LABELS.get(item["document_id"], "")
         models = ", ".join(parent.get("applicable_models") or []) or "표시 없음"
         label = f"[{pos}]" if cite else f"[근거 {pos}]"
+        owned = owners.get(item.get("parent_chunk_id"))
+        if owned:
+            label += f" (항목 {', '.join(str(n) for n in owned)})"
         blocks.append(f"{label} 문서 {item['document_id']}({manual}), PDF {item['pdf_page']}쪽\n"
                       f"절: {section_label(parent)}\n적용 모델: {models}\n{text}")
     user = (f"[질문 모델] {', '.join(sorted(targets)) or '질문에 모델 없음'}\n\n[근거]\n" + "\n\n".join(blocks)
             + f"\n\n[질문] {question}")
+    if header:
+        user = f"{header}\n\n{user}"
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     chars = len(system) + len(user)
     encoding = token_encoding()
     # prompt_tokens_tiktoken is a local count for the log only; usage always carries the SDK numbers.
     info = {"evidence": len(blocks), "evidence_clipped": clipped, "prompt_chars": chars,
-            "prompt_version": PROMPT_VERSION, "cite": cite,
+            "prompt_version": PROMPT_VERSION, "cite": cite, "answer_parts": len(asks) if header else 0,
             "prompt_tokens_tiktoken": (len(encoding.encode(system)) + len(encoding.encode(user))
                                        if encoding else None)}
     return messages, info
@@ -1213,11 +1717,12 @@ def call_generate(messages, timeout_s):
 
     def run():
         try:
-            box["value"] = gen.generate(messages, timeout_s=timeout_s)
+            box["value"] = gen.generate(messages, timeout_s=timeout_s, purpose="generate")
         except BaseException as error:  # noqa: BLE001  re-raised in the caller's thread
             box["error"] = error
 
-    thread = threading.Thread(target=run, name="jb-generate", daemon=True)
+    # copy_context: the LLM call log (llm_log.CONTEXT) follows the call into the thread.
+    thread = threading.Thread(target=contextvars.copy_context().run, args=(run,), name="jb-generate", daemon=True)
     thread.start()
     thread.join(timeout_s + 2)
     if thread.is_alive():
@@ -1227,14 +1732,15 @@ def call_generate(messages, timeout_s):
     return box["value"]
 
 
-def llm_answer(question, evidence, parents, targets, record, started):
+def llm_answer(question, evidence, parents, targets, record, started, asks=None, owners=None):
     """One generate() call over the evidence. Returns {"answer", "abstained", "input_tokens",
     "output_tokens"}; on any failure "answer" is None, the tokens are those the API reported for a call that
-    answered unusably (0 otherwise), and record["generation_error"] holds the error. Never raises."""
+    answered unusably (0 otherwise), and record["generation_error"] holds the error. Never raises.
+    asks / owners: compound Step 4 item list and evidence tags (build_messages)."""
     info = record.setdefault("generation", {})
     t0 = time.perf_counter()
     try:
-        messages, prompt = build_messages(question, evidence, parents, targets)
+        messages, prompt = build_messages(question, evidence, parents, targets, asks, owners)
         info.update(prompt)
         budget = min(GENERATION_TIMEOUT_S, QUESTION_BUDGET_S - (t0 - started) - 2)
         info["budget_s"] = round(budget, 1)
@@ -1266,7 +1772,7 @@ def llm_answer(question, evidence, parents, targets, record, started):
         cited["removed_chars"] = raw_chars - len(text)
         info["cited"] = cited
     marker_abstained = bool(NO_ANSWER.search(text))
-    natural_abstained = is_refusal(text)
+    natural_abstained = is_refusal(text, question)
     text_rule = bool(DEFAULTS["abstain"].get("text_rule", True))   # read now: stage4_eval overrides DEFAULTS
     abstained = marker_abstained or (text_rule and natural_abstained)
     info.update({"ok": True, "seconds": round(seconds, 3), "input_tokens": input_tokens,
@@ -1299,10 +1805,29 @@ def response_bytes(response):
     return len(json.dumps(response, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
+def llm_log_context():
+    from pipelines.jb import llm_log
+
+    return llm_log.CONTEXT.get()
+
+
 def answer(question, request_id=None):
-    """Team Agent API v2 response. Any exception after the index is loaded still returns a well-formed dict
-    (abstained, evidence [], tokens already spent); a missing index raises FileNotFoundError so that
-    main.py --serve answers 503 ("build first") as before."""
+    """Team Agent API v2 response (see _answer_once). Sets the LLM call log context for this question: one
+    log_id shared by retrieval.jsonl and data/.logs/jb/llm-*.jsonl, DEFAULTS["llm_log"] read now."""
+    from pipelines.jb import llm_log
+
+    token = llm_log.CONTEXT.set({"log_id": uuid.uuid4().hex, "request_id": request_id,
+                                 "enabled": bool(DEFAULTS.get("llm_log"))})
+    try:
+        return _answer_once(question, request_id)
+    finally:
+        llm_log.CONTEXT.reset(token)
+
+
+def _answer_once(question, request_id=None):
+    """Any exception after the index is loaded still returns a well-formed dict (abstained, evidence [],
+    tokens already spent); a missing index raises FileNotFoundError so that main.py --serve answers 503
+    ("build first") as before."""
     started = time.perf_counter()
     state = {"record": None, "tokens": (0, 0), "embedding_model": None, "answer_key": None}
     try:
@@ -1415,6 +1940,13 @@ def _answer(question, request_id, started, state):
     # skipped, so the 5 scored evidence slots hold 5 different pages.
     candidates, retrieved = rt.to_evidence(result["ranked"], chunks, parents, SEARCH_K, MAX_RETRIEVED_IDS)
     evidence = evidence_pages(candidates, chunks, parents)
+    compound = result.get("compound")
+    if compound:
+        # compound Step 3: candidates keep the merged order (LLM allocation first); the response evidence and
+        # the retrieved ids are shared out between the parts.
+        part_pages = compound_part_pages(compound, chunks, parents)
+        evidence, record["compound"]["evidence"] = compound_evidence(part_pages, compound["min_pages_per_part"])
+        retrieved = compound_retrieved(compound["part_ranked"], chunks)
     reason = abstain_reason(result)
     record["abstain"] = {"signal": ABSTAIN_SIGNAL, "threshold": ABSTAIN_THRESHOLD,
                          "value": (result["signal"] or {}).get(ABSTAIN_SIGNAL), "reason": reason}
@@ -1424,7 +1956,7 @@ def _answer(question, request_id, started, state):
     # included (official rule: usage sums all LLM calls made for the question).
     # The LLM re-ranking call (DEFAULTS["rerank"], search C′) is added the same way.
     rw_in = rw_out = 0
-    for step in ("rewrite", "rerank"):
+    for step in ("rewrite", "rerank", "compound"):     # compound: the per-part rerank calls
         spent = (result.get(step) or {}).get("tokens") or {}
         rw_in += int(spent.get("input_tokens", 0))
         rw_out += int(spent.get("output_tokens", 0))
@@ -1450,7 +1982,7 @@ def _answer(question, request_id, started, state):
                     evidence.insert(0, evidence.pop(pos))  # the parent the answer came from goes first
                     break
         if text is None and GENERATION and evidence:
-            llm_evidence = llm_parents(candidates, chunks, parents)
+            llm_evidence = llm_parents(candidates, chunks, parents, compound.get("llm_k") if compound else None)
             if NEIGHBOR.get("enabled"):
                 try:
                     llm_evidence, added, record["neighbor"] = attach_neighbors(
@@ -1458,7 +1990,12 @@ def _answer(question, request_id, started, state):
                     evidence = merge_evidence(evidence, added)
                 except Exception as error:  # noqa: BLE001  the safety net must not break the answer
                     record["neighbor"] = {"enabled": True, "added": [], "error": error_text(error)}
-            generated = llm_answer(question, llm_evidence, parents, result["targets"], record, started)
+            asks = owners = None
+            if compound and (DEFAULTS.get("compound") or {}).get("answer_parts"):
+                asks = [p.get("ask") or p.get("query") for p in (result.get("rewrite") or {}).get("parts") or []]
+                owners = compound["owners"]
+            generated = llm_answer(question, llm_evidence, parents, result["targets"], record, started,
+                                   asks, owners)
             state["tokens"] = (generated["input_tokens"] + rw_in, generated["output_tokens"] + rw_out)
             usage = make_usage(*state["tokens"], embedding_model)
             if generated["abstained"]:
@@ -1471,7 +2008,19 @@ def _answer(question, request_id, started, state):
                     order = {"mode": "cited_first", "applied": False,
                              "retrieval_pages": [[e["document_id"], e["pdf_page"]] for e in evidence]}
                     if generated.get("cited"):
-                        evidence = cited_evidence(evidence, llm_evidence, generated["cited"])
+                        cited_from = llm_evidence
+                        if DEFAULTS.get("evidence_page", "start") == "answer_match":
+                            try:
+                                cited_from, record["evidence_page"] = match_cited_pages(
+                                    llm_evidence, generated["cited"], text, index)
+                            except Exception as error:  # noqa: BLE001  keep the start pages
+                                record["evidence_page"] = {"rule": "answer_match", "error": error_text(error)}
+                        if compound:
+                            evidence, record["compound"]["cited_evidence"] = compound_cited_evidence(
+                                evidence, cited_from, generated["cited"], part_pages, compound["owners"],
+                                compound["min_pages_per_part"])
+                        else:
+                            evidence = cited_evidence(evidence, cited_from, generated["cited"])
                         order["applied"] = True
                     record["evidence_order"] = order
             else:

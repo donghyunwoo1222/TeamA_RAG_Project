@@ -1,0 +1,31 @@
+{"pid": "P01", "grade": "correct", "gold": "I456", "evidence_hit": true, "note": ""}
+{"pid": "P02", "grade": "correct", "gold": "L54", "evidence_hit": true, "note": ""}
+{"pid": "P03", "grade": "wrong", "gold": "I51", "evidence_hit": false, "note": "잘못된 거절: 봉투 상단 인쇄 불가능 영역 12mm"}
+{"pid": "P04", "grade": "correct", "gold": "L121", "evidence_hit": true, "note": ""}
+{"pid": "P05", "grade": "wrong", "gold": "L223", "evidence_hit": true, "note": "MFC-L2805DW 209 / MFC-L2885DW 199로 다름. 응답은 '같다'(199 또는 20)"}
+{"pid": "P06", "grade": "partial", "gold": "L445", "evidence_hit": true, "note": "1번 항목 거절(정답: 인쇄 계속 가능), 2번은 맞음"}
+{"pid": "P07", "grade": "correct", "gold": "I300;I45", "evidence_hit": true, "note": ""}
+{"pid": "P08", "grade": "correct", "gold": "L19", "evidence_hit": true, "note": ""}
+{"pid": "P09", "grade": "correct", "gold": "I26", "evidence_hit": true, "note": "I6(목차)은 불필요 근거"}
+{"pid": "P10", "grade": "correct", "gold": "I304", "evidence_hit": true, "note": ""}
+{"pid": "P11", "grade": "correct_refusal", "gold": "-", "evidence_hit": null, "note": "설명서에 스캔 ipm 없음(인쇄 속도만 L627)"}
+{"pid": "P12", "grade": "correct_refusal", "gold": "-", "evidence_hit": null, "note": "설명서에 오존 배출량 없음"}
+{"pid": "P13", "grade": "correct_refusal", "gold": "-", "evidence_hit": null, "note": "퓨저 교체 주기 없음"}
+{"pid": "P14", "grade": "correct", "gold": "L541", "evidence_hit": true, "note": ""}
+{"pid": "P15", "grade": "correct", "gold": "I375", "evidence_hit": true, "note": ""}
+{"pid": "P16", "grade": "correct", "gold": "L466", "evidence_hit": true, "note": ""}
+{"pid": "P17", "grade": "correct", "gold": "I83", "evidence_hit": true, "note": ""}
+{"pid": "P18", "grade": "correct", "gold": "L188", "evidence_hit": true, "note": ""}
+{"pid": "P19", "grade": "correct", "gold": "I170", "evidence_hit": true, "note": "답에 질문 문장 반복"}
+{"pid": "P20", "grade": "correct", "gold": "L165", "evidence_hit": true, "note": ""}
+{"pid": "P21", "grade": "correct", "gold": "I230", "evidence_hit": true, "note": ""}
+{"pid": "P22", "grade": "correct", "gold": "L337", "evidence_hit": true, "note": ""}
+{"pid": "P23", "grade": "correct", "gold": "I458", "evidence_hit": true, "note": ""}
+{"pid": "P24", "grade": "correct", "gold": "I366", "evidence_hit": true, "note": ""}
+{"pid": "P25", "grade": "correct", "gold": "L295", "evidence_hit": true, "note": ""}
+{"pid": "P26", "grade": "correct", "gold": "I416", "evidence_hit": true, "note": ""}
+{"pid": "P27", "grade": "correct", "gold": "I421", "evidence_hit": true, "note": ""}
+{"pid": "P28", "grade": "correct", "gold": "L246", "evidence_hit": true, "note": "답에 질문 문장 반복"}
+{"pid": "P29", "grade": "correct", "gold": "I103;I102", "evidence_hit": true, "note": ""}
+{"pid": "P30", "grade": "wrong", "gold": "L321", "evidence_hit": false, "note": "정답: 신뢰할 수 있는 릴레이 도메인, 최대 10개. 응답은 동보 전송 250 위치"}
+{"pid": "P31", "grade": "correct", "gold": "I108", "evidence_hit": true, "note": "답에 질문 문장 반복"}

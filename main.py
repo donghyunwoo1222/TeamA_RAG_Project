@@ -149,6 +149,9 @@ def main():
         parser.error(f"{args.pipeline} is not implemented yet")
 
     try:
+        # Pipelines that expose startup_report() validate their settings before any work.
+        if report := getattr(pipeline, "startup_report", None):
+            print(report(), file=sys.stderr)
         if args.build:
             pipeline.build_index(DATA_DIR)
         elif args.question is not None:

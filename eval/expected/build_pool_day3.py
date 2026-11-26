@@ -1,6 +1,6 @@
 """Step 1-B: Day-3 구조 후보 추가와 Step 재할당.
 
-입력: pool.jsonl(Step 1), page_signals.jsonl, pool_scan.day3_signals()(PDF를 다시 읽음)
+입력: pool.jsonl(Step 1), page_signals.jsonl, day3_signals.jsonl(pool_scan이 만든 캐시 — 없거나 PDF·pool_scan.py가 바뀌면 자동으로 다시 만듦)
 출력: pool_day3.jsonl, pool_day3.md  (기존 파일은 바꾸지 않음)
 
 - 구조별 후보 수 = ceil(docs/expected-questions-tasks.md 1절 수량 × 1.2)
@@ -21,7 +21,7 @@ from pathlib import Path
 
 OUT = Path(__file__).resolve().parent
 sys.path.insert(0, str(OUT))
-from pool_scan import DOCS, INKJET, LASER, TARGET_MODELS, day3_signals  # noqa: E402
+from pool_scan import INKJET, LASER, TARGET_MODELS, load_day3_signals  # noqa: E402
 
 QTY = {"compound": 14, "two_models": 10, "near_model": 8, "table_cell": 12, "numeric": 8,
        "conditional": 6, "false_premise": 4, "undeterminable": 4, "figure": 14,
@@ -126,7 +126,7 @@ def main() -> None:
             (json.loads(l) for l in (OUT / "page_signals.jsonl").read_text(encoding="utf-8").splitlines())}
     used = json.loads((OUT / "used_pages.json").read_text(encoding="utf-8"))
     used_pages = {((u["document_id"], u["pdf_page"]), m) for u in used for m in (u["models"] or TARGET_MODELS)}
-    d3 = [r for doc in DOCS for r in day3_signals(doc)]
+    d3 = load_day3_signals()
 
     rows = pick_old(pool)
     pg = lambda r: [{"document_id": r["document_id"], "pdf_page": r["pdf_page"]}]

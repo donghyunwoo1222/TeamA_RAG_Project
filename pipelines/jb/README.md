@@ -77,14 +77,14 @@ $ragPython = '.\.venv\Scripts\python.exe'
 
 | 단계 | 키 | 기본값 | 하는 일 | 근거 |
 | --- | --- | --- | --- | --- |
-| 쿼리 리라이트 | `rewrite` | `{"mode": "multi", "max_queries": 3}` | `gpt-6-luna` 1회(5초 제한)로 설명서 용어 질의 2개를 만들고, 원 질문과 각각 Hybrid 검색한 뒤 RRF로 합침. 모델 필터·거절 신호는 원 질문 기준. 실패하면 원 질문만 검색 | `stage4_rewrite.md` |
+| 쿼리 리라이트 | `rewrite` | `None` (꺼짐, 11/25부터) | 켜면(`{"mode": "multi", "max_queries": 3}`) `gpt-6-luna` 1회(5초 제한)로 설명서 용어 질의 2개를 만들고, 원 질문과 각각 Hybrid 검색한 뒤 RRF로 합침. round2-pre 60문항에서 끈 쪽이 Answer 같음, Evidence@5 +0.037, P95 -4초, 질문당 입력 -474토큰이라 끔 | `stage4_rewrite.md` |
 | LLM 리랭킹(검색 C′) | `rerank` | `{"model": "gpt-6-luna", "top_n": 20, "input": "child"}` | 상위 부모 20개를 걸린 작은 청크 앞 400자로 보여 주고 `gpt-6-luna` 1회(8초 제한)로 다시 정렬. 실패하면 Hybrid 순서 | `stage4_llm_rerank.md` |
-| 답변 생성 | `prompt_version`, `llm_evidence` | `"v3"`, `{"k": 8}` | 서로 다른 부모 8개를 `[1]`~`[8]`로 붙여 `gpt-6-luna` 1회 | `stage4_baseline.md` |
+| 답변 생성 | `prompt_version`, `llm_evidence` | `"v3"`, `{"k": 3}` (11/25부터, 이전 8) | 서로 다른 부모 3개를 `[1]`~`[3]`로 붙여 `gpt-6-luna` 1회. round2-pre에서 LLM 인용이 모두 1~3번째였고, k 8 대비 생성 입력이 질문당 약 1,890토큰 줄고 점수 유지 | `stage4_baseline.md` |
 | 거절 | `abstain` | `threshold 0.0261`, `text_rule: True` | `[NO_ANSWER]` 표식, 거절 문장으로만 된 답, 점수 거절(안전망), 범위 밖 모델 → `abstained: true`, `evidence: []` | `stage4_abstain.md` |
 | 근거 순서 | `evidence_order` | `"cited_first"` | 답 끝의 `근거: [2][7]` 줄(응답 answer에서는 지움)로 인용한 부모의 쪽을 evidence 앞에 둠 | `stage4_cited_evidence.md` |
 | 같은 질문 캐시 | `cache` | 둘 다 `False` | 공식 평가는 한 질문을 한 번만 물어 효과가 없으므로 끔. 데모·재시도에서만 켬 | `stage4_cache.md` |
 
-- 질문당 LLM 호출은 최대 3번(리라이트, 리랭킹, 답변)이고 모두 `gpt-6-luna`입니다. `usage`의 토큰은 세 호출의 SDK 값을 합칩니다. 임베딩은 `text-embedding-3-small`만 씁니다.
+- 질문당 LLM 호출은 기본 2번(리랭킹, 답변), 리라이트를 켜면 3번이고 모두 `gpt-6-luna`입니다. `usage`의 토큰은 호출한 SDK 값을 합칩니다. 임베딩은 `text-embedding-3-small`만 씁니다.
 - 3회 평균: 대회 점수 추정 93.7(기준선 85.8), 질문당 약 9.7k 토큰, 약 $0.0011, P95 약 8.5초(로컬 Preflight 10문항 P95 16.9초).
 - 이전 동작으로 돌리려면 `rewrite`·`rerank`를 `None`, `evidence_order`를 `"retrieval"`로 바꿉니다. 색인은 다시 만들 필요가 없습니다(답변 쪽 설정이라 `index_run_id`가 바뀌지 않음).
 

@@ -43,7 +43,7 @@ REASONING_EFFORT = "low"
 
 
 # Step 4 prompt rules (D1 baseline review): appended to the base prompt for "v2". "v1" = base prompt only.
-PROMPT_VERSIONS = ("v1", "v2", "v3")
+PROMPT_VERSIONS = ("v1", "v2", "v3", "v4")
 PROMPT_RULES_V2 = (
     "질문이 묻는 장치·기능이 근거상 [질문 모델]에 없으면, 없다고 답하고 근거에 나온 그 모델의 대체 장치·방법을 "
     "근거대로 안내하세요.",
@@ -70,6 +70,13 @@ PROMPT_RULE3_V3 = (
 )
 RULE3 = re.compile(r"^3\. .*$", re.M)
 
+# v4 (EXP-008): the answer took the scanner-glass row's value for an ADF question (the row just above).
+# v4 = v3 + this rule at the end.
+PROMPT_RULE_V4_TABLE_CELL = (
+    "표의 값은 행 머리(예: '스캐너 유리에서', 'ADF에서', 모델 목록)와 열 머리를 모두 확인한 칸의 값만 쓰세요. "
+    "바로 위아래 행의 값과 혼동하지 마세요."
+)
+
 # Stage-4 Step 3 (cited evidence): the evidence blocks are numbered [1]..[N] and the model ends its answer
 # with one line naming the blocks it used ("근거: [2][7]"). jb.parse_cited() reads and removes that line.
 # Replaces rule 5 of the base prompt ("근거 번호나 쪽 번호는 답에 적지 않아도 됩니다").
@@ -82,10 +89,35 @@ PROMPT_RULE5_CITE = (
 RULE5 = re.compile(r"^5\. .*$", re.M)
 
 
+# Compound Step 4 (artifacts/compound_retrieval.md): when the decompose call split the question into 2+ parts,
+# the user message starts with PARTS_LABEL "(1) ... (2) ..." and this rule is appended as the last numbered
+# rule of the system prompt (any PROMPT_VERSION; the version string is not changed).
+PARTS_LABEL = "[답할 항목]"
+PROMPT_RULE_COMPOUND = (
+    "[답할 항목]의 각 항목에 순서대로 답하세요. 어떤 항목의 근거가 없으면 그 항목만 '설명서에서 확인되지 "
+    "않습니다'라고 쓰고 다른 항목은 답하세요. 모든 항목의 근거가 없을 때만 [NO_ANSWER]를 출력하세요."
+)
+
+
+def parts_header(asks):
+    """'[답할 항목] (1) A (2) B' for 2+ asks; '' otherwise (one-part questions keep the plain prompt)."""
+    asks = [" ".join(str(a).split()) for a in asks or () if str(a or "").strip()]
+    if len(asks) < 2:
+        return ""
+    return PARTS_LABEL + " " + " ".join(f"({n}) {a}" for n, a in enumerate(asks, 1))
+
+
+def compound_prompt(system):
+    """`system` plus PROMPT_RULE_COMPOUND as the next numbered rule."""
+    count = len(re.findall(r"^\d+\. ", system, re.M))
+    return f"{system}\n{count + 1}. {PROMPT_RULE_COMPOUND}"
+
+
 def answer_prompt(base, version="v1", cite=False):
     """System prompt for the answer call: `base` for v1, base + numbered PROMPT_RULES_V2 for v2,
-    and for v3 the v2 prompt with rule 3 replaced by PROMPT_RULE3_V3. cite=True replaces rule 5 by
-    PROMPT_RULE5_CITE (any version)."""
+    for v3 the v2 prompt with rule 3 replaced by PROMPT_RULE3_V3, and for v4 the v3 prompt plus
+    PROMPT_RULE_V4_TABLE_CELL as the last numbered rule. cite=True replaces rule 5 by PROMPT_RULE5_CITE
+    (any version)."""
     if version not in PROMPT_VERSIONS:
         raise ValueError(f"prompt version {version!r} not in {PROMPT_VERSIONS}")
     if cite:
@@ -94,12 +126,13 @@ def answer_prompt(base, version="v1", cite=False):
         base = RULE5.sub(lambda _m: PROMPT_RULE5_CITE, base)
     if version == "v1":
         return base
-    if version == "v3":
+    if version in ("v3", "v4"):
         if len(RULE3.findall(base)) != 1:
-            raise ValueError("v3 needs exactly one rule 3 line in the base prompt")
+            raise ValueError(f"{version} needs exactly one rule 3 line in the base prompt")
         base = RULE3.sub(lambda _m: PROMPT_RULE3_V3, base)
+    rules = PROMPT_RULES_V2 + ((PROMPT_RULE_V4_TABLE_CELL,) if version == "v4" else ())
     count = len(re.findall(r"^\d+\. ", base, re.M))
-    return base + "".join(f"\n{count + i}. {rule}" for i, rule in enumerate(PROMPT_RULES_V2, 1))
+    return base + "".join(f"\n{count + i}. {rule}" for i, rule in enumerate(rules, 1))
 
 
 class IncompleteOutput(ValueError):
@@ -169,16 +202,21 @@ def _once(c, api, messages, timeout_s, max_output_tokens, schema, reasoning_effo
 
 
 def call(messages, timeout_s=TIMEOUT_S, max_output_tokens=MAX_OUTPUT_TOKENS, schema=None,
-         reasoning_effort=REASONING_EFFORT, api=None):
+         reasoning_effort=REASONING_EFFORT, api=None, purpose=None):
     """generate() with the details: {"text", "usage", "latency_ms", "model", "status", "api",
     "attempts", "raw_usage"}. schema: (name, json schema) for structured output, or None.
+    purpose: label for the LLM call log (rewrite / decompose / rerank / generate / judge; see llm_log.py).
     Raises the last API error; returns an incomplete result as is (the caller decides)."""
+    from pipelines.jb import llm_log
+
     c = client()
     api = api or api_name(c)
     started = time.perf_counter()
     deadline = started + timeout_s
     total = {"input_tokens": 0, "output_tokens": 0}
     attempts = 0
+    logged = {"purpose": purpose, "api": api, "model": GENERATION_MODEL, "messages": messages,
+              "max_output_tokens": max_output_tokens, "reasoning_effort": reasoning_effort, "schema": schema}
     while True:
         attempts += 1
         try:
@@ -187,12 +225,17 @@ def call(messages, timeout_s=TIMEOUT_S, max_output_tokens=MAX_OUTPUT_TOKENS, sch
             break
         except Exception as error:  # noqa: BLE001
             if attempts > 1 or not retryable(error) or deadline - time.perf_counter() < MIN_RETRY_S:
+                llm_log.record_call(**logged, attempts=attempts, error=error,
+                                    latency_ms=round((time.perf_counter() - started) * 1000, 1))
                 raise
     if counts is not None:
         total = {k: total[k] + counts[k] for k in total}
-    return {"text": text, "usage": total if counts is not None else None,
-            "latency_ms": round((time.perf_counter() - started) * 1000, 1), "model": model, "status": status,
-            "api": api, "attempts": attempts, "raw_usage": raw}
+    result = {"text": text, "usage": total if counts is not None else None,
+              "latency_ms": round((time.perf_counter() - started) * 1000, 1), "model": model, "status": status,
+              "api": api, "attempts": attempts, "raw_usage": raw}
+    llm_log.record_call(**{**logged, "model": model}, text=text, status=status, attempts=attempts,
+                        latency_ms=result["latency_ms"], usage=result["usage"], raw_usage=raw)
+    return result
 
 
 def generate(messages, timeout_s=TIMEOUT_S, max_output_tokens=MAX_OUTPUT_TOKENS, **options):
@@ -262,7 +305,7 @@ def check():
     ok = False
     for api in apis:
         try:
-            result = call(messages, timeout_s=60, max_output_tokens=800, api=api)
+            result = call(messages, timeout_s=60, max_output_tokens=800, api=api, purpose="check")
         except Exception as error:  # noqa: BLE001
             kind, detail = classify(error)
             rows += [(f"[{api}] call", f"FAILED - {kind}"), (f"[{api}] error", detail)]
