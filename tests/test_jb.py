@@ -2520,5 +2520,160 @@ class CompoundAnswerPromptTest(unittest.TestCase):
         self.assertTrue(jb.is_refusal("설명서에서 확인되지 않습니다.", self.Q, alternative=False))
 
 
+class SeqLLM(FakeLLM):
+    """FakeLLM that answers the given texts in turn (the last one repeats)."""
+
+    def __init__(self, texts, input_tokens=3000, output_tokens=100):
+        super().__init__(texts[0], input_tokens, output_tokens)
+        self.texts = list(texts)
+
+    def __call__(self, messages, **options):
+        self.text = self.texts[min(len(self.calls), len(self.texts) - 1)]
+        return super().__call__(messages, **options)
+
+
+class CompoundRetryTest(unittest.TestCase):
+    """Compound Step 5: missing-item rule (fixed here) and the one-time retry (no API call)."""
+
+    MISSING = "설명서에서 확인되지 않습니다."
+    CONFIG = {"min_parents_per_part": 2, "min_pages_per_part": 1, "answer_parts": True, "retry_missing": True}
+
+    def setUp(self):
+        target = patch.object(jb, "LLM_EVIDENCE_K", 8)
+        target.start()
+        self.addCleanup(target.stop)
+
+    # ------------------------------------------------------------ rule
+    def test_number_rule(self):
+        for text in (f"1. 예약 팩스는 최대 50건입니다.\n2. {self.MISSING}",
+                     f"(1) 예약 팩스는 최대 50건입니다.\n(2) {self.MISSING}",
+                     f"- **(1)** 예약 팩스는 최대 50건입니다.\n- **(2)** {self.MISSING}",
+                     f"항목 1: 50건입니다.\n항목 2: 재설정 시 예약 팩스는 {self.MISSING}",
+                     f"두 항목입니다.\n1. 50건입니다. 메뉴에서 확인합니다.\n2. {self.MISSING}"):   # lead-in dropped
+            with self.subTest(text=text):
+                self.assertEqual(jb.missing_items(text, 2), ([2], "number"))
+        self.assertEqual(jb.missing_items(f"1. {self.MISSING}\n2. B입니다.\n3. C입니다.", 3), ([1], "number"))
+        self.assertEqual(jb.missing_items("1. A입니다.\n2. B입니다.", 2), ([], "number"))
+
+    def test_bullet_paragraph_sentence_rules(self):
+        bullets = f"- **DCP-T730DW:** 메뉴 > Wi-Fi > 켜기\n  - 하위 설명입니다.\n- **MFC-T930DW:** {self.MISSING}"
+        self.assertEqual(jb.missing_items(bullets, 2), ([2], "bullet"))
+        self.assertEqual(jb.missing_items(f"{self.MISSING}\n\n유선 LAN은 10Base-T입니다. 100Base-TX도 됩니다.", 2),
+                         ([1], "paragraph"))
+        self.assertEqual(jb.missing_items(f"최대 50건입니다. {self.MISSING}", 2), ([2], "sentence"))
+        # a partly answered item is not missing ("MFC는 있습니다. HL은 확인되지 않습니다.")
+        partial = f"1. MFC-L2885DW에는 있습니다. HL-L2464DW는 {self.MISSING}\n2. 10Base-T/100Base-TX입니다."
+        self.assertEqual(jb.missing_items(partial, 2), ([], "number"))
+
+    def test_undetermined_and_single(self):
+        # procedure steps numbered past the item count, 3 sentences for 2 items: no rule applies
+        steps = f"1. 메뉴를 누릅니다.\n2. 설정을 고릅니다.\n3. OK를 누릅니다.\n{self.MISSING}"
+        self.assertEqual(jb.missing_items(steps, 2), (None, "undetermined"))
+        self.assertEqual(jb.missing_items(f"A입니다. B입니다. {self.MISSING}", 2), (None, "undetermined"))
+        self.assertEqual(jb.missing_items("", 2), (None, "undetermined"))
+        self.assertEqual(jb.missing_items(self.MISSING, 1), (None, "single"))
+
+    def test_config_check(self):
+        base = {"min_parents_per_part": 2, "min_pages_per_part": 1}
+        self.assertEqual(jb.check_compound({**base, "retry_missing": True}), [])
+        self.assertEqual(jb.check_compound({**base, "retry_missing": False}), [])
+        self.assertTrue(jb.check_compound({**base, "retry_missing": "on"}))
+        self.assertIsNone(jb.DEFAULTS["compound"])           # off by default (no retry_missing either)
+
+    # ------------------------------------------------------------ answer path
+    def answer(self, texts, config=CONFIG, evidence_order="retrieval"):
+        part1 = [parent(f"A#p{p}#01", p, f"항목1 {p}") for p in range(10, 25)]
+        part2 = [parent(f"A#p{p}#01", p, f"항목2 {p}") for p in range(30, 45)]
+        index = FakeIndex(part1 + part2)
+        ranked1 = [(i, 0.03 - i * 0.0001) for i in range(15)]
+        ranked2 = [(15 + i, 0.03 - i * 0.0001) for i in range(15)]
+        picks, owners = jb.round_robin_pick([[f"A#p{p}#01" for p in range(10, 25)],
+                                             [f"A#p{p}#01" for p in range(30, 45)]], jb.SEARCH_K, 2)
+        pos = {c["chunk_id"]: i for i, c in enumerate(index.chunks)}
+        result = fake_result(index, [(pos[pid], 0.03) for pid, _p, _ph in picks])
+        result["record"]["compound"] = {}
+        result["rewrite"] = {"parts": [{"ask": "가", "query": "가"}, {"ask": "나", "query": "나"}],
+                             "tokens": {"input_tokens": 400, "output_tokens": 60}}
+        result["compound"] = {"part_ranked": [ranked1, ranked2], "min_pages_per_part": 1,
+                              "owners": {pid: sorted(q + 1 for q in owners[pid]) for pid, _p, _ph in picks},
+                              "tokens": {"input_tokens": 500, "output_tokens": 50}}
+        self.logged = []
+        llm = SeqLLM(texts)
+        with patch.object(jb, "run_search", return_value=result), \
+                patch.object(jb, "write_log", side_effect=self.logged.append), \
+                patch.object(jb, "GENERATION", True), patch("pipelines.jb.generate.generate", llm), \
+                patch.dict(jb.DEFAULTS, {"evidence_order": evidence_order, "compound": config}):
+            response = jb.answer("가와 나는?")
+        return response, llm
+
+    @staticmethod
+    def pages(llm, call):
+        return [int(p) for p in re.findall(r"PDF (\d+)쪽", llm.calls[call][0][-1]["content"])]
+
+    def test_retry_fills_missing_item(self):
+        first, second = f"1. 가는 A입니다.\n2. {self.MISSING}", "1. 가는 A입니다.\n2. 나는 B입니다."
+        response, llm = self.answer([first, second])
+        self.assertEqual(len(llm.calls), 2)
+        self.assertEqual(self.pages(llm, 0), [10, 30, 11, 31, 12, 32, 13, 33])
+        # part 2's own parents (30-33) replaced by its next 8 (34-41); part 1's stay
+        self.assertEqual(self.pages(llm, 1), [10, 11, 12, 13, *range(34, 42)])
+        self.assertIn("(항목 2) 문서", llm.calls[1][0][-1]["content"])
+        self.assertEqual(response["answer"], second)
+        usage = response["usage"]       # rewrite 400/60 + rerank 500/50 + two answer calls 3000/100 each
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (6900, 310))
+        retry = self.logged[0]["compound"]["retry"]
+        self.assertEqual((retry["tried"], retry["missing"], retry["rule"], retry["result"]),
+                         (True, [2], "number", "filled"))
+        self.assertEqual(retry["removed_parents"], [f"A#p{p}#01" for p in range(30, 34)])
+        self.assertEqual([(a["parent_chunk_id"], a["part"]) for a in retry["added_parents"]][:2],
+                         [("A#p34#01", 2), ("A#p35#01", 2)])
+        self.assertEqual(len(retry["added_parents"]), jb.RETRY_EXTRA_PARENTS)
+        self.assertEqual(retry["missing_after"], [])
+        self.assertEqual(retry["second_answer"], second)
+
+    def test_second_answer_still_missing_keeps_first(self):
+        first = f"1. 가는 A입니다.\n2. {self.MISSING}"
+        response, llm = self.answer([first, f"1. 가는 A2입니다.\n2. 나도 {self.MISSING}"])
+        self.assertEqual(len(llm.calls), 2)
+        self.assertEqual(response["answer"], first)
+        self.assertEqual(response["usage"]["input_tokens"], 6900)        # the retry call is still billed
+        self.assertEqual(self.logged[0]["compound"]["retry"]["result"], "kept")
+        # a second answer that loses the other item is not used either
+        response, _ = self.answer([first, f"1. {self.MISSING}\n2. 나는 B입니다."])
+        self.assertEqual(response["answer"], first)
+
+    def test_cited_evidence_follows_the_used_answer(self):
+        second = "1. 가는 A입니다.\n2. 나는 B입니다.\n근거: [5][1]"   # [5] = page 34 in the retry input
+        response, _ = self.answer([f"1. 가는 A입니다.\n2. {self.MISSING}\n근거: [1]", second],
+                                  evidence_order="cited_first")
+        self.assertEqual([e["pdf_page"] for e in response["evidence"]][:2], [34, 10])
+        self.assertLessEqual(len(response["evidence"]), 5)
+
+    def test_no_retry_cases(self):
+        first = f"1. 가는 A입니다.\n2. {self.MISSING}"
+        for name, texts, config, patches in (
+                ("off", [first], {**self.CONFIG, "retry_missing": False}, {}),
+                ("unset", [first], {k: v for k, v in self.CONFIG.items() if k != "retry_missing"}, {}),
+                ("answered", ["1. 가는 A입니다.\n2. 나는 B입니다."], self.CONFIG, {}),
+                ("undetermined", [f"가는 A입니다. 또 C입니다. {self.MISSING}"], self.CONFIG, {}),
+                ("budget", [first], self.CONFIG, {"RETRY_MIN_LEFT_S": jb.QUESTION_BUDGET_S + 1})):
+            with self.subTest(name), patch.multiple(jb, **patches) if patches else patch.object(jb, "SEARCH_K", 50):
+                response, llm = self.answer(texts, config)
+                self.assertEqual(len(llm.calls), 1)
+                self.assertEqual(response["answer"], texts[0])
+                self.assertEqual(response["usage"]["input_tokens"], 3900)
+                retry = self.logged[0]["compound"].get("retry")
+                if name in ("off", "unset"):
+                    self.assertIsNone(retry)
+                else:
+                    self.assertFalse(retry["tried"])
+                    self.assertEqual(retry["skipped"], {"answered": "no_missing_item", "undetermined": "undetermined",
+                                                        "budget": "budget"}[name])
+        # every item missing: the answer is a refusal (abstains), no retry
+        response, llm = self.answer([f"1. {self.MISSING}\n2. {self.MISSING}"])
+        self.assertEqual(len(llm.calls), 1)
+        self.assertTrue(response["abstained"])
+
+
 if __name__ == "__main__":
     unittest.main()
