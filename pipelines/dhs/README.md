@@ -30,6 +30,20 @@ DH_LLM_QUERY_REWRITE=on
 
 옵션을 켜면 해당 질문에 생성 호출이 최대 한 번 추가됩니다. 리라이팅 호출의 타임아웃은 5초입니다. 추가 임베딩은 없습니다. 응답 `usage`의 `input_tokens`·`output_tokens`는 답변 생성 호출만 집계하고, 리라이팅을 포함한 전체 생성 호출 토큰은 `usage.llm_calls`에 나옵니다(`DH_LLM_LOG`가 `off`가 아닐 때). 복합 질문과 오프라인 모드는 기존 실행 경로를 사용합니다. 옵션을 끄려면 `.env`에서 `DH_LLM_QUERY_REWRITE=off`로 설정합니다.
 
+## 토큰 절감 옵션
+
+두 옵션 모두 기본값은 `off`이며 `.env`에서 켭니다. `off`일 때는 기존 동작과 요청 내용이 같습니다.
+
+| 설정 | `on`일 때 |
+| --- | --- |
+| `DH_RULE_FIRST` | 단일 질문(`DH_MANUAL_TABLES=rows`)에서 생성 답을 쓰지 않는 결정 규칙(용지 무게, 급지 슬롯, Legal 복사, ADF 적재, QSG 전화 범위, 팩스 그룹, 검증된 설명서 사실, 주소록 길이, 사양·용량, 항목 없음)을 생성 호출 전에 확인합니다. 규칙이 답을 정하면 LLM을 호출하지 않고 `usage.llm_skipped=true`, 토큰 0으로 반환합니다. 기본 순서와 달리 이 규칙들이 생성 답의 근거 검사(`missing_requested_fact`, 수동 급지 걸림 근거 재확인)보다 먼저 실행됩니다. |
+| `DH_LEAN_PROMPT` | 보내는 페이지에 표 행 근거(`grounding.rows`)가 없으면 행 관련 지시와 `row_claims` 스키마를, 빠른 설정 가이드 페이지가 없으면 가이드 관련 지시를 뺍니다. 복합 질문은 한 항목이라도 필요한 지시는 공통 지시에 남깁니다. 제한 인용(`limitation`) 지시와 스키마는 항상 보냅니다. |
+
+```dotenv
+DH_RULE_FIRST=on
+DH_LEAN_PROMPT=on
+```
+
 ## 설정 확인과 LLM 호출 로그
 
 `--build`, `--question`, `--eval`, `--serve` 모두 시작할 때 모든 `DH_*` 값을 검증하고, 적용된 값과 출처(`.env` 또는 `shell`)를 stderr에 한 줄로 출력합니다. 허용되지 않은 값이 있으면 질문을 처리하기 전에 종료합니다. `OPENAI_API_KEY`는 `set`/`missing`으로만 표시합니다.

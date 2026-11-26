@@ -13,6 +13,8 @@ SETTINGS = {
     "DH_SEARCH_SUPPLEMENT": ("off", {"off", "on"}),
     "DH_LLM_QUERY_REWRITE": ("off", {"off", "on"}),
     "DH_LLM_LOG": ("meta", {"off", "meta", "full"}),
+    "DH_RULE_FIRST": ("off", {"off", "on"}),
+    "DH_LEAN_PROMPT": ("off", {"off", "on"}),
     "DH_DATA_DIR": (None, None),
     "OPENAI_API_KEY": (None, None),
 }
