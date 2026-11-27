@@ -4692,5 +4692,50 @@ class QuerySynonymsTest(unittest.TestCase):
         self.assertIn("특징 목록", queries[0])
 
 
+class Bm25SlotTest(unittest.TestCase):
+    """bm25_slots(): the BM25 top-1 chunk's parent is appended at the end when not sent (P1127-05)."""
+
+    def setUp(self):
+        self.chunks = [
+            {"chunk_id": "MAN-X#p342#04", "parent_chunk_id": "MAN-X#p342#P", "document_id": "MAN-X",
+             "pdf_page_start": 342, "printed_page_start": 335},
+            {"chunk_id": "MAN-X#p393#01", "parent_chunk_id": "MAN-X#p393#P", "document_id": "MAN-X",
+             "pdf_page_start": 393, "printed_page_start": 386},
+            {"chunk_id": "MAN-X#p32#03", "parent_chunk_id": "MAN-X#p32#P", "document_id": "MAN-X",
+             "pdf_page_start": 32, "printed_page_start": 25},
+        ]
+        self.parents = {p: {"chunk_id": p, "document_id": "MAN-X", "pdf_page_start": int(p.split("#p")[1].split("#")[0]),
+                            "text": p} for p in ("MAN-X#p342#P", "MAN-X#p393#P", "MAN-X#p32#P")}
+        self.stage = [{"rank": 1, "chunk_id": "MAN-X#p342#04"}, {"rank": 2, "chunk_id": "MAN-X#p393#01"}]
+        self.sent = [{"parent_chunk_id": "MAN-X#p32#P", "document_id": "MAN-X", "pdf_page": 32}]
+
+    def test_top1_added_at_end(self):
+        evidence, log = jb.bm25_slots(self.sent, self.stage, self.chunks, self.parents, 1)
+        self.assertEqual([e["parent_chunk_id"] for e in evidence], ["MAN-X#p32#P", "MAN-X#p342#P"])
+        self.assertEqual(log["added"], ["MAN-X#p342#P"])
+        self.assertEqual(evidence[1]["pdf_page"], 342)
+        self.assertIs(evidence[1]["_record"], self.parents["MAN-X#p342#P"])
+
+    def test_top2(self):
+        evidence, log = jb.bm25_slots(self.sent, self.stage, self.chunks, self.parents, 2)
+        self.assertEqual(log["added"], ["MAN-X#p342#P", "MAN-X#p393#P"])
+        self.assertEqual(len(evidence), 3)
+
+    def test_already_sent_is_covered(self):
+        sent = self.sent + [{"parent_chunk_id": "MAN-X#p342#P", "document_id": "MAN-X", "pdf_page": 342}]
+        evidence, log = jb.bm25_slots(sent, self.stage, self.chunks, self.parents, 1)
+        self.assertEqual(evidence, sent)
+        self.assertEqual(log["covered"], ["MAN-X#p342#P"])
+        self.assertEqual(log["added"], [])
+
+    def test_no_stage_or_zero_top(self):
+        self.assertEqual(jb.bm25_slots(self.sent, None, self.chunks, self.parents, 1)[0], self.sent)
+        self.assertEqual(jb.bm25_slots(self.sent, self.stage, self.chunks, self.parents, 0)[0], self.sent)
+
+    def test_default_on_and_assist_key(self):
+        self.assertEqual(jb.DEFAULTS.get("bm25_slot"), {"top": 1})
+        self.assertIn("bm25_slot", jb.ASSIST_KEYS)
+
+
 if __name__ == "__main__":
     unittest.main()
