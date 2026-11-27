@@ -372,6 +372,21 @@ DEFAULTS = {
     # outside the ranked parents -> [NO_ANSWER], and brochure_list_note was not added either).
     # False = off. Log: record["spec_main_row"] {"added"}, record["assist"]["spec_main_row"] {"added", "cited"}.
     "spec_main_row": True,
+    # BM25 top slot (11/27, portal P1127-05 / P1127-02): the parents of the main search's BM25 top `top` chunks are
+    # appended at the END of the LLM evidence when they are not sent yet (outside MAX_EXTRA_SLOTS; nothing
+    # earlier moves; not for compound searches). Case: P1127-05 BM25 1st p.342#04 (base pad check) / 2nd p.393
+    # (base pad cleaning) were hybrid 10th / 34th (the vector search missed both) -> first call [NO_ANSWER].
+    # None = off. Log: record["bm25_slot"] {"top", "added", "covered"}, record["assist"]["bm25_slot"].
+    "bm25_slot": {"top": 1},
+    # Chain link (11/27, docs/jb-chain-link-tasks.md Step 1): for a chained question (count_asks >= 2 or CHAIN_ASK)
+    # with question models, a manual troubleshooting-table parent in the LLM evidence (after bm25_slot) has the
+    # "관련 정보: <절 제목>" links of the symptom group that best matches the question (BM25 token overlap >= 2)
+    # followed to the same document's parent of that exact title, appended at the END of the evidence (rows the
+    # question says were already done go last; at most max_added, outside MAX_EXTRA_SLOTS; nothing earlier moves;
+    # not for compound searches; no extra LLM call). Case: 2026-11-27 P1127-05 (p.342 table -> "관련 정보: 베이스
+    # 패드 청소" -> p.393). Links: 176 in 160 manual chunks, 146 (83%) equal a parent title exactly.
+    # None = off. Log: record["chain_link"] (chain_links()), record["assist"]["chain_link"] {"added", "covered"}.
+    "chain_link": {"max_added": 2},
     # Query synonyms (11/27): the main search's BM25 query (hybrid BM25 stage, and the BM25 fallback) gets the
     # manual words of QUERY_SYNONYMS and of ASK_SYNONYMS appended ("<n>인치" -> '<n>"' replaced) - bm25_query().
     # The Vector query (embedding input), the rerank query and the [질문] of the answer prompt keep the original
@@ -1924,7 +1939,10 @@ def ask_query(segment):
 # 끊어집니다 ... 복구"), R2-P16 "기다려" (설명서: "제품이 식을 때까지 두십시오").
 QUERY_SYNONYMS = {"뜯은": "개봉", "뜯고": "개봉", "뜯으면": "개봉", "개봉한": "개봉",
                   "끊긴": "끊어집니다 복구", "끊겼": "끊어집니다 복구", "끊어진": "끊어집니다 복구",
-                  "기다려": "두십시오 식을 때까지", "기다리": "두십시오 식을 때까지"}
+                  "기다려": "두십시오 식을 때까지", "기다리": "두십시오 식을 때까지",
+                  # 11/27 portal P1127-02 ("통째로 까맣게 나옵니다" vs p.476 "완전 검게 인쇄됨"): BM25 31st -> 1st
+                  # (p.520 corona wire cleaning 6th -> 7th). "검은색" / "전체" pulled other pages up (6th / 5th).
+                  "까맣": "검게 검은", "까만": "검게 검은", "통째로": "완전"}
 
 
 def bm25_query(question):
@@ -2187,7 +2205,38 @@ def pin_slots(items, pids, sent):
     return keep[:at] + pinned + keep[at:]
 
 
-ASSIST_KEYS = ("page_route", "router", "ask_slots", "spec_main_row", "followup", "abstain_retry")
+ASSIST_KEYS = ("page_route", "router", "ask_slots", "bm25_slot", "chain_link", "spec_main_row", "followup",
+               "abstain_retry")
+
+
+def bm25_slots(evidence, bm25_stage, chunks, parents, top=1):
+    """(LLM evidence, log) with the parents of the BM25 top `top` chunks (record["stages"]["bm25"], model-filtered
+    main search) appended at the end when not in the evidence yet (DEFAULTS["bm25_slot"]). Nothing earlier
+    moves. log: {"top": [chunk ids], "added": [parent ids], "covered": [parent ids]}."""
+    from pipelines.jb import retrieve as rt
+
+    log = {"top": [], "added": [], "covered": []}
+    if not bm25_stage or not top:
+        return list(evidence), log
+    by_id = {c["chunk_id"]: c for c in chunks}
+    present = {item.get("parent_chunk_id") for item in evidence}
+    added = []
+    for hit in bm25_stage[:int(top)]:
+        chunk = by_id.get(hit.get("chunk_id"))
+        if chunk is None:
+            continue
+        log["top"].append(chunk["chunk_id"])
+        parent = rt.parent_of(chunk, parents)
+        pid = parent["chunk_id"]
+        if pid in present:
+            log["covered"].append(pid)
+            continue
+        added.append({"chunk_id": chunk["chunk_id"], "parent_chunk_id": pid, "document_id": chunk["document_id"],
+                      "pdf_page": chunk.get("pdf_page_start"), "printed_page": chunk.get("printed_page_start"),
+                      "parent_pdf_page": parent.get("pdf_page_start"), "bm25_slot": True, "_record": parent})
+        present.add(pid)
+        log["added"].append(pid)
+    return list(evidence) + added, log
 
 
 def followup_mode(info):
@@ -2535,6 +2584,194 @@ def spec_main_rows(evidence, parents, targets, limit=SPEC_MAIN_MAX):
                       "parent_pdf_page": main.get("pdf_page_start"), "spec_main_of": pid, "_record": main})
         present.add(main_id)
     return list(evidence) + added, added
+
+
+# ---------------------------------------------------------------- chain link (DEFAULTS["chain_link"], 11/27)
+# A chained question asks for the action of a symptom and then how to do it (procedure / menu / what to check).
+CHAIN_ASK = re.compile(r"어떻게|방법|절차|순서|메뉴|경로|확인할|확인해야|무엇을 보고|진행")
+CHAIN_TABLE_WORDS = ("문제", "개선", "메시지", "오류", "해결")
+# "관련 정보: <절 제목>"; the title ends at the next "uu" (the PDF's arrow glyph), "|", "•" or the end of the row.
+CHAIN_LINK_RE = re.compile(r"관련\s*정보\s*:\s*(?P<title>.+?)\s*(?=uu|\||•|$)")
+TABLE_SEPARATOR = re.compile(r"^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$")
+TABLE_HEADER_CELLS = {"문제", "제안", "원인", "증상", "해결", "해결 방법", "해결책", "조치", "오류 메시지", "메시지",
+                      "원인/해결 방법", "원인 / 해결 방법", "작업", "설명", "내용"}
+# An action phrase of a table row ("드럼 유니트 내부의 코로나 와이어를 청소합니다") -> a section title "<obj> <verb>"
+# with the leading modifiers of obj dropped one word at a time ("코로나 와이어 청소"), Step 2.
+CHAIN_ACTION = re.compile(r"(?P<obj>[가-힣A-Za-z0-9 ]{2,20}?)(?:을|를)\s*(?:새로\s*)?"
+                          r"(?P<verb>청소|교체|재설정|설정|확인|인쇄)(?:하|합|하십|해)")
+CHAIN_SENTENCE_SPLIT = re.compile(r"[•|]|uu|(?<=다)\.\s*|\.\s+")
+CHAIN_MIN_OVERLAP = 2    # question / symptom-group BM25 token overlap needed to follow a table's links
+_CHAIN_TOKENIZER = []    # [tokenize] cached when the index has no BM25 tokenizer (make_bm25_tokenizer)
+
+
+def _table_cells(line):
+    """Cells of a markdown table row ("| a | b |" -> ["a", "b"])."""
+    inner = line.strip()
+    inner = inner[1:] if inner.startswith("|") else inner
+    inner = inner[:-1] if inner.endswith("|") else inner
+    return [cell.strip() for cell in inner.split("|")]
+
+
+def link_titles(row, titles=()):
+    """"관련 정보" link titles of a table row (row order, no duplicates). A title not in `titles` is cut to the
+    longest title of `titles` it starts with (a sentence glued on without a space: "용지 걸림용지 조정대가 …")."""
+    out = []
+    for m in CHAIN_LINK_RE.finditer(row):
+        title = m.group("title").strip().rstrip(".,;:").strip()
+        if titles and title not in titles:
+            heads = [t for t in titles if len(t) >= 2 and title.startswith(t)]
+            if heads:
+                title = max(heads, key=len)
+        if title and title not in out:
+            out.append(title)
+    return out
+
+
+def table_groups(text, titles=()):
+    """Symptom groups of the markdown troubleshooting table(s) in `text`: [{"symptom": first cell, "rows": [the
+    other cells of each row, " | " joined], "links": [[link titles] per row]}]. A row with an empty first cell
+    continues the group above it. Header rows (followed by a "| --- |" line, or all header words) and
+    separator lines are skipped; rows before the first symptom are dropped."""
+    lines = [line.strip() for line in (text or "").splitlines()]
+    groups = []
+    for i, line in enumerate(lines):
+        if not line.startswith("|") or TABLE_SEPARATOR.match(line):
+            continue
+        cells = _table_cells(line)
+        following = lines[i + 1] if i + 1 < len(lines) else ""
+        if TABLE_SEPARATOR.match(following) or all(not c or c in TABLE_HEADER_CELLS for c in cells):
+            continue
+        symptom, rest = cells[0], " | ".join(c for c in cells[1:] if c)
+        if symptom:
+            groups.append({"symptom": symptom, "rows": [], "links": []})
+        elif not groups:
+            continue
+        groups[-1]["rows"].append(rest)
+        groups[-1]["links"].append(link_titles(rest, titles))
+    return groups
+
+
+def action_titles(row, titles):
+    """[(phrase, title)] of the action phrases (CHAIN_ACTION, per sentence) of a table row whose "<obj> <verb>",
+    with obj's leading words dropped one at a time, first equals one of `titles` (row order, no duplicates)."""
+    out, seen = [], set()
+    for sentence in CHAIN_SENTENCE_SPLIT.split(row or ""):
+        for m in CHAIN_ACTION.finditer(sentence):
+            words = m.group("obj").split()
+            for i in range(len(words)):
+                title = f"{' '.join(words[i:])} {m.group('verb')}"
+                if title in titles:
+                    if title not in seen:
+                        seen.add(title)
+                        out.append((m.group(0).strip(), title))
+                    break
+    return out
+
+
+def is_trouble_table(record):
+    """A manual's troubleshooting-table parent: "MAN-" document, "|" table rows and a "관련 정보" link, and a
+    problem word (CHAIN_TABLE_WORDS) in its section_path or title."""
+    text = record.get("text") or ""
+    if not str(record.get("document_id") or "").startswith("MAN-") or "관련 정보" not in text:
+        return False
+    if not any(line.lstrip().startswith("|") for line in text.splitlines()):
+        return False
+    path = record.get("section_path") or []
+    heading = " ".join([*(path if isinstance(path, list) else [str(path)]), str(record.get("title") or "")])
+    return any(word in heading for word in CHAIN_TABLE_WORDS)
+
+
+def is_chain_question(question):
+    """A chained question: 2+ asks (count_asks) or a procedure / menu / check word (CHAIN_ASK)."""
+    return count_asks(question) >= 2 or bool(CHAIN_ASK.search(question or ""))
+
+
+def chain_tokenizer(tokenize=None):
+    """The BM25 tokenizer (the index's if given, otherwise make_bm25_tokenizer once per process)."""
+    if tokenize is not None:
+        return tokenize
+    if not _CHAIN_TOKENIZER:
+        from pipelines.jb import retrieve as rt
+        made, reason = rt.make_bm25_tokenizer()
+        if made is None:
+            raise ValueError(f"BM25 tokenizer unavailable: {reason}")
+        _CHAIN_TOKENIZER.append(made)
+    return _CHAIN_TOKENIZER[0]
+
+
+def chain_links(question, evidence, parents, targets, max_added=2, tokenize=None):
+    """(LLM evidence, log) for DEFAULTS["chain_link"]: in a troubleshooting-table parent of the evidence, the
+    symptom group that best matches the question (BM25 token overlap >= CHAIN_MIN_OVERLAP; one group over all
+    tables) has its "관련 정보: <절 제목>" links turned into the same document's parents of that exact title
+    (models overlapping `targets`; the earliest page when several) and appended at the END of the evidence
+    (at most max_added; nothing earlier moves). Links of rows the question already mentions (a token only that
+    row has, besides the symptom cell) go last. log: {"source", "symptom", "links", "skipped_mentioned",
+    "added", "covered", "error": None}, or {"applied": False, "reason"} when the conditions do not hold."""
+    targets = set(targets or ())
+    if not targets:
+        return list(evidence), {"applied": False, "reason": "no_targets"}
+    if not is_chain_question(question):
+        return list(evidence), {"applied": False, "reason": "not_chain_question"}
+    tables = []
+    for item in evidence:
+        pid = item.get("parent_chunk_id")
+        record = item.get("_record") or parents.get(pid) or {}
+        if pid and is_trouble_table(record):
+            tables.append((pid, record))
+    if not tables:
+        return list(evidence), {"applied": False, "reason": "no_trouble_table"}
+
+    tokenize = chain_tokenizer(tokenize)
+    q_tokens = set(tokenize(question))
+    by_doc = {}
+    for parent in parents.values():
+        by_doc.setdefault(parent.get("document_id"), []).append(parent)
+    best = None                                     # (overlap, source id, group, document id)
+    for pid, record in tables:
+        doc = record.get("document_id")
+        titles = {p.get("title") for p in by_doc.get(doc, ()) if p.get("title")}
+        for group in table_groups(record.get("text"), titles):
+            g_tokens = set(tokenize(" ".join([group["symptom"], *group["rows"]])))
+            overlap = len(q_tokens & g_tokens)
+            if best is None or overlap > best[0]:
+                best = (overlap, pid, group, doc)
+    if best is None or best[0] < CHAIN_MIN_OVERLAP:
+        return list(evidence), {"applied": False, "reason": "no_symptom_match",
+                                "overlap": best[0] if best else 0}
+    _overlap, source, group, doc = best
+
+    symptom_tokens = set(tokenize(group["symptom"]))
+    row_tokens = [set(tokenize(row)) for row in group["rows"]]
+    fresh, mentioned = [], []
+    for i, links in enumerate(group["links"]):
+        others = set().union(*(t for j, t in enumerate(row_tokens) if j != i))
+        only = row_tokens[i] - others - symptom_tokens
+        (mentioned if only & q_tokens else fresh).extend(links)
+    ordered = list(dict.fromkeys(fresh + [t for t in mentioned if t not in fresh]))
+    mentioned_titles = [t for t in dict.fromkeys(mentioned) if t not in fresh]
+
+    log = {"source": source, "symptom": group["symptom"], "links": ordered,
+           "skipped_mentioned": mentioned_titles, "added": [], "covered": [], "error": None}
+    present = {item.get("parent_chunk_id") for item in evidence}
+    added = []
+    for title in ordered:
+        if len(added) >= max_added:
+            break
+        same = [p for p in by_doc.get(doc, ()) if p.get("title") == title
+                and targets & set(p.get("applicable_models") or ())]
+        if not same:
+            continue
+        parent = min(same, key=lambda p: (p.get("pdf_page_start") or 0, p["chunk_id"]))
+        pid = parent["chunk_id"]
+        if pid in present:
+            log["covered"].append(pid)
+            continue
+        added.append({"chunk_id": None, "parent_chunk_id": pid, "document_id": parent["document_id"],
+                      "pdf_page": parent.get("pdf_page_start"), "printed_page": parent.get("printed_page_start"),
+                      "parent_pdf_page": parent.get("pdf_page_start"), "chain_link_of": source, "_record": parent})
+        present.add(pid)
+        log["added"].append(pid)
+    return list(evidence) + added, log
 
 
 # A condition label inside a table cell followed by an optional footnote number and a value
@@ -3730,7 +3967,29 @@ def _answer(question, request_id, started, state):
             sent = {item.get("parent_chunk_id") for item in llm_evidence}
             for stage in assist.values():                # slots past MAX_EXTRA_SLOTS were not sent
                 stage["added"] = [p for p in stage["added"] if p in sent]
-            part_owners = compound["owners"] if compound else None
+            slot = DEFAULTS.get("bm25_slot")
+            if slot and not compound:
+                try:
+                    llm_evidence, record["bm25_slot"] = bm25_slots(
+                        llm_evidence, (record.get("stages") or {}).get("bm25"), chunks, parents,
+                        int(slot.get("top", 1)))
+                    if record["bm25_slot"]["added"]:
+                        assist["bm25_slot"] = {"added": list(record["bm25_slot"]["added"]),
+                                               "covered": list(record["bm25_slot"]["covered"])}
+                except Exception as error:  # noqa: BLE001  the slot must not break the answer
+                    record["bm25_slot"] = {"error": error_text(error)}
+            chain = DEFAULTS.get("chain_link")
+            if chain and not compound:
+                try:
+                    llm_evidence, record["chain_link"] = chain_links(
+                        question, llm_evidence, parents, result.get("targets") or (),
+                        int(chain.get("max_added", 2)), getattr(getattr(index, "bm25", None), "tokenize", None))
+                    if record["chain_link"].get("added"):
+                        assist["chain_link"] = {"added": list(record["chain_link"]["added"]),
+                                                "covered": list(record["chain_link"]["covered"])}
+                except Exception as error:  # noqa: BLE001  the link must not break the answer
+                    record["chain_link"] = {"error": error_text(error)}
+            part_owners =compound["owners"] if compound else None
             if NEIGHBOR.get("enabled"):
                 try:
                     llm_evidence, added, record["neighbor"] = attach_neighbors(
