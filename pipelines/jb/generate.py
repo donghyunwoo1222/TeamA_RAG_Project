@@ -43,7 +43,7 @@ REASONING_EFFORT = "low"
 
 
 # Step 4 prompt rules (D1 baseline review): appended to the base prompt for "v2". "v1" = base prompt only.
-PROMPT_VERSIONS = ("v1", "v2", "v3", "v4", "v5", "v6", "v7")
+PROMPT_VERSIONS = ("v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8")
 PROMPT_RULES_V2 = (
     "질문이 묻는 장치·기능이 근거상 [질문 모델]에 없으면, 없다고 답하고 근거에 나온 그 모델의 대체 장치·방법을 "
     "근거대로 안내하세요.",
@@ -124,6 +124,18 @@ ANSWER_PROMPT_V7 = ANSWER_PROMPT_V6 + (
     "보류하지 말고 그 근거대로 지원하지 않는다고 답하세요."
 )
 
+# v8 (stage-5): v6 + rules 10-11 (not the v7 rule 10). Rule 10: a spec value's standard / condition
+# (ISO/IEC, some models only, with the ADF, measuring condition) is written with the value, and a footnote
+# with several items gives every item the question asks. Rule 11: an off-target model named in the question
+# gets no value, only "cannot answer", even when it shares a table column or a sentence with the target.
+ANSWER_PROMPT_V8 = ANSWER_PROMPT_V6 + (
+    "\n10. 사양 값에 기준·조건(예: ISO/IEC 기준, '일부 모델만 해당', 'ADF 사용 시', 측정 조건)이 붙어 있으면 "
+    "값과 함께 그 조건도 근거 그대로 쓰세요. 각주가 여러 내용을 담으면 질문이 묻는 내용을 빠짐없이 쓰세요."
+    "\n11. 질문에 [질문 모델]이 아닌 모델(평가 대상이 아닌 모델)이 함께 나오면 그 모델의 값은 쓰지 말고, "
+    "그 모델은 답할 수 없다고만 쓰세요. 표 열이나 문구에 함께 적혀 있어도 마찬가지입니다."
+)
+COMPACT_PROMPTS = {"v6": ANSWER_PROMPT_V6, "v7": ANSWER_PROMPT_V7, "v8": ANSWER_PROMPT_V8}
+
 # Stage-4 Step 3 (cited evidence): the evidence blocks are numbered [1]..[N] and the model ends its answer
 # with one line naming the blocks it used ("근거: [2][7]"). jb.parse_cited() reads and removes that line.
 # Replaces rule 5 of the base prompt ("근거 번호나 쪽 번호는 답에 적지 않아도 됩니다").
@@ -168,12 +180,12 @@ def answer_prompt(base, version="v1", cite=False):
     """System prompt for the answer call: `base` for v1, base + numbered PROMPT_RULES_V2 for v2,
     for v3 the v2 prompt with rule 3 replaced by PROMPT_RULE3_V3, and for v4 the v3 prompt plus
     PROMPT_RULE_V4_TABLE_CELL as the last numbered rule, for v5 the v3 prompt plus PROMPT_RULE_V5_ALREADY_DONE
-    as the last numbered rule. cite=True replaces rule 5 by PROMPT_RULE5_CITE
-    (any version)."""
+    as the last numbered rule. v6/v7/v8 return COMPACT_PROMPTS[version] (`base` not used).
+    cite=True replaces rule 5 by PROMPT_RULE5_CITE (PROMPT_RULE5_CITE_V6 for the compact prompts)."""
     if version not in PROMPT_VERSIONS:
         raise ValueError(f"prompt version {version!r} not in {PROMPT_VERSIONS}")
-    if version in ("v6", "v7"):              # compact prompt, `base` not used
-        prompt = ANSWER_PROMPT_V7 if version == "v7" else ANSWER_PROMPT_V6
+    if version in COMPACT_PROMPTS:           # compact prompt (v6/v7/v8), `base` not used
+        prompt = COMPACT_PROMPTS[version]
         return RULE5.sub(lambda _m: PROMPT_RULE5_CITE_V6, prompt) if cite else prompt
     if cite:
         if len(RULE5.findall(base)) != 1:

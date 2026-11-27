@@ -206,7 +206,7 @@ class JbAnswerTest(unittest.TestCase):
         """Stage-4 Step 2 (decision 11/24): [NO_ANSWER] is no longer limited to question types."""
         from pipelines.jb import generate as gen
 
-        self.assertEqual(gen.PROMPT_VERSIONS, ("v1", "v2", "v3", "v4", "v5", "v6", "v7"))   # v2 kept next to v3
+        self.assertEqual(gen.PROMPT_VERSIONS, ("v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8"))   # v2 kept next to v3
         v2, v3 = (gen.answer_prompt(jb.ANSWER_PROMPT, v) for v in ("v2", "v3"))
         rule3 = next(line for line in v3.splitlines() if line.startswith("3. "))
         # missing value / procedure anywhere in the evidence -> marker alone, whatever the question type
@@ -894,7 +894,7 @@ class NeighborTest(unittest.TestCase):
         self.assertTrue(v2.startswith(jb.ANSWER_PROMPT))
         self.assertEqual([n for n in range(1, 10) if f"\n{n}. " in "\n" + v2], list(range(1, 10)))
         with self.assertRaises(ValueError):
-            gen.answer_prompt(jb.ANSWER_PROMPT, "v8")
+            gen.answer_prompt(jb.ANSWER_PROMPT, "v9")
         self.assertEqual(jb.DEFAULTS["neighbor"], {"enabled": True, "max_added": 2})
         self.assertEqual(jb.DEFAULTS["prompt_version"], "v6")
 
@@ -3906,6 +3906,44 @@ class LeadRefusalTest(unittest.TestCase):
         self.assertIn("\n10. ", v7)
         self.assertIn("[NO_ANSWER]만", v7[len(v6):])
         self.assertIn(gen.CITE_LABEL + ": [2][7]", gen.answer_prompt("", "v7", cite=True))
+
+    RULE10_V8 = ("10. 사양 값에 기준·조건(예: ISO/IEC 기준, '일부 모델만 해당', 'ADF 사용 시', 측정 조건)이 붙어 "
+                 "있으면 값과 함께 그 조건도 근거 그대로 쓰세요. 각주가 여러 내용을 담으면 질문이 묻는 내용을 "
+                 "빠짐없이 쓰세요.")
+    RULE11_V8 = ("11. 질문에 [질문 모델]이 아닌 모델(평가 대상이 아닌 모델)이 함께 나오면 그 모델의 값은 쓰지 말고, "
+                 "그 모델은 답할 수 없다고만 쓰세요. 표 열이나 문구에 함께 적혀 있어도 마찬가지입니다.")
+
+    def test_prompt_v8_is_v6_plus_rules_10_11(self):
+        from pipelines.jb import generate as gen
+
+        v6, v8 = gen.answer_prompt("", "v6"), gen.answer_prompt("", "v8")
+        self.assertEqual(v8, gen.ANSWER_PROMPT_V8)
+        self.assertEqual(v8, v6 + "\n" + self.RULE10_V8 + "\n" + self.RULE11_V8)
+        self.assertNotIn("[NO_ANSWER]만 출력하세요. 반대로", v8)                   # v7 rule 10 not in v8
+        self.assertEqual(jb.DEFAULTS["prompt_version"], "v6")                     # default unchanged
+
+    def test_prompt_v6_unchanged(self):
+        import hashlib
+
+        from pipelines.jb import generate as gen
+
+        # sha256 of ANSWER_PROMPT_V6 before v8 was added (11/27)
+        self.assertEqual(hashlib.sha256(gen.ANSWER_PROMPT_V6.encode("utf-8")).hexdigest(),
+                         "4eee9f0518c16a8d4ff48e6443a1c57707494d145c4dc57e79683e54065593f8")
+        self.assertEqual(gen.answer_prompt("", "v6"), gen.ANSWER_PROMPT_V6)
+
+    def test_prompt_v8_cite_compound_numbering(self):
+        from pipelines.jb import generate as gen
+
+        prompt = gen.compound_prompt(gen.answer_prompt("", "v8", cite=True))
+        numbers = [int(m) for m in re.findall(r"^(\d+)\. ", prompt, re.M)]
+        self.assertEqual(numbers, list(range(1, 13)))
+        lines = {int(line.split(".", 1)[0]): line for line in prompt.splitlines() if re.match(r"^\d+\. ", line)}
+        self.assertEqual(lines[5], gen.PROMPT_RULE5_CITE_V6)
+        self.assertEqual(lines[10], self.RULE10_V8)
+        self.assertEqual(lines[11], self.RULE11_V8)
+        self.assertEqual(lines[12], "12. " + gen.PROMPT_RULE_COMPOUND)
+        self.assertTrue(prompt.endswith(gen.PROMPT_RULE_COMPOUND))
 
 
 if __name__ == "__main__":
