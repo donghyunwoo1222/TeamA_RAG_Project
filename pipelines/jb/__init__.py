@@ -271,6 +271,8 @@ DEFAULTS = {
     # called once more. The second answer is kept only when it has fewer missing sentences and does not abstain;
     # both calls are billed. On the 11/26 22:50 D4 run only D4-06 qualifies; its follow-up top-1 is p549#02
     # ("[초기 설정] > [스테이션 ID]"). Skipped with less than RETRY_MIN_LEFT_S left. None = off.
+    # Since 2026-11-27 also skipped when record["chain_link"]["added"] is not empty (record["followup"] =
+    # {"skipped": "chain_link"}): the chain link already added the procedure parents.
     "followup": {"add": 2},
     # Abstain retry (2026-11-27): when the first answer call ends in [NO_ANSWER] (generated["abstained"]), the
     # answer LLM is called once more over the next parents of the search ranking: the parents of the top
@@ -281,7 +283,9 @@ DEFAULTS = {
     # RETRY_MIN_LEFT_S left or no new parent. Cases on 2026-11-27: R2-P16 (answer parent 14th in the search
     # ranking) and JB-BRO-04 (17th), both llm_no_answer. Log: record["abstain_retry"],
     # record["assist"]["abstain_retry"]. None = off.
-    "abstain_retry": {"next": 4, "depth": 20},
+    # Off since 2026-11-27: on the 11/27 portal run (30 questions) it ran 6 times and was kept once (P1127-05);
+    # the other 5 stayed [NO_ANSWER] and each added about 2,000 tokens. Was {"next": 4, "depth": 20}.
+    "abstain_retry": None,
     # Response evidence order (stage-4 Step 3, D1-07 / D1-30: the answer parent was 7th-8th of the LLM's 8,
     # outside the 5 scored pages). "retrieval" = top EVIDENCE_K distinct pages in rank order (unchanged).
     # "cited_first" = the LLM evidence is numbered [1]..[N], the model ends with "근거: [2][7]" (removed from
@@ -385,8 +389,15 @@ DEFAULTS = {
     # question says were already done go last; at most max_added, outside MAX_EXTRA_SLOTS; nothing earlier moves;
     # not for compound searches; no extra LLM call). Case: 2026-11-27 P1127-05 (p.342 table -> "관련 정보: 베이스
     # 패드 청소" -> p.393). Links: 176 in 160 manual chunks, 146 (83%) equal a parent title exactly.
+    # Step 2: after the links, the group's action phrases (CHAIN_ACTION, action_titles) whose "<obj> <verb>" (obj's
+    # leading words dropped one at a time) equals a parent title are followed too (P1127-02: p.476 "드럼 유니트
+    # 내부의 코로나 와이어를 청소합니다" -> "코로나 와이어 청소" p.520); record["chain_link"]["actions"].
     # None = off. Log: record["chain_link"] (chain_links()), record["assist"]["chain_link"] {"added", "covered"}.
     "chain_link": {"max_added": 2},
+    # Chain note (11/27): when chain_link added a parent to the LLM evidence (an evidence item with
+    # "chain_link_of"), build_messages() appends CHAIN_NOTE at the end of the user message (after QSG_TROUBLE_NOTE).
+    # False = off. Log: record["generation"]["chain_note"].
+    "chain_note": True,
     # Query synonyms (11/27): the main search's BM25 query (hybrid BM25 stage, and the BM25 fallback) gets the
     # manual words of QUERY_SYNONYMS and of ASK_SYNONYMS appended ("<n>인치" -> '<n>"' replaced) - bm25_query().
     # The Vector query (embedding input), the rerank query and the [질문] of the answer prompt keep the original
@@ -437,6 +448,90 @@ CHUNKINGS = {
                    BROCHURE_ARTIFACTS / "chunks_B_qsg_bro.jsonl"),  # B_qsg + brochure parents
 }
 CHUNKING_BASE = {"Dp_qsg_bro": "Dp_qsg"}
+
+
+# ---------------------------------------------------------------- .env switches (11/27)
+# Main answer options can be switched in the project .env (or the environment; the environment wins) without
+# editing DEFAULTS. Read once at import, BEFORE the constants below are derived from DEFAULTS, so restart the
+# server after changing .env. Unset = the DEFAULTS value. on/off values: on|off|1|0|true|false|yes|no.
+# "on" restores the DEFAULTS value of a dict option (or ENV_ON below when DEFAULTS has it off).
+ENV_FILE = ROOT / ".env"
+ENV_SWITCHES = {   # env name -> (DEFAULTS key, kind)
+    "JB_PROMPT_VERSION": ("prompt_version", "text"),     # v6 / v8 ...
+    "JB_EVIDENCE_PAGE": ("evidence_page", "text"),       # start / answer_match
+    "JB_DOC_HINT": ("doc_hint", "switch"),
+    "JB_SIBLING_PARENTS": ("sibling_parents", "switch"),
+    "JB_TABLE_LABELS": ("table_labels", "switch"),
+    "JB_BM25_SLOT": ("bm25_slot", "count"),              # 0 = off, n = BM25 top n parents
+    "JB_CHAIN_LINK": ("chain_link", "switch"),
+    "JB_SPEC_MAIN_ROW": ("spec_main_row", "switch"),
+    "JB_QUERY_SYNONYMS": ("query_synonyms", "switch"),
+    "JB_PAGE_ROUTE": ("page_route", "switch"),
+    "JB_ROUTER": ("router", "switch"),
+    "JB_FOLLOWUP": ("followup", "switch"),
+    "JB_ABSTAIN_RETRY": ("abstain_retry", "switch"),
+    "JB_OUT_OF_SCOPE_NOTE": ("out_of_scope_note", "switch"),
+    "JB_BROCHURE_LIST_NOTE": ("brochure_list_note", "switch"),
+}
+ENV_ON = {   # value for "on" when the DEFAULTS value is off (None / False)
+    "doc_hint": {"brochure": True}, "sibling_parents": {"max_added": 2}, "table_labels": True,
+    "bm25_slot": {"top": 1}, "chain_link": {"max_added": 2}, "spec_main_row": True, "query_synonyms": True,
+    "page_route": {"max_added": 2}, "router": {"routes": ["qsg", "brochure"], "per_route": 1},
+    "followup": {"add": 2}, "abstain_retry": {"next": 4, "depth": 20}, "out_of_scope_note": True,
+    "brochure_list_note": True,
+}
+ENV_TRUE, ENV_FALSE = ("1", "on", "true", "yes"), ("0", "off", "false", "no", "none")
+
+
+def load_env_file(path=ENV_FILE):
+    """Project .env into os.environ without overriding variables already set (python-dotenv when installed)."""
+    import os
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return
+    if Path(path).is_file():
+        load_dotenv(path, override=False)
+
+
+def apply_env_switches(defaults, environ=None):
+    """DEFAULTS changed in place by the ENV_SWITCHES variables that are set; returns {env name: value used}.
+    An invalid value raises ValueError naming the variable (the server must not start with a typo)."""
+    import os
+    environ = os.environ if environ is None else environ
+    applied = {}
+    for name, (key, kind) in ENV_SWITCHES.items():
+        raw = environ.get(name)
+        if raw is None or not str(raw).strip():
+            continue
+        value = str(raw).strip().lower()
+        if kind == "text":
+            new = str(raw).strip()
+            if key == "evidence_page" and new not in EVIDENCE_PAGE_RULES:
+                raise ValueError(f"{name}={raw!r}: expected one of {EVIDENCE_PAGE_RULES}")
+            if key == "prompt_version" and not re.fullmatch(r"v\d+", new):
+                raise ValueError(f"{name}={raw!r}: expected a prompt version such as v6 or v8")
+        elif kind == "count":
+            if not value.isdigit():
+                raise ValueError(f"{name}={raw!r}: expected 0 (off) or a number of BM25 top parents")
+            new = {"top": int(value)} if int(value) > 0 else None
+        elif value in ENV_TRUE:
+            current = defaults.get(key)
+            new = current if current not in (None, False) else ENV_ON[key]
+        elif value in ENV_FALSE:
+            new = False if isinstance(ENV_ON[key], bool) else None
+        else:
+            raise ValueError(f"{name}={raw!r}: expected on or off")
+        defaults[key] = new
+        applied[name] = new
+    if str(environ.get("DH_LLM_LOG", "")).strip().lower() == "full":
+        defaults["llm_log"] = True        # also writes the per-question trace file (llm_log.write_trace)
+        applied["DH_LLM_LOG"] = "full"
+    return applied
+
+
+load_env_file()
+ENV_APPLIED = apply_env_switches(DEFAULTS)
 RETRIEVER = DEFAULTS["retriever"]               # "vector" (search A) or "hybrid" (search B)
 CHUNKING = DEFAULTS["chunking"]               # embedding cache slug: data/.indexes/jb/emb_{model}_{CHUNKING}.npy
 CHUNKS_FILE, PARENTS_FILE = CHUNKINGS.get(CHUNKING, CHUNKINGS["Dp_qsg"])  # check_defaults rejects unknown names
@@ -959,6 +1054,7 @@ def run_search(question, request_id=None):
         "filter_applied": bool(targets),
         "retriever": index.retriever,
         "config": index.meta["config"]["hybrid"],
+        "env_switches": dict(ENV_APPLIED),       # .env / environment overrides of DEFAULTS (apply_env_switches)
         "embedding": {"model": index.meta["config"]["embedding"]["model"], "ok": None, "error": None,
                       "fallback": None},
         "stages": {},
@@ -1690,6 +1786,10 @@ QSG_FAIL = re.compile(r"실패|안\s*됩|안\s*되|연결이\s*안|연결되지\
 QSG_TROUBLE_TEXT = "연결이 안 됩니까"
 QSG_TROUBLE_NOTE = ("[참고] 빠른 설정 가이드의 '연결이 안 됩니까?' 안내도 설정·연결 실패 시 조치입니다. 질문이 실패 시 "
                     "조치를 물으면 다른 근거의 조치와 함께 그 안내의 단계(재시작 순서 포함)를 빠짐없이 쓰세요.")
+
+# Chain note (DEFAULTS["chain_note"], 11/27): appended by build_messages() when chain_link added a parent.
+CHAIN_NOTE = ("[참고] 질문이 증상의 조치와 그 조치의 방법을 함께 묻습니다. 문제 해결 표에서 질문 증상에 맞는 조치를 먼저 쓰고, "
+              "사용자가 이미 했다고 밝힌 조치는 빼세요. 이어서 그 조치를 다룬 근거의 절차·메뉴·확인할 점을 빠짐없이 쓰세요.")
 
 
 QSG_NAMED = re.compile(r"빠른\s*설정\s*가이드|퀵\s*가이드")
@@ -2669,10 +2769,11 @@ def action_titles(row, titles):
 
 
 def is_trouble_table(record):
-    """A manual's troubleshooting-table parent: "MAN-" document, "|" table rows and a "관련 정보" link, and a
-    problem word (CHAIN_TABLE_WORDS) in its section_path or title."""
+    """A manual's troubleshooting-table parent: "MAN-" document, "|" table rows, and a problem word
+    (CHAIN_TABLE_WORDS) in its section_path or title. A "관련 정보" link is not needed (Step 2: a table without
+    links can still lead to a section through its action phrases, p.475 "인쇄 품질 개선")."""
     text = record.get("text") or ""
-    if not str(record.get("document_id") or "").startswith("MAN-") or "관련 정보" not in text:
+    if not str(record.get("document_id") or "").startswith("MAN-"):
         return False
     if not any(line.lstrip().startswith("|") for line in text.splitlines()):
         return False
@@ -2705,8 +2806,11 @@ def chain_links(question, evidence, parents, targets, max_added=2, tokenize=None
     tables) has its "관련 정보: <절 제목>" links turned into the same document's parents of that exact title
     (models overlapping `targets`; the earliest page when several) and appended at the END of the evidence
     (at most max_added; nothing earlier moves). Links of rows the question already mentions (a token only that
-    row has, besides the symptom cell) go last. log: {"source", "symptom", "links", "skipped_mentioned",
-    "added", "covered", "error": None}, or {"applied": False, "reason"} when the conditions do not hold."""
+    row has, besides the symptom cell) go last. Step 2: after the links, the group's action phrases
+    (action_titles: "코로나 와이어를 청소합니다" -> parent title "코로나 와이어 청소") are followed the same way
+    (mentioned rows last; titles already linked skipped; within the same max_added). log: {"source", "symptom",
+    "links", "actions": [{"phrase", "title", "parent"}], "skipped_mentioned", "added", "covered", "error": None},
+    or {"applied": False, "reason"} when the conditions do not hold."""
     targets = set(targets or ())
     if not targets:
         return list(evidence), {"applied": False, "reason": "no_targets"}
@@ -2740,28 +2844,46 @@ def chain_links(question, evidence, parents, targets, max_added=2, tokenize=None
                                 "overlap": best[0] if best else 0}
     _overlap, source, group, doc = best
 
+    eligible = {}                                   # title -> the earliest-page parent of the doc for targets
+    for p in by_doc.get(doc, ()):
+        title = p.get("title")
+        if title and targets & set(p.get("applicable_models") or ()):
+            key = (p.get("pdf_page_start") or 0, p["chunk_id"])
+            if title not in eligible or key < (eligible[title].get("pdf_page_start") or 0,
+                                               eligible[title]["chunk_id"]):
+                eligible[title] = p
+
     symptom_tokens = set(tokenize(group["symptom"]))
     row_tokens = [set(tokenize(row)) for row in group["rows"]]
     fresh, mentioned = [], []
+    act_fresh, act_mentioned = [], []               # Step 2: (phrase, title) of the rows' action phrases
     for i, links in enumerate(group["links"]):
         others = set().union(*(t for j, t in enumerate(row_tokens) if j != i))
         only = row_tokens[i] - others - symptom_tokens
-        (mentioned if only & q_tokens else fresh).extend(links)
+        is_mentioned = bool(only & q_tokens)
+        (mentioned if is_mentioned else fresh).extend(links)
+        (act_mentioned if is_mentioned else act_fresh).extend(action_titles(group["rows"][i], eligible))
     ordered = list(dict.fromkeys(fresh + [t for t in mentioned if t not in fresh]))
     mentioned_titles = [t for t in dict.fromkeys(mentioned) if t not in fresh]
+    actions, act_order = [], []                     # after the links; rows already mentioned last
+    for phrase, title in act_fresh + act_mentioned:
+        if title in ordered or title in act_order:
+            continue
+        act_order.append(title)
+        actions.append({"phrase": phrase, "title": title, "parent": eligible[title]["chunk_id"]})
+    fresh_act_titles = {t for _p, t in act_fresh}
+    mentioned_titles += [t for t in act_order if t not in fresh_act_titles]
 
-    log = {"source": source, "symptom": group["symptom"], "links": ordered,
+    log = {"source": source, "symptom": group["symptom"], "links": ordered, "actions": actions,
            "skipped_mentioned": mentioned_titles, "added": [], "covered": [], "error": None}
     present = {item.get("parent_chunk_id") for item in evidence}
     added = []
-    for title in ordered:
+    for title in ordered + act_order:
         if len(added) >= max_added:
             break
-        same = [p for p in by_doc.get(doc, ()) if p.get("title") == title
-                and targets & set(p.get("applicable_models") or ())]
-        if not same:
+        parent = eligible.get(title)
+        if parent is None:
             continue
-        parent = min(same, key=lambda p: (p.get("pdf_page_start") or 0, p["chunk_id"]))
         pid = parent["chunk_id"]
         if pid in present:
             log["covered"].append(pid)
@@ -3595,6 +3717,9 @@ def build_messages(question, evidence, parents, targets, asks=None, owners=None)
         is_qsg_trouble(item.get("_record") or parents.get(item.get("parent_chunk_id"), {})) for item in evidence))
     if trouble_note:
         user = f"{user}\n\n{QSG_TROUBLE_NOTE}"
+    chain_note = bool(DEFAULTS.get("chain_note") and any(item.get("chain_link_of") for item in evidence))
+    if chain_note:
+        user = f"{user}\n\n{CHAIN_NOTE}"
     list_note = brochure_list_note(question, evidence, parents, targets)
     if list_note:
         user = f"{user}\n\n{BROCHURE_LIST_NOTE}"
@@ -3609,7 +3734,7 @@ def build_messages(question, evidence, parents, targets, asks=None, owners=None)
     # prompt_tokens_tiktoken is a local count for the log only; usage always carries the SDK numbers.
     info = {"evidence": len(blocks), "evidence_clipped": clipped, "shared_tail": tailed, "prompt_chars": chars,
             "prompt_version": PROMPT_VERSION, "cite": cite, "answer_parts": len(asks) if header else 0,
-            "qsg_trouble_note": trouble_note, "brochure_list_note": list_note, "intent_notes": len(notes),
+            "qsg_trouble_note": trouble_note, "chain_note": chain_note, "brochure_list_note": list_note, "intent_notes": len(notes),
             "prompt_tokens_tiktoken": (len(encoding.encode(system)) + len(encoding.encode(user))
                                        if encoding else None)}
     return messages, info
@@ -3739,11 +3864,16 @@ def answer(question, request_id=None):
     log_id shared by retrieval.jsonl and data/.logs/jb/llm-*.jsonl, DEFAULTS["llm_log"] read now."""
     from pipelines.jb import llm_log
 
-    token = llm_log.CONTEXT.set({"log_id": uuid.uuid4().hex, "request_id": request_id,
-                                 "enabled": bool(DEFAULTS.get("llm_log"))})
+    context = {"log_id": uuid.uuid4().hex, "request_id": request_id, "enabled": bool(DEFAULTS.get("llm_log"))}
+    if llm_log.full_trace():
+        context["calls"] = []          # DH_LLM_LOG=full: per-question trace for eval/dhs_v2/llm_inputs.py
+    token = llm_log.CONTEXT.set(context)
+    response = None
     try:
-        return _answer_once(question, request_id)
+        response = _answer_once(question, request_id)
+        return response
     finally:
+        llm_log.write_trace(context, response)
         llm_log.CONTEXT.reset(token)
 
 
@@ -4031,7 +4161,11 @@ def _answer(question, request_id, started, state):
                         generated, llm_evidence, part_owners = second, retry["llm_evidence"], retry["owners"]
                         final_generation = (record["compound"].get("retry") or {}).get("generation")
             followup = DEFAULTS.get("followup")
-            if followup and not compound and generated.get("answer") and not generated["abstained"]:
+            if followup and not compound and generated.get("answer") and not generated["abstained"] \
+                    and (record.get("chain_link") or {}).get("added"):
+                # chain_link already added the procedure parents (11/27 portal: followup 10 runs, 6 kept)
+                record["followup"] = {"skipped": "chain_link"}
+            elif followup and not compound and generated.get("answer") and not generated["abstained"]:
                 try:
                     again = followup_retry(question, generated, llm_evidence, index, result["targets"], record,
                                            started, followup)

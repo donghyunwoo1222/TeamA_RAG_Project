@@ -39,8 +39,51 @@ SECRET = re.compile(r"(sk-[A-Za-z0-9_\-*]{4,}|Bearer\s+\S+)")
 _LOCK = threading.Lock()
 
 
+def full_trace():
+    """DH_LLM_LOG=full (the dhs switch, 11/27): also write one trace row per question in the dhs format that
+    eval/dhs_v2/llm_inputs.py reads (write_trace)."""
+    return os.getenv("DH_LLM_LOG", "").strip().lower() == "full"
+
+
+def trace_path(now=None):
+    now = now or datetime.now(KST)
+    return LOG_DIR / f"trace-{now:%Y%m%d}.jsonl"
+
+
+def _cached_tokens(raw_usage):
+    if not isinstance(raw_usage, dict):
+        return 0
+    for key in ("input_tokens_details", "prompt_tokens_details"):
+        details = raw_usage.get(key)
+        if isinstance(details, dict) and details.get("cached_tokens") is not None:
+            return int(details["cached_tokens"])
+    return 0
+
+
+def write_trace(context, response=None):
+    """One row of the question's calls (context["calls"], filled by record_call) to data/.logs/jb/trace-*.jsonl:
+    {trace_id, log_id, calls: [{kind, request {instructions, input}, response {output_text}, usage, seconds}],
+    events}. trace_id = request_id (the question id of main.py --eval) or log_id. Never raises."""
+    if not context or context.get("calls") is None:
+        return
+    try:
+        response = response or {}
+        events = ["abstained" if response.get("abstained") else "answered"]
+        row = {"ts": datetime.now(KST).isoformat(timespec="milliseconds"),
+               "trace_id": context.get("request_id") or context.get("log_id"), "log_id": context.get("log_id"),
+               "calls": context["calls"], "events": events}
+        line = json.dumps(row, ensure_ascii=False, default=str) + "\n"
+        path = trace_path()
+        with _LOCK:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(line)
+    except Exception as failure:  # noqa: BLE001  a log failure must not fail the answer
+        print(f"jb: trace not written: {type(failure).__name__}", file=sys.stderr)
+
+
 def enabled():
-    if os.getenv(ENV_SWITCH, "").strip().lower() in ("1", "on", "true", "yes"):
+    if os.getenv(ENV_SWITCH, "").strip().lower() in ("1", "on", "true", "yes") or full_trace():
         return True
     context = CONTEXT.get()
     return bool(context and context.get("enabled"))
@@ -70,6 +113,19 @@ def record_call(*, purpose, api, model, messages, max_output_tokens, reasoning_e
             "usage": {**usage, "total_tokens": total} if usage else None, "raw_usage": raw_usage,
             "error": SECRET.sub("[redacted]", f"{type(error).__name__}: {error}")[:500] if error else None,
         }
+        if isinstance(context.get("calls"), list):     # DH_LLM_LOG=full: kept for write_trace()
+            msgs = messages or []
+            context["calls"].append({
+                "kind": purpose or "other",
+                "request": {"instructions": "\n\n".join(str(m.get("content", "")) for m in msgs
+                                                        if isinstance(m, dict) and m.get("role") == "system"),
+                            "input": "\n\n".join(str(m.get("content", "")) for m in msgs
+                                                 if isinstance(m, dict) and m.get("role") != "system")},
+                "response": {"output_text": text},
+                "usage": {"input_tokens": (usage or {}).get("input_tokens", 0),
+                          "output_tokens": (usage or {}).get("output_tokens", 0),
+                          "cached_tokens": _cached_tokens(raw_usage)},
+                "seconds": round(latency_ms / 1000, 3) if latency_ms else None})
         line = json.dumps(record, ensure_ascii=False, default=str) + "\n"
         path = log_path()
         with _LOCK:

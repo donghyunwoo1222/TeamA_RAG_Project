@@ -1,6 +1,7 @@
 import argparse
 import json
 import math
+import os
 import sys
 import threading
 from datetime import datetime, timedelta, timezone
@@ -78,6 +79,12 @@ def evaluate(answer, path):
             start = perf_counter()
             result = answer(question, request_id=row.get("id"))
             elapsed = perf_counter() - start
+            # DH_LLM_LOG=full (eval only, never the server): usage.trace_id = question id so that
+            # eval/dhs_v2/llm_inputs.py can join the jb trace rows (data/.logs/jb/trace-*.jsonl).
+            usage = result.get("usage") if isinstance(result, dict) else None
+            if (isinstance(usage, dict) and "trace_id" not in usage and row.get("id") is not None
+                    and os.getenv("DH_LLM_LOG", "").strip().lower() == "full"):
+                result = {**result, "usage": {**usage, "trace_id": row.get("id")}}
             latencies.append(elapsed)
             print(json.dumps({"id": row.get("id", line_number), "latency_seconds": elapsed, **result}, ensure_ascii=False))
     if not latencies:
