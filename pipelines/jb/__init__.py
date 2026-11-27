@@ -240,7 +240,7 @@ DEFAULTS = {
     # 11/26 late (P95): medium only for 2+ asks (count_asks); medium raised the multi-ask answers' output to
     # 550-830 tokens and their time to 4.9-6.5 s, while one-ask answers do not need it. A plain string applies
     # to every question.
-    "answer_effort": {"multi": "medium", "single": "low"},
+    "answer_effort": {"multi": "low", "single": "low"},   # 11/27 tokens: multi medium -> low (JB_ANSWER_EFFORT_MULTI)
     # Soft router (11/26): a question that names a source or asks for a menu path also gets a search limited to
     # that route's chunks (BM25 + Vector with the question vector already computed; no API call), and the top
     # "per_route" parents of each route get LLM evidence slots (the whole-question top-1 always stays, k
@@ -399,7 +399,10 @@ DEFAULTS = {
     # are dropped from the end, except the first k ranked ones and the chain_link / prereq_link / section_next
     # ones (the question's own procedure). The brochure spec rows (spec_main_row, short) come after the cap.
     # None = off. Log: record["evidence_cap"] {"dropped"}.
-    "evidence_cap": {"max": 7},
+    "evidence_cap": {"max": 6},
+    # Compact evidence headers (11/27 tokens, ~250 a question): "[n] 잉크젯 설명서 p.397 · 인쇄 품질 확인" + only the
+    # question models the parent applies to. False = the old "문서 … PDF n쪽 / 절: full path / 적용 모델: all".
+    "compact_header": True,
     # Chain link (11/27, docs/jb-chain-link-tasks.md Step 1): for a chained question (count_asks >= 2 or CHAIN_ASK)
     # with question models, a manual troubleshooting-table parent in the LLM evidence (after bm25_slot) has the
     # "관련 정보: <절 제목>" links of the symptom group that best matches the question (BM25 token overlap >= 2)
@@ -485,6 +488,8 @@ ENV_SWITCHES = {   # env name -> (DEFAULTS key, kind)
     "JB_SECTION_NEXT": ("section_next", "switch"),
     "JB_PREREQ_LINK": ("prereq_link", "switch"),
     "JB_EVIDENCE_CAP": ("evidence_cap", "count_max"),
+    "JB_COMPACT_HEADER": ("compact_header", "switch"),
+    "JB_ANSWER_EFFORT_MULTI": ("answer_effort", "effort_multi"),   # low / medium / high
     "JB_SPEC_MAIN_ROW": ("spec_main_row", "switch"),
     "JB_QUERY_SYNONYMS": ("query_synonyms", "switch"),
     "JB_PAGE_ROUTE": ("page_route", "switch"),
@@ -500,7 +505,7 @@ ENV_ON = {   # value for "on" when the DEFAULTS value is off (None / False)
     "prereq_link": {"max_added": 1}, "spec_main_row": True, "query_synonyms": True,
     "page_route": {"max_added": 2}, "router": {"routes": ["qsg", "brochure"], "per_route": 1},
     "followup": {"add": 2}, "abstain_retry": {"next": 4, "depth": 20}, "out_of_scope_note": True,
-    "brochure_list_note": True,
+    "brochure_list_note": True, "compact_header": True,
 }
 ENV_TRUE, ENV_FALSE = ("1", "on", "true", "yes"), ("0", "off", "false", "no", "none")
 
@@ -537,6 +542,11 @@ def apply_env_switches(defaults, environ=None):
             if not value.isdigit():
                 raise ValueError(f"{name}={raw!r}: expected 0 (off) or a number of BM25 top parents")
             new = {"top": int(value)} if int(value) > 0 else None
+        elif kind == "effort_multi":
+            if value not in ("minimal", "low", "medium", "high"):
+                raise ValueError(f"{name}={raw!r}: expected low, medium or high")
+            current = defaults.get(key)
+            new = {**(current if isinstance(current, dict) else {"single": current or "low"}), "multi": value}
         elif kind == "count_max":
             if not value.isdigit():
                 raise ValueError(f"{name}={raw!r}: expected 0 (off) or the most LLM evidence parents")
@@ -3914,8 +3924,21 @@ def build_messages(question, evidence, parents, targets, asks=None, owners=None)
         owned = owners.get(item.get("parent_chunk_id"))
         if owned:
             label += f" (항목 {', '.join(str(n) for n in owned)})"
-        blocks.append(f"{label} 문서 {item['document_id']}({manual}), PDF {item['pdf_page']}쪽\n"
-                      f"절: {section_label(parent)}\n적용 모델: {models}\n{text}")
+        if DEFAULTS.get("compact_header"):
+            # 11/27 tokens: the header was ~68 tokens a block (document id + label, full section path, every
+            # applicable model). Now: manual label + page + last section level, and only the question models the
+            # parent applies to (all models when the question has none).
+            path = section_label(parent).split(" > ")[-1]
+            if targets:
+                model_line = ", ".join(sorted(set(parent.get("applicable_models") or ()) & set(targets))) \
+                    or "질문 모델 아님"
+            else:
+                model_line = models
+            blocks.append(f"{label} {manual or item['document_id']} p.{item['pdf_page']} · {path}\n"
+                          f"적용 모델: {model_line}\n{text}")
+        else:
+            blocks.append(f"{label} 문서 {item['document_id']}({manual}), PDF {item['pdf_page']}쪽\n"
+                          f"절: {section_label(parent)}\n적용 모델: {models}\n{text}")
     user = (f"[질문 모델] {', '.join(sorted(targets)) or '질문에 모델 없음'}\n\n[근거]\n" + "\n\n".join(blocks)
             + f"\n\n[질문] {question}")
     trouble_note = bool(qsg_trouble_question(question) and any(
