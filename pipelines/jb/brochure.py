@@ -744,6 +744,72 @@ def is_target(doc_id, models):
     return any(m in TARGETS[doc_id] for m in models)
 
 
+def target_models(doc_id, col):
+    """열 모델 중 대상 모델만 (["MFC-T930DW", "MFC-T935DW"] → ["MFC-T930DW"])."""
+    return [m for m in col if m in TARGETS[doc_id]]
+
+
+def off_target_models(doc_id):
+    """그 문서 사양표 열에 나오지만 TARGETS에 없는 모델 이름."""
+    cols = DOCS[doc_id]["pages"].values()
+    return {m for page in cols for col in page for m in col if m not in TARGETS[doc_id]}
+
+
+MODEL_LIST = re.compile(rf"{MODEL_ONE}(?:(?:, |/){MODEL_ONE})+")
+
+
+def drop_listed_models(doc_id, value):
+    """값 안에서 대상 모델과 함께 나열된 대상 밖 모델 이름(off_target_models)을 구분자와 함께 뺀다.
+    → (새 값, 뺀 이름 목록). 대상 모델이 없는 나열·DOCS 열에 없는 이름은 그대로."""
+    off, targets, dropped = off_target_models(doc_id), TARGETS[doc_id], []
+
+    def fix(m):
+        parts = re.split(r"(, |/)", m.group(0))
+        names, seps = parts[0::2], parts[1::2]
+        if not any(n in targets for n in names) or not any(n in off for n in names):
+            return m.group(0)
+        dropped.extend(n for n in names if n in off)
+        out = [n for n in names if n not in off]
+        sep = seps[0] if len(set(seps)) == 1 else ", "
+        return sep.join(out)
+
+    return MODEL_LIST.sub(fix, value), list(dict.fromkeys(dropped))
+
+
+def clean_shared_models(doc_id, pno, rows, keep):
+    """대상 열 레코드의 값에서 대상 밖 모델 이름을 뺀 사본 → (rows, excluded "shared_column_model").
+    원래 값은 사본의 raw_value에 남는다(raw = PDF 칸 글은 그대로). 열 이름의 대상 밖 모델
+    (MFC-T930DW/MFC-T935DW의 MFC-T935DW)도 열마다 한 번 기록한다."""
+    out, log = [], {}
+    for r in rows:
+        col = tuple(r["column_models"])
+        if col not in keep:
+            out.append(r)
+            continue
+        value, dropped = drop_listed_models(doc_id, r["value"])
+        if dropped:
+            entry = log.setdefault(col, {"dropped": [], "values": []})
+            entry["dropped"] += dropped
+            entry["values"].append({"section": r["section"], "label": r["label"],
+                                    "raw_value": r["value"], "value": value})
+            r = {**r, "value": value, "raw_value": r["value"]}
+        out.append(r)
+    excluded = []
+    for col in keep:
+        kept = target_models(doc_id, col)
+        entry = log.get(col, {"dropped": [], "values": []})
+        dropped = list(dict.fromkeys([m for m in col if m not in kept] + entry["dropped"]))
+        if not dropped:
+            continue
+        excluded.append({
+            "document_id": doc_id, "pdf_page": pno, "kind": "shared_column_model",
+            "column_models": list(col), "kept": kept, "dropped": dropped,
+            "reason": "대상 밖 모델 이름 제거(열 이름·값 나열)", "values": entry["values"],
+            "text": f"{col_name(col)} → {col_name(kept)}; 값 {len(entry['values'])}개에서 "
+                    f"{', '.join(entry['dropped']) or '-'} 제거"})
+    return out, excluded
+
+
 def build_spec_chunks(records):
     """spec_rows 레코드 → (children, parents, excluded)."""
     children, parents, excluded = [], [], []
@@ -760,6 +826,8 @@ def build_spec_chunks(records):
                                  "rows": len(mine),
                                  "text": " / ".join(f"{r['label']}: {r['value']}" for r in mine)})
         keep = [c for c in cols if is_target(doc_id, c)]
+        rows, shared = clean_shared_models(doc_id, pno, rows, keep)
+        excluded += shared
         sections = list(dict.fromkeys(r["section"] for r in rows))
         for sec in sections:
             if sec not in SECTION_SLUG:
@@ -774,18 +842,20 @@ def build_spec_chunks(records):
                 vals = [cell[(lb, col)] for lb in labels if (lb, col) in cell]
                 if not vals:
                     continue
-                name_col = col_name(col)
+                tcol = target_models(doc_id, col)
+                name_col = col_name(tcol)
                 text = (f"[{name_col} {SPEC_LABEL}] {name} — "
                         + " / ".join(f"{r['label']}: {r['value']}" for r in vals))
                 notes = [dict(f, label=r["label"]) for r in vals for f in r["footnotes"]]
                 kids.append(chunk_record(
                     chunk_id=f"{pid}#{name_col}", doc_id=doc_id, parent_id=pid, title=name,
-                    section_path=[SPEC_LABEL, name], page=pno, models=col, text=text,
+                    section_path=[SPEC_LABEL, name], page=pno, models=tcol, text=text,
                     split_method="brochure_spec_column", kind="spec", footnotes=notes,
                     part=(n, len(keep))))
             if not kids:
                 continue
-            head = "| 항목 | " + " | ".join(md(col_name(c)) for c in keep) + " |"
+            head = ("| 항목 | " + " | ".join(md(col_name(target_models(doc_id, c))) for c in keep)
+                    + " |")
             table = [head, "|---|" + "---|" * len(keep)]
             for lb in labels:
                 vs = [cell.get((lb, c)) for c in keep]
@@ -793,7 +863,7 @@ def build_spec_chunks(records):
                     table.append(f"| {md(lb)} | "
                                  + " | ".join(md(v["value"]) if v else "" for v in vs) + " |")
             ptext = f"[{SPEC_LABEL} · {doc_id} p.{pno}] {name}\n" + "\n".join(table)
-            models = [m for c in keep for m in c]
+            models = [m for c in keep for m in target_models(doc_id, c)]
             parents.append(chunk_record(
                 chunk_id=pid, doc_id=doc_id, parent_id=None, title=name,
                 section_path=[SPEC_LABEL, name], page=pno, models=models, text=ptext,

@@ -3282,20 +3282,27 @@ class BrochureChunkTest(unittest.TestCase):
         self.assertEqual(fax["parent_chunk_id"], "BRO-LASER-L2805#p5#fax")
         self.assertEqual(fax["applicable_models"], ["MFC-L2805DW"])
         self.assertEqual(tuple(fax)[:len(CHUNK_FIELDS)], CHUNK_FIELDS)
-        t930 = ids["BRO-INKJET-T830#p7#fax#MFC-T930DW/MFC-T935DW"]
-        self.assertEqual(t930["applicable_models"], ["MFC-T930DW", "MFC-T935DW"])
+        t930 = ids["BRO-INKJET-T830#p7#fax#MFC-T930DW"]   # 공유 열: 대상 밖 MFC-T935DW는 이름에서 뺌
+        self.assertEqual(t930["applicable_models"], ["MFC-T930DW"])
+        self.assertTrue(t930["text"].startswith("[MFC-T930DW 제품 브로슈어 사양표] 팩스 기능 — "))
         self.assertIn("BRO-INKJET-T830#p7#fax#DCP-T830DW", ids)
         # 대상이 아닌 열은 작은 청크·부모 모두에 없다
         all_text = "\n".join(c["text"] for c in children + parents)
         self.assertNotIn("HL-L2400D", all_text)
         self.assertNotIn("DCP-T236", all_text)
         self.assertNotIn("64 MB", all_text)
-        self.assertEqual(sorted((e["column_models"][0], e["reason"]) for e in excluded),
+        self.assertEqual(sorted((e["column_models"][0], e["reason"]) for e in excluded
+                                if e["kind"] == "spec_column"),
                          [("DCP-T236", "대상이 아닌 모델 열"), ("HL-L2400D", "대상이 아닌 모델 열")])
+        self.assertEqual([(e["pdf_page"], e["column_models"], e["kept"], e["dropped"], e["values"])
+                          for e in excluded if e["kind"] == "shared_column_model"],
+                         [(7, ["MFC-T930DW", "MFC-T935DW"], ["MFC-T930DW"], ["MFC-T935DW"], [])])
         # 부모 = 대상 열만 담은 Markdown 표, 머리말에 출처
         p = {x["chunk_id"]: x for x in parents}["BRO-INKJET-T830#p7#fax"]
         self.assertTrue(p["text"].startswith("[제품 브로슈어 사양표 · BRO-INKJET-T830 p.7] 팩스 기능"))
-        self.assertIn("| 항목 | DCP-T830DW | MFC-T930DW/MFC-T935DW |", p["text"])
+        self.assertIn("| 항목 | DCP-T830DW | MFC-T930DW |", p["text"])
+        self.assertEqual(p["applicable_models"], ["DCP-T830DW", "MFC-T930DW"])
+        self.assertNotIn("MFC-T935DW", all_text)
         self.assertIn("| 모뎀 속도 | 미지원 | 33,600 bps |", p["text"])
         # 공통 값의 조건·각주 보존
         sup = ids["BRO-LASER-L2805#p5#supplies#MFC-L2805DW"]
@@ -3305,6 +3312,17 @@ class BrochureChunkTest(unittest.TestCase):
         self.assertEqual(main["applicable_models"], ["DCP-T730DW"])
         ids_all = [c["chunk_id"] for c in children + parents]
         self.assertEqual(len(ids_all), len(set(ids_all)))
+
+    def test_drop_listed_models_only_off_target_with_targets(self):
+        from pipelines.jb.brochure import drop_listed_models, target_models
+        T = "BRO-INKJET-T830"
+        self.assertEqual(target_models(T, ("MFC-T930DW", "MFC-T935DW")), ["MFC-T930DW"])
+        self.assertEqual(drop_listed_models(T, "(DCP-T830DW, MFC-T930DW, MFC-T935DW의 경우 블랙 1병 추가 제공)"),
+                         ("(DCP-T830DW, MFC-T930DW의 경우 블랙 1병 추가 제공)", ["MFC-T935DW"]))
+        self.assertEqual(drop_listed_models(T, "MFC-T935DW/MFC-T930DW 전용"), ("MFC-T930DW 전용", ["MFC-T935DW"]))
+        # 대상 모델 없는 나열, DOCS 열에 없는 모델, 단독 이름은 그대로
+        for v in ("DCP-T236, DCP-T436W 공통", "MFC-T930DW, MFC-J999DW", "MFC-T935DW 단독"):
+            self.assertEqual(drop_listed_models(T, v), (v, []))
 
     def test_promo_page_notes_sections_and_model_lists(self):
         from pipelines.jb.brochure import PLine, build_promo_page
@@ -3400,6 +3418,62 @@ class BrochureChunkTest(unittest.TestCase):
                     if e["pdf_page"] == 2 and e["kind"] == "model_features")
         self.assertEqual(p2, ["DCP-T236", "DCP-T436W", "DCP-T536DW"])
         self.assertFalse(any("배지" in e["text"] for e in excluded))
+
+    @unittest.skipUnless((jb.DATA_DIR / "BRO-INKJET-T830.pdf").is_file()
+                         and (jb.DATA_DIR / "BRO-LASER-L2805.pdf").is_file(), "brochure PDFs not present")
+    def test_shared_column_model_dropped_real_pdf(self):
+        """공유 열 MFC-T930DW/MFC-T935DW: 대상 밖 MFC-T935DW 이름만 빠지고 값·다른 열은 그대로."""
+        from pipelines.jb import brochure
+        T = "BRO-INKJET-T830"
+        pages = brochure.convert()
+        records = [r for pg in pages for r in pg["records"]]
+        children, parents, excluded, _ = brochure.build_chunks(records, pages)
+        # (a) 어느 청크의 text·applicable_models에도 MFC-T935DW 없음
+        for c in children + parents:
+            with self.subTest(chunk=c["chunk_id"]):
+                self.assertNotIn("MFC-T935DW", c["text"])
+                self.assertNotIn("MFC-T935DW", c["embed_text"])
+                self.assertNotIn("MFC-T935DW", c["applicable_models"] + c["raw_models"])
+                self.assertNotIn("MFC-T935DW", c["chunk_id"])
+        # 이름 제거 전 출력 = MFC-T935DW도 대상으로 두고 만든 사양표 청크
+        with patch.dict(brochure.TARGETS, {T: brochure.TARGETS[T] + ["MFC-T935DW"]}):
+            before, _, _ = brochure.build_spec_chunks(records)
+        before = {c["chunk_id"]: c["text"] for c in before}
+        after = {c["chunk_id"]: c["text"] for c in children if c["content_kind"] == "spec"}
+        self.assertEqual(len(before), len(after))
+        strip = lambda s: s.replace("MFC-T930DW/MFC-T935DW", "MFC-T930DW").replace(", MFC-T935DW", "")
+        # (b) MFC-T930DW 7쪽 청크: 이름만 빼고 원래와 같음
+        t930 = sorted(k for k in after if k.startswith(f"{T}#p7#") and k.endswith("#MFC-T930DW"))
+        self.assertEqual(len(t930), 11)
+        for cid in t930:
+            with self.subTest(chunk=cid):
+                old = before[cid.replace("#MFC-T930DW", "#MFC-T930DW/MFC-T935DW")]
+                self.assertIn("MFC-T930DW/MFC-T935DW 제품 브로슈어 사양표", old)
+                self.assertEqual(after[cid], strip(old))
+        t930_text = "\n".join(after[k] for k in t930)
+        for v in ("그룹 다이얼: 최대 6개 그룹", "9.7kg", "(DCP-T830DW, MFC-T930DW의 경우 블랙 1병 추가 제공)"):
+            self.assertIn(v, t930_text)
+        # (c) 다른 열 청크(DCP-T830DW, p6 DCP-T730DW, 레이저 MFC-L2805DW)는 그대로.
+        #     단 DCP-T830DW 소모품 값의 같은 나열 문구에서도 MFC-T935DW만 빠진다
+        others = [k for k in after if k not in t930]
+        for cid in others:
+            with self.subTest(chunk=cid):
+                if cid == f"{T}#p7#supplies#DCP-T830DW":
+                    self.assertIn(", MFC-T935DW의 경우", before[cid])
+                    self.assertEqual(after[cid], strip(before[cid]))
+                else:
+                    self.assertEqual(after[cid], before[cid])
+        # 기록: excluded kind "shared_column_model", 원래 값은 raw_value에
+        shared = sorted((e["column_models"], e["kept"], e["dropped"], len(e["values"]))
+                        for e in excluded if e["kind"] == "shared_column_model")
+        self.assertEqual(shared, [(["DCP-T830DW"], ["DCP-T830DW"], ["MFC-T935DW"], 1),
+                                  (["MFC-T930DW", "MFC-T935DW"], ["MFC-T930DW"], ["MFC-T935DW"], 1)])
+        for e in excluded:
+            if e["kind"] == "shared_column_model":
+                self.assertEqual((e["document_id"], e["pdf_page"]), (T, 7))
+                self.assertIn(", MFC-T935DW의 경우", e["values"][0]["raw_value"])
+        # spec_rows 레코드 자체(값·raw)는 바뀌지 않음
+        self.assertTrue(any("MFC-T935DW의 경우" in r["value"] for r in records))
 
     def test_cover_tags_all_targets_and_plus_after_paper_size(self):
         from pipelines.jb.brochure import PLine, build_promo_page
