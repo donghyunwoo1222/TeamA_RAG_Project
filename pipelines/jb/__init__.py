@@ -293,6 +293,8 @@ DEFAULTS = {
     # slots are filled in retrieval order (page dedup, EVIDENCE_K cap). No / malformed line, LLM or score
     # abstention -> retrieval order. Read at answer time. Comparison: artifacts/stage4_cited_evidence.md.
     # Default "cited_first" since stage-4 Step 7 (artifacts/stage4_summary.md).
+    # "cited_span" (stage-5, off) = cited_first, then the other pages of cited multi-page parents (up to
+    # SPAN_EXTRA_PAGES each) before the retrieval fill (artifacts/stage5_evidence.md). Compound: as cited_first.
     "evidence_order": "cited_first",
     # Same-question cache (stage-4 Step 4, pipelines/jb/cache.py; data/.cache/jb/, never data/.indexes/jb/).
     # query_embedding: key (normalised question, embedding model, index_run_id). answer: key (normalised
@@ -453,7 +455,7 @@ MAX_COMPOUND_LLM_K = 8
 # "answer_parts" (compound Step 4, optional, default False): when the compound search ran, the answer call gets
 # the "[답할 항목] (1) ... (2) ..." list, generate.PROMPT_RULE_COMPOUND and "(항목 n)" evidence tags.
 COMPOUND_START_LIMIT_S = 20.0   # rewrite + embeddings took longer than this: whole-question search instead
-EVIDENCE_ORDERS = ("retrieval", "cited_first")
+EVIDENCE_ORDERS = ("retrieval", "cited_first", "cited_span")
 EVIDENCE_PAGE_RULES = ("start", "answer_match")
 MANUAL_CHUNKS_FILE = ARTIFACTS / "chunks.jsonl"
 MANUAL_PARENTS_FILE = ARTIFACTS / "chunks_B.jsonl"
@@ -3131,7 +3133,30 @@ def label_table_cells(text):
 
 def cite_mode():
     """True when the answer prompt asks for the citation line (DEFAULTS read at call time)."""
-    return DEFAULTS.get("evidence_order", "retrieval") == "cited_first"
+    return DEFAULTS.get("evidence_order", "retrieval") in ("cited_first", "cited_span")
+
+
+SPAN_EXTRA_PAGES = 2       # cited_span: at most this many other pages per cited multi-page parent
+
+
+def span_pages(cited, index, per_parent=SPAN_EXTRA_PAGES):
+    """Other PDF pages of the cited multi-page parents (citation order, ascending page, at most `per_parent`
+    each), as evidence items; the page already reported for the item is skipped. evidence_order "cited_span"
+    (stage5_evidence.md: EXP-030 cited p.622-624 / gold p.623, EXP-067 p.32-33 / p.33, EXP-077 QSG p.3-4 /
+    p.4, EXP-048 p.41-43 / p.42)."""
+    out = []
+    for item in cited:
+        parent = index.parents.get(item.get("parent_chunk_id")) if index is not None else None
+        if not parent:
+            continue
+        start = parent.get("pdf_page_start")
+        end = parent.get("pdf_page_end") or start
+        if start is None or end is None or end <= start:
+            continue
+        pages = [p for p in range(int(start), int(end) + 1) if p != item.get("pdf_page")][:per_parent]
+        out.extend({"document_id": item["document_id"], "pdf_page": p, "printed_page": None,
+                    "parent_chunk_id": item.get("parent_chunk_id")} for p in pages)
+    return out
 
 
 # Citation at the end of the answer: "근거: [2][7]" (also "[2], [7]", "[2, 7]", markdown bold around the
@@ -3171,12 +3196,15 @@ def parse_cited(text, count):
     return rest, info
 
 
-def cited_evidence(evidence, llm_evidence, numbers, limit=EVIDENCE_K):
+def cited_evidence(evidence, llm_evidence, numbers, limit=EVIDENCE_K, index=None):
     """Response evidence with the cited LLM evidence (1-based `numbers`, citation order) first, then the
     retrieval-order `evidence`; distinct (document_id, pdf_page), at most `limit`. A cited attached
-    neighbor (attach_neighbors) brings its own page."""
+    neighbor (attach_neighbors) brings its own page. With `index` (evidence_order "cited_span"), the
+    other pages of cited multi-page parents (span_pages) come right after the cited pages."""
     cited = [llm_evidence[n - 1] for n in numbers if 1 <= n <= len(llm_evidence)]
     cited = [item for item in cited if item.get("pdf_page") is not None]
+    if index is not None:
+        cited = merge_evidence(cited, span_pages(cited, index), limit)
     return merge_evidence(cited, evidence, limit)
 
 
@@ -4484,7 +4512,11 @@ def _answer(question, request_id, started, state):
                                 evidence, cited_from, generated["cited"], part_pages, part_owners,
                                 compound["min_pages_per_part"])
                         else:
-                            evidence = cited_evidence(evidence, cited_from, generated["cited"])
+                            span = DEFAULTS.get("evidence_order") == "cited_span"
+                            evidence = cited_evidence(evidence, cited_from, generated["cited"],
+                                                      index=index if span else None)
+                            if span:
+                                order["mode"] = "cited_span"
                         order["applied"] = True
                     record["evidence_order"] = order
                 # after the cited pages were matched on the LLM's own text; evidence / usage unchanged
