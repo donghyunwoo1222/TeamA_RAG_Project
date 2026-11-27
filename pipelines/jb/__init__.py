@@ -113,7 +113,9 @@ QUIET_MODE_OFF = re.compile(r"(?:정숙|저소음)\s*모드[^.?!]{0,12}?(?:꺼|�
 RETRIEVERS = ("vector", "hybrid")
 DEFAULTS = {
     "retriever": "hybrid",        # OpenAI: B 1:1 MRR 0.644 vs A 0.598 on the extended set (gap > 0.02 -> B)
-    "chunking": "Dp_qsg",      # D′ manual chunks + QSG step chunks; QSG supplement remains off per Q7.
+    # D′ manual chunks + QSG step chunks + brochure chunks (Dp_qsg_bro, 11/27 after Day-4 FINALIZED; Day-5 adds
+    # the brochures). Previous: "Dp_qsg" (backup index data/.indexes/jb_backup_20261127).
+    "chunking": "Dp_qsg_bro",
     "embedder": "openai",
     "hybrid": {"k_rrf": 60, "candidates": 50, "weights": [1, 1], "multi_model": "union"},
     # LLM re-ranking, search C′ (stage-4 Step 6, pipelines/jb/rerank.py). None = off (Hybrid order, search B).

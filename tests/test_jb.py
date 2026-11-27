@@ -3543,8 +3543,8 @@ class BrochureMergedChunkingTests(unittest.TestCase):
     """Brochure Step 4: chunking "Dp_qsg_bro" = Dp_qsg files + brochure chunk files (bytes unchanged)."""
 
     def test_chunkings_and_defaults(self):
-        self.assertEqual(jb.DEFAULTS["chunking"], "Dp_qsg")
-        self.assertEqual((jb.CHUNKS_FILE, jb.PARENTS_FILE), jb.CHUNKINGS["Dp_qsg"])
+        self.assertEqual(jb.DEFAULTS["chunking"], "Dp_qsg_bro")                  # 11/27: brochures in
+        self.assertEqual((jb.CHUNKS_FILE, jb.PARENTS_FILE), jb.CHUNKINGS["Dp_qsg_bro"])
         self.assertEqual([p.name for p in jb.chunking_files("Dp_qsg_bro")],
                          ["chunks_Dp_qsg_bro.jsonl", "chunks_B_qsg_bro.jsonl"])
         with self.assertRaises(ValueError):
@@ -3556,7 +3556,9 @@ class BrochureMergedChunkingTests(unittest.TestCase):
         with patch.object(jb, "CHUNKING", "Dp_qsg_bro"), patch.object(jb, "CHUNKS_FILE", files[0]), \
                 patch.object(jb, "PARENTS_FILE", files[1]):
             jb.check_defaults()
-        with patch.object(jb, "CHUNKING", "Dp_qsg_bro"):  # files still the Dp_qsg pair
+        old = jb.CHUNKINGS["Dp_qsg"]
+        with patch.object(jb, "CHUNKING", "Dp_qsg_bro"), patch.object(jb, "CHUNKS_FILE", old[0]), \
+                patch.object(jb, "PARENTS_FILE", old[1]):  # files still the Dp_qsg pair
             with self.assertRaisesRegex(ValueError, "Dp_qsg_bro"):
                 jb.check_defaults()
         with patch.object(jb, "CHUNKING", "Dx"):
