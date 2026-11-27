@@ -296,6 +296,7 @@ DEFAULTS = {
     # "cited_span" (stage-5, off) = cited_first, then the other pages of cited multi-page parents (up to
     # SPAN_EXTRA_PAGES each) before the retrieval fill (artifacts/stage5_evidence.md). Compound: as cited_first.
     "evidence_order": "cited_first",
+    "vector_backend": "numpy",  # stage-5 WP6: "chroma" = Hybrid Vector stage via vectordb.py (artifacts/stage5_vectordb.md)
     # Same-question cache (stage-4 Step 4, pipelines/jb/cache.py; data/.cache/jb/, never data/.indexes/jb/).
     # query_embedding: key (normalised question, embedding model, index_run_id). answer: key (normalised
     # question, index_run_id, prompt version + hash, config hash) -> whole response; a hit sends tokens 0 and
@@ -1028,7 +1029,11 @@ def current_index():
     path = index_path()
     if not path.is_file():
         raise FileNotFoundError(f"{path} missing. Run python main.py --pipeline jb --build first.")
-    return load_index(path, path.stat().st_mtime_ns)
+    index = load_index(path, path.stat().st_mtime_ns)
+    if DEFAULTS.get("vector_backend", "numpy") != "numpy":
+        from pipelines.jb import vectordb
+        return vectordb.with_backend(index, DEFAULTS["vector_backend"])
+    return index
 
 
 @lru_cache(maxsize=2)

@@ -185,6 +185,16 @@ parts가 1개이거나, 분해 호출이 실패하거나, 리라이트와 임베
 - 제출 전에 캐시를 켰다면 `data/.cache/jb/`를 비울지 정합니다(같은 문항이 이전 답 그대로 나감). 기본값은 꺼져 있습니다.
 - 캐시는 제출 색인 폴더 `data/.indexes/jb/`에 쓰지 않으므로, 캐시를 지워도 색인은 그대로입니다.
 
+### 비교 벡터 DB: Chroma (옵션, 기본 꺼짐, 근거 `artifacts/stage5_vectordb.md`)
+
+`DEFAULTS["vector_backend"]`가 `"numpy"`(기본)이면 지금과 같고, `"chroma"`이면 Hybrid의 Vector 단계만 `vectordb.py`(Chroma, 코사인, `data/.vectordb/jb/`)로 바뀝니다. BM25·RRF는 그대로입니다. 색인의 임베딩을 그대로 복사하므로 임베딩 API를 다시 호출하지 않습니다. `chromadb` 패키지가 필요합니다.
+
+```powershell
+.venv/Scripts/python.exe -m pip install chromadb                          # 1회 (사람)
+.venv/Scripts/python.exe -m unittest tests.test_jb.VectorDBTest           # 가짜 색인으로 numpy와 상위 결과 일치 확인
+.venv/Scripts/python.exe -W ignore -m pipelines.jb.artifacts.stage5_vectordb --ef 200   # 동등성·속도·크기 -> data/.eval/stage5/vectordb/
+```
+
 ## 공식 제출 실행
 
 규칙은 [공식 제출·평가 규칙](../../docs/official-submission.md), 절차는 [사전 테스트·첫 공식 제출 준비](../../docs/jb-preflight-tasks.md) 4절, 기록은 [제출 기록](../../docs/submissions.md)에 둡니다. 서버 PC에서 저장소 루트 기준으로 실행합니다.
