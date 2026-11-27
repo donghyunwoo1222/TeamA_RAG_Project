@@ -389,6 +389,12 @@ DEFAULTS = {
     # the question models, is appended at the end (at most max_added; outside MAX_EXTRA_SLOTS).
     # None = off. Log: record["section_next"] {"added"}, record["assist"]["section_next"].
     "section_next": {"max_added": 1},
+    # Prerequisite link (11/27, portal P1127-04): a sent manual procedure page that says something must be done
+    # first ("다른 팩스 기기로 팩스를 전송하기 전에 기지국 ID를 설정해야 합니다", p.452) has that action turned into the
+    # same document's parent titled "<object> <verb>" ("기지국 ID 설정", p.549: [초기 설정] > [스테이션 ID]) when the
+    # question asks what to set first or its path. Top-3 sent parents only; at most max_added; outside
+    # MAX_EXTRA_SLOTS. None = off. Log: record["prereq_link"], record["assist"]["prereq_link"].
+    "prereq_link": {"max_added": 1},
     # Chain link (11/27, docs/jb-chain-link-tasks.md Step 1): for a chained question (count_asks >= 2 or CHAIN_ASK)
     # with question models, a manual troubleshooting-table parent in the LLM evidence (after bm25_slot) has the
     # "관련 정보: <절 제목>" links of the symptom group that best matches the question (BM25 token overlap >= 2)
@@ -472,6 +478,7 @@ ENV_SWITCHES = {   # env name -> (DEFAULTS key, kind)
     "JB_BM25_SLOT": ("bm25_slot", "count"),              # 0 = off, n = BM25 top n parents
     "JB_CHAIN_LINK": ("chain_link", "switch"),
     "JB_SECTION_NEXT": ("section_next", "switch"),
+    "JB_PREREQ_LINK": ("prereq_link", "switch"),
     "JB_SPEC_MAIN_ROW": ("spec_main_row", "switch"),
     "JB_QUERY_SYNONYMS": ("query_synonyms", "switch"),
     "JB_PAGE_ROUTE": ("page_route", "switch"),
@@ -484,7 +491,7 @@ ENV_SWITCHES = {   # env name -> (DEFAULTS key, kind)
 ENV_ON = {   # value for "on" when the DEFAULTS value is off (None / False)
     "doc_hint": {"brochure": True}, "sibling_parents": {"max_added": 2}, "table_labels": True,
     "bm25_slot": {"top": 1}, "chain_link": {"max_added": 1}, "section_next": {"max_added": 1},
-    "spec_main_row": True, "query_synonyms": True,
+    "prereq_link": {"max_added": 1}, "spec_main_row": True, "query_synonyms": True,
     "page_route": {"max_added": 2}, "router": {"routes": ["qsg", "brochure"], "per_route": 1},
     "followup": {"add": 2}, "abstain_retry": {"next": 4, "depth": 20}, "out_of_scope_note": True,
     "brochure_list_note": True,
@@ -2321,7 +2328,8 @@ def pin_slots(items, pids, sent):
     return keep[:at] + pinned + keep[at:]
 
 
-ASSIST_KEYS = ("page_route", "router", "ask_slots", "bm25_slot", "chain_link", "section_next", "spec_main_row",
+ASSIST_KEYS = ("page_route", "router", "ask_slots", "bm25_slot", "chain_link", "prereq_link", "section_next",
+               "spec_main_row",
                "followup", "abstain_retry")
 
 
@@ -2859,6 +2867,64 @@ def action_titles(row, titles):
     return out
 
 
+PREREQ_ASK = re.compile(r"미리|먼저|사전에|해\s*둘|해야\s*할|설정해야|경로")
+PREREQ_SENTENCE = re.compile(r"(?:전에|먼저|미리|우선).{0,60}해야|해야\s*합니다")
+
+
+def prereq_links(question, evidence, parents, targets, max_added=1):
+    """(LLM evidence, log) for DEFAULTS["prereq_link"]: in the sent manual parents that are not
+    troubleshooting tables, a "…해야 합니다" / "…전에 …해야" sentence whose action phrase ("기지국 ID를 설정해야")
+    names a parent title of the same document ("기지국 ID 설정", models overlapping `targets`) gets that parent
+    appended at the end (at most max_added; nothing earlier moves). Only for a question that asks what to do
+    first / its path (PREREQ_ASK). log: {"actions": [{"phrase", "title", "parent", "source"}], "added", "covered"}
+    or {"applied": False, "reason"}."""
+    targets = set(targets or ())
+    if not targets:
+        return list(evidence), {"applied": False, "reason": "no_targets"}
+    if not PREREQ_ASK.search(question or ""):
+        return list(evidence), {"applied": False, "reason": "no_prereq_ask"}
+    present = {item.get("parent_chunk_id") for item in evidence}
+    log = {"actions": [], "added": [], "covered": []}
+    added = []
+    eligible_by_doc = {}
+    for item in list(evidence):          # all sent parents (P1127-04: p.452 was the 4th)
+        pid = item.get("parent_chunk_id")
+        record = item.get("_record") or parents.get(pid) or {}
+        doc = str(record.get("document_id") or "")
+        if not doc.startswith("MAN-") or is_trouble_table(record):
+            continue
+        if doc not in eligible_by_doc:
+            eligible = {}
+            for p in parents.values():
+                title = p.get("title")
+                if p.get("document_id") == doc and title and targets & set(p.get("applicable_models") or ()):
+                    key = (p.get("pdf_page_start") or 0, p["chunk_id"])
+                    if title not in eligible or key < (eligible[title].get("pdf_page_start") or 0,
+                                                       eligible[title]["chunk_id"]):
+                        eligible[title] = p
+            eligible_by_doc[doc] = eligible
+        eligible = eligible_by_doc[doc]
+        for sentence in CHAIN_SENTENCE_SPLIT.split(record.get("text") or ""):
+            if not PREREQ_SENTENCE.search(sentence):
+                continue
+            for phrase, title in action_titles(sentence, eligible):
+                parent = eligible[title]
+                if title == (record.get("title") or "").strip():
+                    continue
+                log["actions"].append({"phrase": phrase, "title": title, "parent": parent["chunk_id"], "source": pid})
+                if parent["chunk_id"] in present:
+                    log["covered"].append(parent["chunk_id"])
+                    continue
+                if len(added) >= max_added:
+                    continue
+                added.append({"chunk_id": None, "parent_chunk_id": parent["chunk_id"], "document_id": doc,
+                              "pdf_page": parent.get("pdf_page_start"), "printed_page": parent.get("printed_page_start"),
+                              "parent_pdf_page": parent.get("pdf_page_start"), "prereq_of": pid, "_record": parent})
+                present.add(parent["chunk_id"])
+                log["added"].append(parent["chunk_id"])
+    return list(evidence) + added, log
+
+
 def is_trouble_table(record):
     """A manual's troubleshooting-table parent: "MAN-" document, "|" table rows, and a problem word
     (CHAIN_TABLE_WORDS) in its section_path or title. A "관련 정보" link is not needed (Step 2: a table without
@@ -2959,7 +3025,8 @@ def chain_links(question, evidence, parents, targets, max_added=2, tokenize=None
     for i, links in enumerate(group["links"]):
         others = set().union(*(t for j, t in enumerate(row_tokens) if j != i))
         only = row_tokens[i] - others - symptom_tokens
-        is_mentioned = bool(only & done_tokens)
+        # 2+ row-only tokens in the statements (P1127-03: the single word "용지" skipped the paper-type link)
+        is_mentioned = len(only & done_tokens) >= 2
         (mentioned if is_mentioned else fresh).extend(links)
         (act_mentioned if is_mentioned else act_fresh).extend(action_titles(group["rows"][i], eligible))
     ordered = list(dict.fromkeys(fresh + [t for t in mentioned if t not in fresh]))
@@ -3478,7 +3545,8 @@ def compound_retry(question, first, base, compound, index, targets, record, star
 _ENCODING = []          # [tiktoken encoding or None]; a failed load is remembered (no download per question)
 
 
-FOLLOWUP_MISSING = re.compile(r"확인되지\s*않|나와\s*있지\s*않|확인할\s*수\s*없")
+# 11/27 portal: P1127-17 / P1127-11 wrote "설명되어 있지 않습니다" / "안내되어 있지 않습니다" (no follow-up ran)
+FOLLOWUP_MISSING = re.compile(r"확인되지\s*않|나와\s*있지\s*않|확인할\s*수\s*없|설명되어\s*있지\s*않|안내되어\s*있지\s*않")
 FOLLOWUP_CLEAN = re.compile(r"설명서(?:에서|에는|의)?|확인되지\s*않습니다|나와\s*있지\s*않습니다|확인할\s*수\s*없습니다|[*:]")
 FOLLOWUP_TERM = re.compile(r"\*\*([^*>\n]{2,30})\*\*")
 
@@ -4220,6 +4288,16 @@ def _answer(question, request_id, started, state):
                                                 "covered": list(record["chain_link"]["covered"])}
                 except Exception as error:  # noqa: BLE001  the link must not break the answer
                     record["chain_link"] = {"error": error_text(error)}
+            prereq = DEFAULTS.get("prereq_link")
+            if prereq and not compound:
+                try:
+                    llm_evidence, record["prereq_link"] = prereq_links(
+                        question, llm_evidence, parents, result.get("targets") or (), int(prereq.get("max_added", 1)))
+                    if record["prereq_link"].get("added"):
+                        assist["prereq_link"] = {"added": list(record["prereq_link"]["added"]),
+                                                 "covered": list(record["prereq_link"]["covered"])}
+                except Exception as error:  # noqa: BLE001  the link must not break the answer
+                    record["prereq_link"] = {"error": error_text(error)}
             nxt = DEFAULTS.get("section_next")
             if nxt and not compound:
                 try:

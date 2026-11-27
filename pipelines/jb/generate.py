@@ -43,7 +43,7 @@ REASONING_EFFORT = "low"
 
 
 # Step 4 prompt rules (D1 baseline review): appended to the base prompt for "v2". "v1" = base prompt only.
-PROMPT_VERSIONS = ("v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9")
+PROMPT_VERSIONS = ("v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10")
 PROMPT_RULES_V2 = (
     "질문이 묻는 장치·기능이 근거상 [질문 모델]에 없으면, 없다고 답하고 근거에 나온 그 모델의 대체 장치·방법을 "
     "근거대로 안내하세요.",
@@ -148,7 +148,24 @@ if ANSWER_PROMPT_V8.count(_V8_RULE2_END) != 1 or ANSWER_PROMPT_V8.count(_V8_RULE
     raise ValueError("v9: v8 rule 2 / rule 3 anchor not found exactly once")
 ANSWER_PROMPT_V9 = (ANSWER_PROMPT_V8.replace(_V8_RULE2_END, _V8_RULE2_END + V9_RULE2_ADD)
                     .replace(_V8_RULE3_END, _V8_RULE3_END + V9_RULE3_ADD))
-COMPACT_PROMPTS = {"v6": ANSWER_PROMPT_V6, "v7": ANSWER_PROMPT_V7, "v8": ANSWER_PROMPT_V8, "v9": ANSWER_PROMPT_V9}
+# v10 (11/27 portal, 18:41 run): v9 + rules 12-14. 12: every branch of a procedure ("모든 선이 선명하면 … / 누락된
+# 선이 있으면 …") and its closing advice ("여러 번 청소해도 개선되지 않으면 특수 청소"), and every way the evidence
+# gives ("또한 네트워크 구성 보고서에서 …") - P1127-01, P1127-09. 13: a question condition (size / count / model)
+# that falls under a limit sentence of the evidence ("297mm보다 큰 문서는 한 번에 한 페이지만") gets that limit
+# (P1127-08: Legal 355.6 mm, "5장 한 번에" was wrong). 14: v7 rule 10's first half - when the value the whole
+# question asks for is missing, [NO_ANSWER] alone, no related information after a refusal (P1127-30 trap).
+PROMPT_RULES_V10 = (
+    "\n12. 절차에 경우 나눔('…하면 …, …하면 …')이 있으면 모든 경우를 쓰고, 절차 끝의 후속 안내('여러 번 …해도 "
+    "개선되지 않으면 …')도 쓰세요. 근거가 같은 일을 하는 방법을 여러 개 말하면('또한 …에서도 확인할 수 있습니다') "
+    "모두 쓰세요."
+    "\n13. 질문의 조건(용지·문서 크기, 매수, 모델)이 근거의 제한 문장(예: '297mm보다 큰 문서는 한 번에 한 페이지만')에 "
+    "해당하면 그 제한을 적용해 답하세요."
+    "\n14. 질문 전체가 묻는 값이나 기능이 근거에 없으면 '확인되지 않습니다'라고 쓰고 관련 정보를 덧붙이지 말고 "
+    "[NO_ANSWER]만 출력하세요. 여러 항목 중 일부만 없을 때는 규칙 3대로 그 부분만 확인되지 않는다고 쓰세요."
+)
+ANSWER_PROMPT_V10 = ANSWER_PROMPT_V9 + PROMPT_RULES_V10
+COMPACT_PROMPTS = {"v6": ANSWER_PROMPT_V6, "v7": ANSWER_PROMPT_V7, "v8": ANSWER_PROMPT_V8, "v9": ANSWER_PROMPT_V9,
+                   "v10": ANSWER_PROMPT_V10}
 
 # Stage-4 Step 3 (cited evidence): the evidence blocks are numbered [1]..[N] and the model ends its answer
 # with one line naming the blocks it used ("근거: [2][7]"). jb.parse_cited() reads and removes that line.
