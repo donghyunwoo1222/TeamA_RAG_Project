@@ -273,8 +273,9 @@ class HybridRetriever:
     def config(self):
         return {"k_rrf": self.k_rrf, "candidates": self.candidates, "weights": list(self.weights)}
 
-    def search(self, query, mask=None, k=10, query_vector=None, detail=None):
-        bm, t_bm = timed(self.bm25.search, query, mask, self.candidates)
+    def search(self, query, mask=None, k=10, query_vector=None, detail=None, bm25_query=None):
+        # bm25_query: BM25-only query text (synonyms appended); the Vector stage keeps `query` / query_vector.
+        bm, t_bm = timed(self.bm25.search, query if bm25_query is None else bm25_query, mask, self.candidates)
         if query_vector is None:
             query_vector, t_emb = timed(self.vector.embedder.embed_query, query)
         else:
@@ -385,9 +386,9 @@ class RerankRetriever:
     def config(self):
         return {**self.hybrid.config(), "rerank": self.reranker.config()}
 
-    def search(self, query, mask=None, k=10, query_vector=None, detail=None):
+    def search(self, query, mask=None, k=10, query_vector=None, detail=None, bm25_query=None):
         fused = self.hybrid.search(query, mask, max(k, self.reranker.top_n), query_vector=query_vector,
-                                   detail=detail)
+                                   detail=detail, bm25_query=bm25_query)
         ranked, seconds = timed(self.reranker.rerank, query, fused, self.texts)
         if detail is not None:
             detail.setdefault("stages", {})["rerank"] = ranked[:self.reranker.top_n]
@@ -444,7 +445,7 @@ def ensure_model_coverage(ranked, per_model, chunks, parents, models, k=EVIDENCE
 
 
 def search_question(retriever, query, chunks, parents, models=None, k=10, query_vector=None,
-                    multi_model="per_model", detail=None):
+                    multi_model="per_model", detail=None, bm25_query=None):
     """Hybrid search for one question with the model filter.
 
     models empty/None: no filter. One model, or multi_model="union": one search with the union
@@ -452,17 +453,20 @@ def search_question(retriever, query, chunks, parents, models=None, k=10, query_
     that model only), the per-model lists fused with plain RRF (same k_rrf), then
     ensure_model_coverage so each model has evidence in the top 5 parents. `detail` also gets
     detail["per_model"] = {model: [(chunk_index, score)]} and detail["promoted"].
+    bm25_query: the BM25 stage's query text (None = `query`); the Vector stage keeps `query`.
     """
     models = sorted(models or ())
+    extra = {} if bm25_query is None else {"bm25_query": bm25_query}
     if len(models) < 2 or multi_model == "union":
-        return retriever.search(query, model_mask(chunks, models), k, query_vector=query_vector, detail=detail)
+        return retriever.search(query, model_mask(chunks, models), k, query_vector=query_vector, detail=detail,
+                                **extra)
     if multi_model != "per_model":
         raise ValueError(f"multi_model must be one of {MULTI_MODEL_MODES}")
     per_model = {}
     for model in models:
         sub = {} if detail is not None else None
         per_model[model] = retriever.search(query, model_mask(chunks, [model]), retriever.candidates,
-                                            query_vector=query_vector, detail=sub)
+                                            query_vector=query_vector, detail=sub, **extra)
         if detail is not None:
             for stage, ranked in sub["stages"].items():
                 detail.setdefault("stages", {})[f"{stage}[{model}]"] = ranked
