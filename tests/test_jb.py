@@ -3437,7 +3437,7 @@ class BrochureChunkTest(unittest.TestCase):
                 self.assertNotIn("MFC-T935DW", c["chunk_id"])
         # 이름 제거 전 출력 = MFC-T935DW도 대상으로 두고 만든 사양표 청크
         with patch.dict(brochure.TARGETS, {T: brochure.TARGETS[T] + ["MFC-T935DW"]}):
-            before, _, _ = brochure.build_spec_chunks(records)
+            before, _, _ = brochure.build_spec_chunks(brochure.apply_cell_notes(records))
         before = {c["chunk_id"]: c["text"] for c in before}
         after = {c["chunk_id"]: c["text"] for c in children if c["content_kind"] == "spec"}
         self.assertEqual(len(before), len(after))
@@ -3474,6 +3474,52 @@ class BrochureChunkTest(unittest.TestCase):
                 self.assertIn(", MFC-T935DW의 경우", e["values"][0]["raw_value"])
         # spec_rows 레코드 자체(값·raw)는 바뀌지 않음
         self.assertTrue(any("MFC-T935DW의 경우" in r["value"] for r in records))
+
+    @unittest.skipUnless((jb.DATA_DIR / "BRO-INKJET-T830.pdf").is_file()
+                         and (jb.DATA_DIR / "BRO-LASER-L2805.pdf").is_file(), "brochure PDFs not present")
+    def test_cell_notes_real_pdf(self):
+        """CELL_NOTES: MFC-T930DW 7쪽 팩스 칸에만 설명이 붙고, 키 불일치는 BrochureError, 다른 칸은 그대로."""
+        from pipelines.jb import brochure
+        T = "BRO-INKJET-T830"
+        pages = brochure.convert()
+        records = [r for pg in pages for r in pg["records"]]
+        children, _, _, _ = brochure.build_chunks(records, pages)
+        after = {c["chunk_id"]: c["text"] for c in children if c["content_kind"] == "spec"}
+        before = {c["chunk_id"]: c["text"] for c in brochure.build_spec_chunks(records)[0]}
+        old, new = "A4, LTR, LEGAL(ADF 사용 시)", "A4, LTR, LEGAL(ADF 사용 시) [ADF 사용 시 조건은 LEGAL에만 표기됨]"
+        # (a) 설명이 붙은 청크는 MFC-T930DW 7쪽 팩스 청크 하나
+        changed = sorted(k for k in after if after[k] != before[k])
+        self.assertEqual(len(changed), 1)
+        cid = changed[0]
+        self.assertTrue(cid.startswith(f"{T}#p7#") and cid.endswith("#MFC-T930DW"), cid)
+        self.assertIn(f"최대 팩스 크기: {new}", after[cid])
+        self.assertEqual(after[cid], before[cid].replace(f"최대 팩스 크기: {old}", f"최대 팩스 크기: {new}"))
+        # (c) DCP-T830DW 팩스 청크는 "미지원" 그대로
+        fax830 = cid.replace("#MFC-T930DW", "#DCP-T830DW")
+        self.assertIn("최대 팩스 크기: 미지원", after[fax830])
+        self.assertEqual(after[fax830], before[fax830])
+        # 원래 값은 raw_value에, 입력 레코드는 불변
+        noted = [r for r in brochure.apply_cell_notes(records) if "raw_value" in r]
+        self.assertEqual([(r["label"], r["raw_value"], r["value"]) for r in noted],
+                         [("최대 팩스 크기", old, new)])
+        self.assertFalse(any(r["value"] == new for r in records))
+        # (b) 키 불일치(값이 PDF에서 바뀜) → BrochureError
+        bad = {(T, 7, "최대 팩스 크기", "A4, LTR(ADF 사용 시)"): "x"}
+        with patch.dict(brochure.CELL_NOTES, bad, clear=True):
+            with self.assertRaisesRegex(brochure.BrochureError, "CELL_NOTES"):
+                brochure.build_chunks(records, pages)
+
+    def test_cell_notes_unit(self):
+        from pipelines.jb.brochure import BrochureError, apply_cell_notes
+        rec = lambda lb, v: {"document_id": "D", "pdf_page": 7, "label": lb, "value": v}
+        rows = [rec("팩스", "A, B(조건)"), rec("다른", "A, B(조건)")]
+        out = apply_cell_notes(rows, {("D", 7, "팩스", "A, B(조건)"): "A, B(조건) [B에만]"})
+        self.assertEqual([r["value"] for r in out], ["A, B(조건) [B에만]", "A, B(조건)"])
+        self.assertEqual(out[0]["raw_value"], "A, B(조건)")
+        self.assertNotIn("raw_value", out[1])
+        self.assertEqual(rows[0]["value"], "A, B(조건)")
+        with self.assertRaises(BrochureError):
+            apply_cell_notes(rows, {("D", 7, "팩스", "A, B"): "x"})
 
     def test_cover_tags_all_targets_and_plus_after_paper_size(self):
         from pipelines.jb.brochure import PLine, build_promo_page

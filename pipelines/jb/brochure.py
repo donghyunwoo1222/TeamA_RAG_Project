@@ -791,8 +791,8 @@ def clean_shared_models(doc_id, pno, rows, keep):
             entry = log.setdefault(col, {"dropped": [], "values": []})
             entry["dropped"] += dropped
             entry["values"].append({"section": r["section"], "label": r["label"],
-                                    "raw_value": r["value"], "value": value})
-            r = {**r, "value": value, "raw_value": r["value"]}
+                                    "raw_value": r.get("raw_value", r["value"]), "value": value})
+            r = {**r, "value": value, "raw_value": r.get("raw_value", r["value"])}
         out.append(r)
     excluded = []
     for col in keep:
@@ -808,6 +808,29 @@ def clean_shared_models(doc_id, pno, rows, keep):
             "text": f"{col_name(col)} → {col_name(kept)}; 값 {len(entry['values'])}개에서 "
                     f"{', '.join(entry['dropped']) or '-'} 제거"})
     return out, excluded
+
+
+# (문서, 쪽, 행 이름, 원래 값) 전체 일치 → 칸 값. 괄호 조건이 어느 항목에 붙는지 밝히는 설명만
+# 뒤에 붙인다(원래 문구 유지). 일반 규칙이 아니라 이 칸 하나만. 키가 적용되지 않으면 BrochureError.
+CELL_NOTES = {("BRO-INKJET-T830", 7, "최대 팩스 크기", "A4, LTR, LEGAL(ADF 사용 시)"):
+              "A4, LTR, LEGAL(ADF 사용 시) [ADF 사용 시 조건은 LEGAL에만 표기됨]"}
+
+
+def apply_cell_notes(records, notes=None):
+    """spec_rows 레코드 → CELL_NOTES를 적용한 사본 목록. 원래 값은 사본의 raw_value에 남는다.
+    입력 레코드는 바꾸지 않는다. 적용되지 않은 키가 있으면(PDF 값 변경) BrochureError."""
+    notes = CELL_NOTES if notes is None else notes
+    out, used = [], set()
+    for r in records:
+        key = (r["document_id"], r["pdf_page"], r["label"], r["value"])
+        if key in notes:
+            used.add(key)
+            r = {**r, "value": notes[key], "raw_value": r["value"]}
+        out.append(r)
+    unused = [k for k in notes if k not in used]
+    if unused:
+        raise BrochureError(f"CELL_NOTES 키가 사양표 칸과 일치하지 않음(PDF 변경?): {unused}")
+    return out
 
 
 def build_spec_chunks(records):
@@ -1009,7 +1032,7 @@ def block_texts(page):
 
 def build_chunks(records, pages, data_dir=DATA):
     """→ (children, parents, excluded, review{doc: [str]})."""
-    children, parents, excluded = build_spec_chunks(records)
+    children, parents, excluded = build_spec_chunks(apply_cell_notes(records))
     review = {}
     general = {(pg["document_id"], pg["pdf_page"]): pg["review"]["general"] for pg in pages}
     spec_notes = {}
