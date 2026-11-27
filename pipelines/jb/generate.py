@@ -43,7 +43,7 @@ REASONING_EFFORT = "low"
 
 
 # Step 4 prompt rules (D1 baseline review): appended to the base prompt for "v2". "v1" = base prompt only.
-PROMPT_VERSIONS = ("v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8")
+PROMPT_VERSIONS = ("v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9")
 PROMPT_RULES_V2 = (
     "질문이 묻는 장치·기능이 근거상 [질문 모델]에 없으면, 없다고 답하고 근거에 나온 그 모델의 대체 장치·방법을 "
     "근거대로 안내하세요.",
@@ -134,7 +134,21 @@ ANSWER_PROMPT_V8 = ANSWER_PROMPT_V6 + (
     "\n11. 질문에 [질문 모델]이 아닌 모델(평가 대상이 아닌 모델)이 함께 나오면 그 모델의 값은 쓰지 말고, "
     "그 모델은 답할 수 없다고만 쓰세요. 표 열이나 문구에 함께 적혀 있어도 마찬가지입니다."
 )
-COMPACT_PROMPTS = {"v6": ANSWER_PROMPT_V6, "v7": ANSWER_PROMPT_V7, "v8": ANSWER_PROMPT_V8}
+# v9 (11/27 portal): v8 + two sentences. Rule 2: a step prefixed by a model list ("(DCP-T830DW/DCP-T835DW)")
+# only for a question model in it (P1127-03: the 2nd answer mixed in the T830DW-only [Tray Setting] step).
+# Rule 3: no "확인되지 않습니다" tail when every asked item was answered (P1127-20 ended with one; a portal
+# "partial" is wrong, and the phrase also starts a followup call).
+V9_RULE2_ADD = (" 절차 단계나 문장 앞에 '(DCP-T830DW/DCP-T835DW)'처럼 모델 목록이 붙어 있으면 [질문 모델]이 그 목록에 "
+                "있을 때만 그 단계를 쓰세요.")
+V9_RULE3_ADD = (" 질문한 항목에 모두 답했으면 '설명서에서 확인되지 않습니다'·'설명되어 있지 않습니다' 같은 말을 덧붙이지 "
+                "마세요. 근거에 정말 없는 항목에만 그렇게 쓰세요.")
+_V8_RULE2_END = "모델이 여러 개면 모델별로 답하세요."
+_V8_RULE3_END = "일부만 없으면 그 부분만 '설명서에서 확인되지 않습니다'라고 쓰세요."
+if ANSWER_PROMPT_V8.count(_V8_RULE2_END) != 1 or ANSWER_PROMPT_V8.count(_V8_RULE3_END) != 1:
+    raise ValueError("v9: v8 rule 2 / rule 3 anchor not found exactly once")
+ANSWER_PROMPT_V9 = (ANSWER_PROMPT_V8.replace(_V8_RULE2_END, _V8_RULE2_END + V9_RULE2_ADD)
+                    .replace(_V8_RULE3_END, _V8_RULE3_END + V9_RULE3_ADD))
+COMPACT_PROMPTS = {"v6": ANSWER_PROMPT_V6, "v7": ANSWER_PROMPT_V7, "v8": ANSWER_PROMPT_V8, "v9": ANSWER_PROMPT_V9}
 
 # Stage-4 Step 3 (cited evidence): the evidence blocks are numbered [1]..[N] and the model ends its answer
 # with one line naming the blocks it used ("근거: [2][7]"). jb.parse_cited() reads and removes that line.

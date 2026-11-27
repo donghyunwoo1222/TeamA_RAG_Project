@@ -382,6 +382,13 @@ DEFAULTS = {
     # (base pad cleaning) were hybrid 10th / 34th (the vector search missed both) -> first call [NO_ANSWER].
     # None = off. Log: record["bm25_slot"] {"top", "added", "covered"}, record["assist"]["bm25_slot"].
     "bm25_slot": {"top": 1},
+    # Same-section continuation (11/27, portal P1127-01): a procedure split over parents ("인쇄 품질 확인" p.397#01
+    # ends at step 5 "[No]", p.397#02 goes on "6. 각 색상의 ...") sent only its first part, so the answer ended
+    # "[No] 다음 단계 확인되지 않음". For a sent manual parent, the NEXT parent in file order with the same document
+    # and title, starting on the same or next page, whose body starts at step 2 or later and whose models overlap
+    # the question models, is appended at the end (at most max_added; outside MAX_EXTRA_SLOTS).
+    # None = off. Log: record["section_next"] {"added"}, record["assist"]["section_next"].
+    "section_next": {"max_added": 1},
     # Chain link (11/27, docs/jb-chain-link-tasks.md Step 1): for a chained question (count_asks >= 2 or CHAIN_ASK)
     # with question models, a manual troubleshooting-table parent in the LLM evidence (after bm25_slot) has the
     # "관련 정보: <절 제목>" links of the symptom group that best matches the question (BM25 token overlap >= 2)
@@ -393,7 +400,7 @@ DEFAULTS = {
     # leading words dropped one at a time) equals a parent title are followed too (P1127-02: p.476 "드럼 유니트
     # 내부의 코로나 와이어를 청소합니다" -> "코로나 와이어 청소" p.520); record["chain_link"]["actions"].
     # None = off. Log: record["chain_link"] (chain_links()), record["assist"]["chain_link"] {"added", "covered"}.
-    "chain_link": {"max_added": 2},
+    "chain_link": {"max_added": 1},
     # Chain note (11/27): when chain_link added a parent to the LLM evidence (an evidence item with
     # "chain_link_of"), build_messages() appends CHAIN_NOTE at the end of the user message (after QSG_TROUBLE_NOTE).
     # False = off. Log: record["generation"]["chain_note"].
@@ -464,6 +471,7 @@ ENV_SWITCHES = {   # env name -> (DEFAULTS key, kind)
     "JB_TABLE_LABELS": ("table_labels", "switch"),
     "JB_BM25_SLOT": ("bm25_slot", "count"),              # 0 = off, n = BM25 top n parents
     "JB_CHAIN_LINK": ("chain_link", "switch"),
+    "JB_SECTION_NEXT": ("section_next", "switch"),
     "JB_SPEC_MAIN_ROW": ("spec_main_row", "switch"),
     "JB_QUERY_SYNONYMS": ("query_synonyms", "switch"),
     "JB_PAGE_ROUTE": ("page_route", "switch"),
@@ -475,7 +483,8 @@ ENV_SWITCHES = {   # env name -> (DEFAULTS key, kind)
 }
 ENV_ON = {   # value for "on" when the DEFAULTS value is off (None / False)
     "doc_hint": {"brochure": True}, "sibling_parents": {"max_added": 2}, "table_labels": True,
-    "bm25_slot": {"top": 1}, "chain_link": {"max_added": 2}, "spec_main_row": True, "query_synonyms": True,
+    "bm25_slot": {"top": 1}, "chain_link": {"max_added": 1}, "section_next": {"max_added": 1},
+    "spec_main_row": True, "query_synonyms": True,
     "page_route": {"max_added": 2}, "router": {"routes": ["qsg", "brochure"], "per_route": 1},
     "followup": {"add": 2}, "abstain_retry": {"next": 4, "depth": 20}, "out_of_scope_note": True,
     "brochure_list_note": True,
@@ -2039,10 +2048,15 @@ def ask_query(segment):
 # 끊어집니다 ... 복구"), R2-P16 "기다려" (설명서: "제품이 식을 때까지 두십시오").
 QUERY_SYNONYMS = {"뜯은": "개봉", "뜯고": "개봉", "뜯으면": "개봉", "개봉한": "개봉",
                   "끊긴": "끊어집니다 복구", "끊겼": "끊어집니다 복구", "끊어진": "끊어집니다 복구",
-                  "기다려": "두십시오 식을 때까지", "기다리": "두십시오 식을 때까지",
-                  # 11/27 portal P1127-02 ("통째로 까맣게 나옵니다" vs p.476 "완전 검게 인쇄됨"): BM25 31st -> 1st
-                  # (p.520 corona wire cleaning 6th -> 7th). "검은색" / "전체" pulled other pages up (6th / 5th).
-                  "까맣": "검게 검은", "까만": "검게 검은", "통째로": "완전"}
+                  "기다려": "두십시오 식을 때까지", "기다리": "두십시오 식을 때까지"}
+# Print-symptom words -> the troubleshooting tables' words, appended ONLY for a print-trouble question
+# (SYMPTOM_CONTEXT: the question talks about a printout / print quality). 11/27 portal P1127-02 ("통째로 까맣게
+# 나옵니다" vs p.476 "완전 검게 인쇄됨": BM25 31st -> 1st; "검은색" / "전체" pulled other pages up, so not used);
+# 흐리 -> "흐림 연하게 품질 저하" (inkjet p.347 "인쇄 품질 저하", laser "연하게"), 번지 -> 번짐 얼룩, 구겨 -> 구겨짐 주름.
+SYMPTOM_SYNONYMS = {"까맣": "검게 검은", "까만": "검게 검은", "통째로": "완전",
+                    "흐리": "흐림 연하게 품질 저하", "번지": "번짐 얼룩", "번져": "번짐 얼룩",
+                    "구겨": "구겨짐 주름"}
+SYMPTOM_CONTEXT = re.compile(r"출력물|인쇄물|인쇄한|인쇄하면|인쇄된|인쇄 품질|인쇄 결과|문제 해결|페이지가")
 
 
 def bm25_query(question):
@@ -2053,6 +2067,8 @@ def bm25_query(question):
     query = ASK_INCH.sub(ASK_SYNONYMS["인치"], text)
     added = [v for k, v in ASK_SYNONYMS.items() if k not in ASK_REPLACED and k in text]
     added += [v for k, v in QUERY_SYNONYMS.items() if k in text]
+    if SYMPTOM_CONTEXT.search(text):
+        added += [v for k, v in SYMPTOM_SYNONYMS.items() if k in text]
     added = list(dict.fromkeys(added))
     log = {"added": added}
     if query != text:
@@ -2305,8 +2321,77 @@ def pin_slots(items, pids, sent):
     return keep[:at] + pinned + keep[at:]
 
 
-ASSIST_KEYS = ("page_route", "router", "ask_slots", "bm25_slot", "chain_link", "spec_main_row", "followup",
-               "abstain_retry")
+ASSIST_KEYS = ("page_route", "router", "ask_slots", "bm25_slot", "chain_link", "section_next", "spec_main_row",
+               "followup", "abstain_retry")
+
+
+SECTION_STEP = re.compile(r"^(?:(?:DCP|MFC|HL)-[A-Z0-9]+(?:\s*/\s*(?:DCP|MFC|HL)-[A-Z0-9]+)*\s+)?(?P<n>\d{1,2})\.\s")
+_SECTION_ORDER = {}
+
+
+def section_order(parents):
+    """{document_id: [parent ids in file order]} for manual parents (cached per parents dict)."""
+    key = id(parents)
+    if key not in _SECTION_ORDER:
+        order = {}
+        for pid, record in parents.items():
+            doc = str(record.get("document_id") or "")
+            if doc.startswith("MAN-"):
+                order.setdefault(doc, []).append(pid)
+        _SECTION_ORDER.clear()
+        _SECTION_ORDER[key] = order
+    return _SECTION_ORDER[key]
+
+
+def continues_steps(record):
+    """True when the parent's body (after its title line) starts at step 2 or later ("6. 각 색상의 ...")."""
+    text = (record.get("text") or "").strip()
+    title = (record.get("title") or "").strip()
+    if title and text.startswith(title):
+        text = text[len(title):].strip()
+    m = SECTION_STEP.match(text)
+    return bool(m and int(m.group("n")) >= 2)
+
+
+def section_next(evidence, parents, targets, max_added=1):
+    """(LLM evidence, log): for each sent manual parent, the next parent of the same section (same document and
+    title, next in file order, starting on the same or next page, body continuing the numbered steps, models
+    overlapping `targets`) appended at the end when not sent yet (DEFAULTS["section_next"]). Nothing moves."""
+    log = {"added": []}
+    targets = set(targets or ())
+    if not max_added:
+        return list(evidence), log
+    order = section_order(parents)
+    present = {item.get("parent_chunk_id") for item in evidence}
+    added = []
+    # only the top-ranked parent and the chain_link ones (P1127-03 got an unrelated p.397 continuation from a
+    # lower-ranked parent; P1127-01's p.397#01 is 1st)
+    sources = list(evidence[:1]) + [item for item in evidence[1:] if item.get("chain_link_of")]
+    for item in sources:
+        if len(added) >= max_added:
+            break
+        pid = item.get("parent_chunk_id")
+        record = item.get("_record") or parents.get(pid) or {}
+        doc = str(record.get("document_id") or "")
+        ids = order.get(doc) or []
+        if pid not in ids:
+            continue
+        pos = ids.index(pid)
+        if pos + 1 >= len(ids):
+            continue
+        nxt_id = ids[pos + 1]
+        nxt = parents.get(nxt_id) or {}
+        end = record.get("pdf_page_end") or record.get("pdf_page_start") or 0
+        if (nxt_id in present or (nxt.get("title") or "").strip() != (record.get("title") or "").strip()
+                or not (nxt.get("pdf_page_start") or 0) <= int(end) + 1 or not continues_steps(nxt)
+                or (targets and not targets & set(nxt.get("applicable_models") or ()))):
+            continue
+        added.append({"chunk_id": None, "parent_chunk_id": nxt_id, "document_id": doc,
+                      "pdf_page": nxt.get("pdf_page_start"), "printed_page": None,
+                      "parent_pdf_page": nxt.get("pdf_page_start"), "section_next_of": pid, "_record": nxt})
+        present.add(nxt_id)
+        log["added"].append(nxt_id)
+    return list(evidence) + added, log
 
 
 def bm25_slots(evidence, bm25_stage, chunks, parents, top=1):
@@ -2653,7 +2738,10 @@ def sibling_parents(evidence, parents, targets, max_added=2):
 
 # ---------------------------------------------------------------- spec main row (DEFAULTS["spec_main_row"], 11/27)
 SPEC_MAIN_PAGE = re.compile(r"^(?P<page>BRO-[^#]+#p\d+)#(?!main$)[^#]+$")
-SPEC_MAIN_MAX = 2        # "#main" parents added per question (about 50-180 tokens each; not in MAX_EXTRA_SLOTS)
+SPEC_MAIN_MAX = 4        # "#main" / "#general" parents added per question (about 50-180 tokens each; not in MAX_EXTRA_SLOTS)
+# Rows added for a page (11/27 portal P1127-10: the "#general" row - 디스플레이 / 메모리 - ranked in the top 20 but was
+# not sent, so the answer said the display type was not in the brochure).
+SPEC_ROW_SECTIONS = ("main", "general")
 
 
 def spec_main_rows(evidence, parents, targets, limit=SPEC_MAIN_MAX):
@@ -2674,15 +2762,18 @@ def spec_main_rows(evidence, parents, targets, limit=SPEC_MAIN_MAX):
         record = item.get("_record") or parents.get(pid) or {}
         if not m or not is_brochure_spec(record) or not targets & set(record.get("applicable_models") or ()):
             continue
-        main_id = m.group("page") + "#main"
-        main = parents.get(main_id)
-        if (main_id in present or not main or not is_brochure_spec(main)
-                or not targets & set(main.get("applicable_models") or ())):
-            continue
-        added.append({"chunk_id": None, "parent_chunk_id": main_id, "document_id": main["document_id"],
-                      "pdf_page": main.get("pdf_page_start"), "printed_page": None,
-                      "parent_pdf_page": main.get("pdf_page_start"), "spec_main_of": pid, "_record": main})
-        present.add(main_id)
+        for section in SPEC_ROW_SECTIONS:
+            if len(added) >= limit:
+                break
+            main_id = f"{m.group('page')}#{section}"
+            main = parents.get(main_id)
+            if (main_id in present or not main or not is_brochure_spec(main)
+                    or not targets & set(main.get("applicable_models") or ())):
+                continue
+            added.append({"chunk_id": None, "parent_chunk_id": main_id, "document_id": main["document_id"],
+                          "pdf_page": main.get("pdf_page_start"), "printed_page": None,
+                          "parent_pdf_page": main.get("pdf_page_start"), "spec_main_of": pid, "_record": main})
+            present.add(main_id)
     return list(evidence) + added, added
 
 
@@ -2826,7 +2917,12 @@ def chain_links(question, evidence, parents, targets, max_added=2, tokenize=None
         return list(evidence), {"applied": False, "reason": "no_trouble_table"}
 
     tokenize = chain_tokenizer(tokenize)
-    q_tokens = set(tokenize(question))
+    # Symptom match on the BM25 query (with the symptom synonyms: "까맣게" -> "검게", P1127-02); "already done" on
+    # the statement sentences only, not the asks ("어떻게 청소하나요?" made the base-pad row "mentioned", P1127-05).
+    q_text = bm25_query(question)[0]
+    q_tokens = set(tokenize(q_text))
+    statements = [s for s in re.split(r"(?<=[.?!。])\s+", question or "") if s.strip() and not s.strip().endswith(("?", "？"))]
+    done_tokens = set(tokenize(" ".join(statements))) if statements else set()
     by_doc = {}
     for parent in parents.values():
         by_doc.setdefault(parent.get("document_id"), []).append(parent)
@@ -2836,7 +2932,10 @@ def chain_links(question, evidence, parents, targets, max_added=2, tokenize=None
         titles = {p.get("title") for p in by_doc.get(doc, ()) if p.get("title")}
         for group in table_groups(record.get("text"), titles):
             g_tokens = set(tokenize(" ".join([group["symptom"], *group["rows"]])))
-            overlap = len(q_tokens & g_tokens)
+            # the symptom cell counts more: its tokens again, plus its words found as-is in the query (adverbs such as
+            # "완전" are not BM25 tokens). P1127-02: "흰색 선 …" (페이지·인쇄·청소) tied "완전 검게 인쇄됨" without them.
+            words = [w for w in re.findall(r"[가-힣A-Za-z]{2,}", group["symptom"]) if w in q_text]
+            overlap = len(q_tokens & g_tokens) + len(q_tokens & set(tokenize(group["symptom"]))) + 2 * len(words)
             if best is None or overlap > best[0]:
                 best = (overlap, pid, group, doc)
     if best is None or best[0] < CHAIN_MIN_OVERLAP:
@@ -2860,7 +2959,7 @@ def chain_links(question, evidence, parents, targets, max_added=2, tokenize=None
     for i, links in enumerate(group["links"]):
         others = set().union(*(t for j, t in enumerate(row_tokens) if j != i))
         only = row_tokens[i] - others - symptom_tokens
-        is_mentioned = bool(only & q_tokens)
+        is_mentioned = bool(only & done_tokens)
         (mentioned if is_mentioned else fresh).extend(links)
         (act_mentioned if is_mentioned else act_fresh).extend(action_titles(group["rows"][i], eligible))
     ordered = list(dict.fromkeys(fresh + [t for t in mentioned if t not in fresh]))
@@ -2881,6 +2980,8 @@ def chain_links(question, evidence, parents, targets, max_added=2, tokenize=None
     for title in ordered + act_order:
         if len(added) >= max_added:
             break
+        if title in mentioned_titles:   # actions the user says are done are not sent (11/27: tokens; v6 rule 9)
+            continue
         parent = eligible.get(title)
         if parent is None:
             continue
@@ -4119,6 +4220,15 @@ def _answer(question, request_id, started, state):
                                                 "covered": list(record["chain_link"]["covered"])}
                 except Exception as error:  # noqa: BLE001  the link must not break the answer
                     record["chain_link"] = {"error": error_text(error)}
+            nxt = DEFAULTS.get("section_next")
+            if nxt and not compound:
+                try:
+                    llm_evidence, record["section_next"] = section_next(
+                        llm_evidence, parents, result.get("targets") or (), int(nxt.get("max_added", 1)))
+                    if record["section_next"]["added"]:
+                        assist["section_next"] = {"added": list(record["section_next"]["added"])}
+                except Exception as error:  # noqa: BLE001  the continuation must not break the answer
+                    record["section_next"] = {"error": error_text(error)}
             part_owners =compound["owners"] if compound else None
             if NEIGHBOR.get("enabled"):
                 try:
