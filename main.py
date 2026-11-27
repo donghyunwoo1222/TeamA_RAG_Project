@@ -1,4 +1,5 @@
 import argparse
+import inspect
 import json
 import math
 import os
@@ -50,7 +51,12 @@ def logged_answer(answer, pipeline, mode):
         record = {"ts": datetime.now(KST).isoformat(timespec="milliseconds"), "pipeline": pipeline,
                   "mode": mode, "request_id": request_id, "client": client, "question": question}
         try:
-            response = answer(question)
+            # pass the request / question id on when the pipeline takes it (jb: retrieval log request_id and the
+            # DH_LLM_LOG=full trace_id that eval/dhs_v2/llm_inputs.py joins on; it was dropped here before 11/27)
+            if request_id is not None and "request_id" in inspect.signature(answer).parameters:
+                response = answer(question, request_id=request_id)
+            else:
+                response = answer(question)
         except Exception as exc:
             record.update({"status": "error", "error": f"{type(exc).__name__}: {str(exc)[:300]}",
                            "seconds": round(perf_counter() - started, 3)})
