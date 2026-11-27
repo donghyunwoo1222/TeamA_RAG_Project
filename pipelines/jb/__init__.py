@@ -111,6 +111,8 @@ QUIET_MODE_OFF = re.compile(r"(?:정숙|저소음)\s*모드[^.?!]{0,12}?(?:꺼|�
 # with them; answer() reads them back from the index, not from here. BM25 stays in the index for the
 # embedding-failure fallback.
 RETRIEVERS = ("vector", "hybrid")
+# Stage-5 WP8 (11/27): adopted s5f_wp35 = sibling_parents + table_labels (WP3) + evidence_order "cited_span"
+# (WP5), prompt v11 / followup None written from .env. Evidence: artifacts/stage5_summary.md.
 DEFAULTS = {
     "retriever": "hybrid",        # OpenAI: B 1:1 MRR 0.644 vs A 0.598 on the extended set (gap > 0.02 -> B)
     # D′ manual chunks + QSG step chunks + brochure chunks (Dp_qsg_bro, 11/27 after Day-4 FINALIZED; Day-5 adds
@@ -172,7 +174,9 @@ DEFAULTS = {
     # the cite rule). Default since 11/26 (token budget ~2,000 per question; user decision, not measured yet).
     # "v8" = v6 + rule 10 (value with its standard / condition) + rule 11 (off-target model). Default since
     # 11/27 (user decision with evidence_page / doc_hint / sibling_parents / table_labels, not measured yet).
-    "prompt_version": "v8",
+    # "v11" (410db58, v10 rules merged, 669 tokens) was set by JB_PROMPT_VERSION in .env; written here at
+    # stage-5 WP8 so the code default is the measured one (artifacts/stage5_summary.md).
+    "prompt_version": "v11",
     # Parents sent to the LLM (D1 review: D1-06 / D1-07 / D1-30). The LLM gets the top k DISTINCT PARENTS
     # in rank order; the response evidence stays the top EVIDENCE_K distinct pages. Before, the LLM got the
     # page-deduplicated 5, so a second parent on an already listed page was dropped (D1-06: the 470 W row
@@ -273,7 +277,8 @@ DEFAULTS = {
     # ("[초기 설정] > [스테이션 ID]"). Skipped with less than RETRY_MIN_LEFT_S left. None = off.
     # Since 2026-11-27 also skipped when record["chain_link"]["added"] is not empty (record["followup"] =
     # {"skipped": "chain_link"}): the chain link already added the procedure parents.
-    "followup": {"add": 2},
+    # None since stage-5 WP8 (was JB_FOLLOWUP=off in .env from 11/27; artifacts/stage5_summary.md).
+    "followup": None,
     # Abstain retry (2026-11-27): when the first answer call ends in [NO_ANSWER] (generated["abstained"]), the
     # answer LLM is called once more over the next parents of the search ranking: the parents of the top
     # "depth" ranked chunks, in rank order, that were not in the first call's evidence, at most "next" of them
@@ -295,7 +300,9 @@ DEFAULTS = {
     # Default "cited_first" since stage-4 Step 7 (artifacts/stage4_summary.md).
     # "cited_span" (stage-5, off) = cited_first, then the other pages of cited multi-page parents (up to
     # SPAN_EXTRA_PAGES each) before the retrieval fill (artifacts/stage5_evidence.md). Compound: as cited_first.
-    "evidence_order": "cited_first",
+    # "cited_span" since stage-5 WP8 (artifacts/stage5_summary.md: s5f_wp35 vs s5f_base, 3 runs x 262 questions,
+    # Evidence@5 0.772 -> 0.790, estimate 79.9 -> 80.2).
+    "evidence_order": "cited_span",
     "vector_backend": "numpy",  # stage-5 WP6: "chroma" = Hybrid Vector stage via vectordb.py (artifacts/stage5_vectordb.md)
     # Same-question cache (stage-4 Step 4, pipelines/jb/cache.py; data/.cache/jb/, never data/.indexes/jb/).
     # query_embedding: key (normalised question, embedding model, index_run_id). answer: key (normalised

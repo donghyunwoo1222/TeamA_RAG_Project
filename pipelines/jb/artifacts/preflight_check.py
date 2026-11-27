@@ -30,7 +30,8 @@ from urllib.parse import urlparse
 ROOT = Path(__file__).resolve().parents[3]
 # Manuals + quick setup guides (QSG allowed as evidence, docs/official-submission.md section 8, 11/24;
 # the Dp_qsg index cites them, e.g. QSG-INKJET-CVT830 in the stage-4 Step 7 runs).
-DOC_IDS = {"MAN-INKJET-CVT830", "MAN-LASER-CVL2508", "QSG-INKJET-CVT830", "QSG-LASER-CVL2480"}
+DOC_IDS = {"MAN-INKJET-CVT830", "MAN-LASER-CVL2508", "QSG-INKJET-CVT830", "QSG-LASER-CVL2480",
+           "BRO-INKJET-T830", "BRO-LASER-L2805"}   # Day-5 brochures (index Dp_qsg_bro, brochure.DOCS)
 HEALTH_TIMEOUT = 10.0
 QUESTION_BUDGET = 60.0
 MAX_BYTES = 64_000          # main.py and preflight_step3 use 64,000; stricter than 65,536

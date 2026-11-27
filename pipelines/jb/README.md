@@ -195,6 +195,23 @@ parts가 1개이거나, 분해 호출이 실패하거나, 리라이트와 임베
 .venv/Scripts/python.exe -W ignore -m pipelines.jb.artifacts.stage5_vectordb --ef 200   # 동등성·속도·크기 -> data/.eval/stage5/vectordb/
 ```
 
+## 5단계: 실패 유형 개선과 기본값 (근거 `artifacts/stage5_summary.md`)
+
+- 코드 기본값을 실제로 쓰던 구성에 맞췄습니다. `.env`에서만 켜고 끄던 `prompt_version` `"v11"`과 `followup` `None`(끔)을 `DEFAULTS`에 적었습니다. 확인: `.venv/Scripts/python.exe pipelines/jb/artifacts/stage5_env_diff.py`(코드 기본값과 `.env`가 다른 키를 출력하며, 다른 키가 없어야 합니다).
+- 기본값으로 채택한 구성은 `s5f_wp35`입니다. WP3 `sibling_parents` `{"max_added": 2}`와 `table_labels` `True`에 WP5 `evidence_order` `"cited_span"`을 더한 것입니다. 3회 측정에서 점수 추정은 79.9에서 80.2로, Evidence@5는 0.772에서 0.790으로 올랐고, 재현되는 회귀는 없었습니다.
+- WP2(`abstain.lead_refusal`)와 WP4(`intent`)는 옵션으로만 남기고 기본은 꺼 둡니다.
+- 비교 벡터 DB(WP6)는 위 "비교 벡터 DB: Chroma" 절을 봅니다. 기본은 `"numpy"`입니다.
+- 시연·디버깅 UI(WP7, `pipelines/jb/ui/app.py`)는 11/27 현재 없습니다. 만들면 이 절에 실행법(`.venv/Scripts/python.exe -m streamlit run pipelines/jb/ui/app.py`)을 적습니다.
+- 비교 재현(구성마다 3회, WP1과 같은 6개 셋):
+
+```powershell
+$sets = "data/.eval/stage5/sets/key50.jsonl data/.eval/stage5/sets/portal31.jsonl data/.eval/stage5/sets/expected100.jsonl data/.eval/stage5/sets/brochure20.jsonl data/.eval/stage5/sets/compound_eval.jsonl data/.eval/stage5/sets/d4.jsonl"
+.venv/Scripts/python.exe pipelines/jb/artifacts/stage4_eval.py --config ../stage5/s5f_base --repeat 3 --sets $sets --override '{"sibling_parents": null, "table_labels": false}'
+.venv/Scripts/python.exe pipelines/jb/artifacts/stage4_eval.py --config ../stage5/s5f_wp3 --repeat 3 --sets $sets
+.venv/Scripts/python.exe pipelines/jb/artifacts/stage4_eval.py --config ../stage5/s5f_wp35 --repeat 3 --sets $sets --override '{"evidence_order": "cited_span"}'
+.venv/Scripts/python.exe pipelines/jb/artifacts/stage4_eval.py --compare ../stage5/s5f_base ../stage5/s5f_wp3
+```
+
 ## 공식 제출 실행
 
 규칙은 [공식 제출·평가 규칙](../../docs/official-submission.md), 절차는 [사전 테스트·첫 공식 제출 준비](../../docs/jb-preflight-tasks.md) 4절, 기록은 [제출 기록](../../docs/submissions.md)에 둡니다. 서버 PC에서 저장소 루트 기준으로 실행합니다.
