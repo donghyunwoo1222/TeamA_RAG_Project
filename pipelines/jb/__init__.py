@@ -215,6 +215,14 @@ DEFAULTS = {
     # step) is appended to that parent in the answer prompt (shared_tails). 2 parents of the current index:
     # laser p.299 (WLAN report), inkjet p.416 (sleep mode). Answer side only; no rebuild. False = off.
     "shared_tail": True,
+    # Stage-5 WP3 (type C, default off). sibling_parents: a 2+-model question whose LLM parent is one model
+    # group of a page (portal-18 p.55 #01 DCP-T530DW...) also gets the same-page, same-title parent of
+    # another question model (#02 MFC-T930DW) - {"max_added": 2}; None = off (sibling_parents()).
+    # table_labels: table cells with 2+ condition labels ("(스캐너 유리에서) 최대 ... (ADF에서) 3 최대 ...",
+    # EXP-022) are rewritten "... / ADF에서(각주 3): 최대 ..." in the answer prompt (label_table_cells()).
+    # Comparison: artifacts/stage5_paths.md.
+    "sibling_parents": None,
+    "table_labels": False,
     # Reasoning effort of the answer call (11/26): "medium" since the D4 runs of 23:26 / 23:34 - same evidence,
     # the "low" answer dropped "네 번 ... 두 번 권장" (D4-02) and "길게" (D4-22) in one of the two runs. The other
     # calls (rerank, rewrite, judge) keep generate.REASONING_EFFORT ("low"). Reasoning tokens count as output
@@ -1565,6 +1573,21 @@ def route_names(question, config=None):
     return [name for name in config.get("routes") or () if name in words and words[name].search(question or "")]
 
 
+def route_triggers(question, config=None):
+    """{route: matched text} for the routes route_names() returns, e.g. {"qsg": "빠른 설정 가이드"} (log only)."""
+    out = {}
+    for name in route_names(question, config):
+        match = ROUTE_WORDS[name].search(question or "")
+        if match:
+            out[name] = match.group(0)
+    return out
+
+
+def route_indices(route_hits):
+    """{route: [chunk index, ...]} from route_search() hits (what route_slots() takes)."""
+    return {name: [hit[0] for hit in hits] for name, hits in (route_hits or {}).items()}
+
+
 def route_mask(name, chunks):
     """Chunks of a route: document id prefix (qsg / brochure) or section path (menu)."""
     if name == "qsg":
@@ -1580,8 +1603,10 @@ def route_mask(name, chunks):
 
 
 def route_search(question, index, targets, query_vector, config=None):
-    """{route: [chunk index, ...]} - BM25 and (with a question vector) Vector top hits inside each route's chunks
-    and the question models, best first, at most per_route x 2 per route. No API call."""
+    """{route: [(chunk index, by, rank), ...]} - BM25 and (with a question vector) Vector top hits inside each
+    route's chunks and the question models, best first, at most ROUTE_DEPTH x 2 per route. by: "bm25" /
+    "vector" ("text" for the qsg_trouble box), rank: 1-based place in that search. route_indices() gives the
+    chunk indexes route_slots() takes. No API call."""
     from pipelines.jb import retrieve as rt
 
     config = DEFAULTS.get("router") if config is None else config
@@ -1602,18 +1627,21 @@ def route_search(question, index, targets, query_vector, config=None):
         # The route words name the document; as search words they match every chunk of it (D4-07: with
         # "빠른 설정 가이드" in the query QSG s7 was 8th of the QSG chunks, without it 2nd).
         query = ROUTE_WORDS[name].sub(" ", question)
-        hits = []
-        for i, _score in index.bm25.search(query, mask, ROUTE_DEPTH):
-            hits.append(i)
+        hits, seen = [], set()
+        for rank, (i, _score) in enumerate(index.bm25.search(query, mask, ROUTE_DEPTH), 1):
+            hits.append((i, "bm25", rank))
+            seen.add(i)
         if query_vector is not None and getattr(index, "vector", None) is not None:
-            for i, _score in index.vector.search(query, mask, ROUTE_DEPTH, query_vector=query_vector):
-                if i not in hits:
-                    hits.append(i)
+            for rank, (i, _score) in enumerate(
+                    index.vector.search(query, mask, ROUTE_DEPTH, query_vector=query_vector), 1):
+                if i not in seen:
+                    hits.append((i, "vector", rank))
+                    seen.add(i)
         out[name] = hits
         if name == "qsg" and qsg_trouble_question(question):
             trouble = [i for i, ok in enumerate(mask) if ok and is_qsg_trouble(rt.parent_of(chunks[i], index.parents))]
             if trouble:
-                out["qsg_trouble"] = trouble[:1]
+                out["qsg_trouble"] = [(trouble[0], "text", 1)]
     return out
 
 
@@ -1658,6 +1686,29 @@ def route_slots(candidates, route_hits, chunks, parents, k):
     return ([items[i] for i in order],
             {"routes": list(route_hits), "parents": [items[p]["parent_chunk_id"] for p in extra],
              "covered": covered, "added": added, "extra": len(extra)})
+
+
+def router_log(question):
+    """record["router"] before the route search: {"enabled": False} with the router off; routes + triggers when
+    no route matches; with routes, also qsg_trouble / hits / covered / added / error (filled in by _answer)."""
+    config = DEFAULTS.get("router")
+    if not config:
+        return {"enabled": False}
+    routes = route_names(question, config)
+    log = {"enabled": True, "routes": routes, "triggers": route_triggers(question, config)}
+    if routes:
+        log.update({"qsg_trouble": {"question": qsg_trouble_question(question), "note_added": False},
+                    "hits": {}, "covered": [], "added": [], "error": None})
+    return log
+
+
+def route_hits_log(route_hits, chunks, parents):
+    """{route: [{"chunk_id", "parent", "by", "rank"}]} from route_search() hits."""
+    from pipelines.jb import retrieve as rt
+
+    return {name: [{"chunk_id": chunks[i]["chunk_id"], "parent": rt.parent_of(chunks[i], parents)["chunk_id"],
+                    "by": by, "rank": rank} for i, by, rank in hits]
+            for name, hits in route_hits.items()}
 
 
 ASK_SEGMENT = re.compile(r"(?<=[?？])\s*")
@@ -1715,13 +1766,44 @@ def ask_slots(question, candidates, index, targets, k):
                 continue                    # already sent (or not a candidate): the ask's next parent
             extra.append(position[pid])
             break
+    # For record["assist"] only (_answer moves them there; record["llm_k"]["ask_slots"] keeps the old keys).
+    texts = {"segment_texts": list(segments),
+             "synonyms": list(dict.fromkeys(v for s in segments for key, v in ASK_SYNONYMS.items() if key in s))}
     if not extra:
-        return list(candidates), {"segments": len(segments), "extra": 0}
+        return list(candidates), {"segments": len(segments), "extra": 0, **texts}
     order = list(range(min(k, len(candidates)))) + extra
     order += [i for i in range(len(candidates)) if i not in set(order)]
     return ([candidates[i] for i in order],
             {"segments": len(segments), "parents": [candidates[p]["parent_chunk_id"] for p in extra],
-             "extra": len(extra)})
+             "extra": len(extra), **texts})
+
+
+ASSIST_KEYS = ("router", "ask_slots", "followup")
+
+
+def followup_mode(info):
+    """"model" (search narrowed to the one model the missing sentence names), "answer" (no bold term: the
+    answer's sentences) or "terms" (bold key terms) for a record["followup"] that searched."""
+    if info.get("model"):
+        return "model"
+    return "answer" if info.get("terms") == ["(answer)"] else "terms"
+
+
+def assist_log(stages, generation, k_ranked, k_sent):
+    """record["assist"]: the stages that ran (router / ask_slots / followup, each with "added"), each with
+    "cited" = the final answer's generation.cited.parents that the stage added (citation order); stages that
+    did not run are left out. `generation` is the generation log of the answer that was used."""
+    cited = ((generation or {}).get("cited") or {}).get("parents") or []
+    out = {}
+    for name in ASSIST_KEYS:
+        if name not in stages:
+            continue
+        entry = dict(stages[name])
+        added = set(entry.get("added") or ())
+        entry["cited"] = [p for p in dict.fromkeys(cited) if p in added]
+        out[name] = entry
+    out["k_ranked"], out["k_sent"] = k_ranked, k_sent
+    return out
 
 
 def balance_by_model(candidates, parents, targets, k, per_model=None):
@@ -1965,6 +2047,75 @@ def merge_evidence(evidence, added, limit=EVIDENCE_K):
         if len(out) == limit:
             break
     return out
+
+
+# ---------------------------------------------------------------- stage-5 WP3 (type C)
+SIBLING_PAGE = re.compile(r"^(?P<page>.+#p\d+)#\d+$")
+
+
+def sibling_parents(evidence, parents, targets, max_added=2):
+    """(LLM evidence, added items). A page whose procedure is split into model-group parents ("DOC#p55#01"
+    DCP-T530DW..., "#02" MFC-T930DW...) may send only one group. For each evidence parent, a parent of the
+    same page with the same title whose applicable_models cover a question model that no evidence parent
+    of that title covers yet is added right after it (at most max_added). Similar models are never added:
+    only exact question models count."""
+    targets = set(targets or ())
+    present = {item["parent_chunk_id"] for item in evidence}
+    covered = {}                                         # (page, title) -> question models covered
+    for item in evidence:
+        parent = item.get("_record") or parents.get(item["parent_chunk_id"]) or {}
+        m = SIBLING_PAGE.match(item["parent_chunk_id"] or "")
+        if m:
+            key = (m.group("page"), parent.get("title"))
+            covered.setdefault(key, set()).update(targets & set(parent.get("applicable_models") or ()))
+    out, added = [], []
+    for item in evidence:
+        out.append(item)
+        m = SIBLING_PAGE.match(item["parent_chunk_id"] or "")
+        if not m or len(added) >= max_added:
+            continue
+        title = (item.get("_record") or parents.get(item["parent_chunk_id"]) or {}).get("title")
+        key = (m.group("page"), title)
+        prefix = m.group("page") + "#"
+        for pid in sorted(p for p in parents if p.startswith(prefix) and p not in present):
+            sib = parents[pid]
+            new = (targets & set(sib.get("applicable_models") or ())) - covered[key]
+            if sib.get("title") != title or not new or len(added) >= max_added:
+                continue
+            extra = {"chunk_id": None, "parent_chunk_id": pid, "document_id": sib["document_id"],
+                     "pdf_page": sib.get("pdf_page_start"), "printed_page": None,
+                     "parent_pdf_page": sib.get("pdf_page_start"), "sibling_of": item["parent_chunk_id"],
+                     "_record": sib}
+            out.append(extra)
+            added.append(extra)
+            present.add(pid)
+            covered[key] |= new
+    return out, added
+
+
+# A condition label inside a table cell followed by an optional footnote number and a value
+# ("(스캐너 유리에서) 최대 1200 × 2400dpi(광학) (ADF에서) 3 최대 1200 × 600dpi(광학)"). Model lists are not labels:
+# their position (before or after the value) differs between cells of the same page.
+CELL_LABEL = re.compile(r"\s*\((?P<label>[^()|\d]{1,15})\)\s*(?P<note>(?:\d\s+){1,2})?(?=(?:최대|최소|폭|길이|약)\b)")
+
+
+def label_table_cells(text):
+    """Table rows of `text` with each cell holding 2+ condition labels rewritten "값 / 라벨(각주 n): 값", so the
+    label reads with the value after it. Other lines and cells are unchanged."""
+    def cell(value):
+        if len(CELL_LABEL.findall(value)) < 2:
+            return value
+        def repl(m):
+            note = f"(각주 {' '.join(m.group('note').split())})" if m.group("note") else ""
+            return f" / {m.group('label').strip()}{note}: "
+        return " " + CELL_LABEL.sub(repl, value).lstrip(" /")
+
+    lines = []
+    for line in (text or "").split("\n"):
+        if line.lstrip().startswith("|") and "(" in line:
+            line = "|".join(cell(c) if i else c for i, c in enumerate(line.split("|")))
+        lines.append(line)
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- cited evidence (stage-4 Step 3)
@@ -2655,6 +2806,8 @@ def build_messages(question, evidence, parents, targets, asks=None, owners=None)
         text, cut = clip_evidence(text, item.get("_child_text"))
         clipped += bool(capped or cut)
         text = restore_power_icon(restore_icons(text, parent))
+        if DEFAULTS.get("table_labels"):
+            text = label_table_cells(text)
         tail = tails.get(item.get("parent_chunk_id"))
         if tail:
             text = f"{text}\n{tail[1]}"
@@ -2669,8 +2822,9 @@ def build_messages(question, evidence, parents, targets, asks=None, owners=None)
                       f"절: {section_label(parent)}\n적용 모델: {models}\n{text}")
     user = (f"[질문 모델] {', '.join(sorted(targets)) or '질문에 모델 없음'}\n\n[근거]\n" + "\n\n".join(blocks)
             + f"\n\n[질문] {question}")
-    if qsg_trouble_question(question) and any(
-            is_qsg_trouble(item.get("_record") or parents.get(item.get("parent_chunk_id"), {})) for item in evidence):
+    trouble_note = bool(qsg_trouble_question(question) and any(
+        is_qsg_trouble(item.get("_record") or parents.get(item.get("parent_chunk_id"), {})) for item in evidence))
+    if trouble_note:
         user = f"{user}\n\n{QSG_TROUBLE_NOTE}"
     if header:
         user = f"{header}\n\n{user}"
@@ -2680,6 +2834,7 @@ def build_messages(question, evidence, parents, targets, asks=None, owners=None)
     # prompt_tokens_tiktoken is a local count for the log only; usage always carries the SDK numbers.
     info = {"evidence": len(blocks), "evidence_clipped": clipped, "shared_tail": tailed, "prompt_chars": chars,
             "prompt_version": PROMPT_VERSION, "cite": cite, "answer_parts": len(asks) if header else 0,
+            "qsg_trouble_note": trouble_note,
             "prompt_tokens_tiktoken": (len(encoding.encode(system)) + len(encoding.encode(user))
                                        if encoding else None)}
     return messages, info
@@ -2982,24 +3137,37 @@ def _answer(question, request_id, started, state):
                 llm_k, n_asks = ask_llm_k(question, len(result.get("targets") or ()))
                 record["llm_k"] = {"asks": n_asks, "k": llm_k}
                 ANSWER_ASKS.set(n_asks)
+            k_ranked, assist = llm_k, {}
             llm_candidates = candidates
             route_hits = {}
+            router = router_log(question)
+            record["router"] = router
             if not compound and DEFAULTS.get("router") and llm_k:
                 try:
                     route_hits = route_search(question, index, result.get("targets") or (),
                                               result.get("query_vector"))
                 except Exception as error:  # noqa: BLE001  the router must not break the answer
                     record["route"] = {"error": error_text(error)}
+                    if "error" in router:
+                        router["error"] = error_text(error)
             extra_k = 0
             if route_hits:
-                llm_candidates, routed = route_slots(candidates, route_hits, chunks, parents, llm_k)
+                if "hits" in router:
+                    router["hits"] = route_hits_log(route_hits, chunks, parents)
+                llm_candidates, routed = route_slots(candidates, route_indices(route_hits), chunks, parents, llm_k)
                 record["route"] = routed
+                if "covered" in router:
+                    router["covered"], router["added"] = list(routed.get("covered", [])), list(routed.get("added", []))
                 extra_k += routed.get("extra", 0)
+                assist["router"] = {"added": list(routed.get("parents", [])), "covered": list(routed.get("covered", []))}
             if (not compound and len(result.get("targets") or ()) < 2 and llm_k
                     and (DEFAULTS.get("llm_evidence") or {}).get("ask_slots")):
                 llm_candidates, slots = ask_slots(question, llm_candidates, index, result.get("targets") or (),
                                                   llm_k + extra_k)
                 if slots:
+                    assist["ask_slots"] = {"segments": slots.pop("segment_texts", []),
+                                           "synonyms": slots.pop("synonyms", []),
+                                           "added": list(slots.get("parents", []))}
                     record["llm_k"]["ask_slots"] = slots
                     extra_k += slots.get("extra", 0)
             if not compound and len(result.get("targets") or ()) >= 2:
@@ -3012,6 +3180,9 @@ def _answer(question, request_id, started, state):
                 record["llm_k"]["k_sent"] = llm_k
             llm_evidence = llm_parents(llm_candidates, chunks, parents, llm_k)
             base_llm_evidence = llm_evidence             # before attach_neighbors (compound retry rebuilds it)
+            sent = {item.get("parent_chunk_id") for item in llm_evidence}
+            for stage in assist.values():                # slots past MAX_EXTRA_SLOTS were not sent
+                stage["added"] = [p for p in stage["added"] if p in sent]
             part_owners = compound["owners"] if compound else None
             if NEIGHBOR.get("enabled"):
                 try:
@@ -3020,12 +3191,22 @@ def _answer(question, request_id, started, state):
                     evidence = merge_evidence(evidence, added)
                 except Exception as error:  # noqa: BLE001  the safety net must not break the answer
                     record["neighbor"] = {"enabled": True, "added": [], "error": error_text(error)}
+            sibling = DEFAULTS.get("sibling_parents")
+            if sibling and not compound and len(result.get("targets") or ()) >= 2:
+                llm_evidence, added = sibling_parents(llm_evidence, parents, result["targets"],
+                                                      int(sibling.get("max_added", 2)))
+                if added:
+                    record["sibling"] = [item["parent_chunk_id"] for item in added]
             asks = owners = None
             if compound and (DEFAULTS.get("compound") or {}).get("answer_parts"):
                 asks = [p.get("ask") or p.get("query") for p in (result.get("rewrite") or {}).get("parts") or []]
                 owners = compound["owners"]
+            k_sent = len(llm_evidence)
             generated = llm_answer(question, llm_evidence, parents, result["targets"], record, started,
                                    asks, owners)
+            final_generation = record.get("generation")
+            if "qsg_trouble" in router:
+                router["qsg_trouble"]["note_added"] = bool((record.get("generation") or {}).get("qsg_trouble_note"))
             state["tokens"] = (generated["input_tokens"] + rw_in, generated["output_tokens"] + rw_out)
             if (compound and (DEFAULTS.get("compound") or {}).get("retry_missing") and generated.get("answer")
                     and not generated["abstained"]):
@@ -3037,6 +3218,7 @@ def _answer(question, request_id, started, state):
                                        state["tokens"][1] + second["output_tokens"])
                     if retry["filled"]:
                         generated, llm_evidence, part_owners = second, retry["llm_evidence"], retry["owners"]
+                        final_generation = (record["compound"].get("retry") or {}).get("generation")
             followup = DEFAULTS.get("followup")
             if followup and not compound and generated.get("answer") and not generated["abstained"]:
                 try:
@@ -3051,6 +3233,12 @@ def _answer(question, request_id, started, state):
                                        state["tokens"][1] + second["output_tokens"])
                     if again["kept"]:
                         generated, llm_evidence = second, again["llm_evidence"]
+                        final_generation = record["followup"].get("generation")
+                info = record.get("followup") or {}
+                if "added" in info:                # it searched (no_term / budget / error: not run)
+                    assist["followup"] = {"mode": followup_mode(info), "model": info.get("model"),
+                                          "added": list(info["added"]), "kept": bool(info.get("kept"))}
+            record["assist"] = assist_log(assist, final_generation, k_ranked, k_sent)
             lead = DEFAULTS["abstain"].get("lead_refusal")
             if (lead and generated.get("answer") and not generated["abstained"]
                     and lead_refusal(generated["answer"], question)):

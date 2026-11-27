@@ -746,6 +746,57 @@ def bparent(chunk_id, page, text, title="사양", end=None):
     return {**parent(chunk_id, page, title, text=text), "pdf_page_end": end or page}
 
 
+class Stage5PathsTest(unittest.TestCase):
+    """Stage-5 WP3: same-page sibling parents and table cell labels."""
+
+    PARENTS = {
+        "MAN-X#p55#01": {"document_id": "MAN-X", "title": "용지 확인 설정 변경", "pdf_page_start": 55,
+                         "applicable_models": ["DCP-T530DW", "DCP-T730DW"], "text": "메뉴 ..."},
+        "MAN-X#p55#02": {"document_id": "MAN-X", "title": "용지 확인 설정 변경", "pdf_page_start": 55,
+                         "applicable_models": ["MFC-T930DW", "MFC-T935DW"], "text": "설정 ..."},
+        "MAN-X#p55#03": {"document_id": "MAN-X", "title": "다른 절", "pdf_page_start": 55,
+                         "applicable_models": ["MFC-T930DW"], "text": "..."},
+        "MAN-X#p56#01": {"document_id": "MAN-X", "title": "용지 확인 설정 변경", "pdf_page_start": 56,
+                         "applicable_models": ["MFC-T930DW"], "text": "..."},
+    }
+
+    def evidence(self, *pids):
+        return [{"parent_chunk_id": p, "document_id": "MAN-X", "pdf_page": 55} for p in pids]
+
+    def test_sibling_of_other_question_model_added_after_its_page(self):
+        out, added = jb.sibling_parents(self.evidence("MAN-X#p55#01", "MAN-X#p56#01"), self.PARENTS,
+                                        ["DCP-T530DW", "MFC-T930DW"])
+        self.assertEqual([i["parent_chunk_id"] for i in out], ["MAN-X#p55#01", "MAN-X#p55#02", "MAN-X#p56#01"])
+        self.assertEqual(added[0]["sibling_of"], "MAN-X#p55#01")
+
+    def test_no_sibling_when_models_covered_or_not_asked(self):
+        both = self.evidence("MAN-X#p55#01", "MAN-X#p55#02")
+        self.assertEqual(jb.sibling_parents(both, self.PARENTS, ["DCP-T530DW", "MFC-T930DW"])[1], [])
+        # similar model (MFC-T935DW not asked) is not a reason to add #02
+        self.assertEqual(jb.sibling_parents(self.evidence("MAN-X#p55#01"), self.PARENTS,
+                                            ["DCP-T530DW", "DCP-T730DW"])[1], [])
+        self.assertEqual(jb.sibling_parents(self.evidence("MAN-X#p55#01"), self.PARENTS, ["DCP-T530DW", "MFC-T930DW"],
+                                            max_added=0)[1], [])
+
+    def test_table_row_condition_labels(self):
+        # inkjet p.461 scanner row (EXP-022): the ADF value is the one after "(ADF에서) 3"
+        row = ("| Resolution(해상도) | Resolution(해상도) 최대 19200 × 19200dpi(보간) 1 2 (스캐너 유리에서) "
+               "최대 1200 × 2400dpi(광학) (ADF에서) 3 최대 1200 × 600dpi(광학) |")
+        out = jb.label_table_cells(row)
+        self.assertIn("/ 스캐너 유리에서: 최대 1200 × 2400dpi(광학)", out)
+        self.assertIn("/ ADF에서(각주 3): 최대 1200 × 600dpi(광학)", out)
+        self.assertTrue(out.startswith("| Resolution(해상도) |"))
+        width = "| 스캔 너비 | (스캐너 유리) 폭: 최대 213.9mm (ADF) 3 폭: 최대 213.9mm 길이: 최대 353.6mm |"
+        self.assertIn("| 스캐너 유리: 폭: 최대 213.9mm / ADF(각주 3): 폭:", jb.label_table_cells(width))
+
+    def test_table_labels_leave_model_lists_and_single_labels(self):
+        printer = ("| Resolution(해상도) | 최대 1200 × 6000dpi (Windows만 해당) (DCP-T530DW/DCP-T535DW) "
+                   "최대 1200 × 6000dpi (DCP-T730DW/MFC-T930DW) |")
+        self.assertEqual(jb.label_table_cells(printer), printer)
+        single = "| 무게 | (본체) 약 8.6kg |\n(스캐너 유리에서) 최대 1 (ADF에서) 최대 2"
+        self.assertEqual(jb.label_table_cells(single), single)
+
+
 class NeighborTest(unittest.TestCase):
     PREV_TABLE = ("사양 > 인쇄 용지 사양\n| 용지 입력 | 용지함 | 용지 유형 | 일반 용지 |\n| --- | --- | --- | --- |\n"
                   "|  | 다용도 용지함 (DCP-T530DW/ | 용지 크기 | A4 |")
@@ -1037,6 +1088,126 @@ class NeighborTest(unittest.TestCase):
         self.assertEqual((info["added"], info["extra"]), (["QSG#s7"], 1))
         self.assertEqual(jb.route_slots(cands, {}, chunks, parents, 2), (cands, {}))
 
+    def router_run(self, question, router=None):
+        """Answer `question` over MAN / QSG (trouble box) / BRO parents; the route BM25 returns the route's
+        first chunk. Returns (record["router"], llm)."""
+        class FakeBM25:
+            def search(self, _text, mask, _k):
+                return [(i, 1.0) for i, ok in enumerate(mask or ()) if ok][:1]
+        parents = [parent("MAN#p10#01", 10, "용지 걸림"),
+                   parent("QSG#s9", 2, "연결", "연결이 안 됩니까? 라우터를 재시작하십시오.", doc="QSG-INKJET-X"),
+                   parent("BRO#p1", 1, "사양", "인쇄 속도 30ppm", doc="BRO-INKJET-X")]
+        index = FakeIndex(parents)
+        index.bm25 = FakeBM25()
+        llm = FakeLLM("답변입니다.")
+        overrides = {"router": None} if router is False else {}
+        with patch.dict(jb.DEFAULTS, overrides):
+            JbAnswerTest.run_answer(self, fake_result(index, [(0, 0.05)]), question=question, generation=True, llm=llm)
+        return self.logged[-1]["router"], llm
+
+    def test_router_log_no_route(self):
+        log, _ = self.router_run("DCP-T730DW 용지 걸림은 어떻게 해결하나요?")
+        self.assertEqual(log, {"enabled": True, "routes": [], "triggers": {}})
+
+    def test_router_log_qsg(self):
+        log, llm = self.router_run("DCP-T730DW 빠른 설정 가이드의 연결 단자는?")
+        self.assertEqual(log, {"enabled": True, "routes": ["qsg"], "triggers": {"qsg": "빠른 설정 가이드"},
+                               "qsg_trouble": {"question": False, "note_added": False},
+                               "hits": {"qsg": [{"chunk_id": "QSG#s9", "parent": "QSG#s9", "by": "bm25", "rank": 1}]},
+                               "covered": [], "added": ["QSG#s9"], "error": None})
+        self.assertNotIn(jb.QSG_TROUBLE_NOTE, llm.calls[0][0][1]["content"])
+        self.assertFalse(self.logged[-1]["generation"]["qsg_trouble_note"])
+
+    def test_router_log_brochure(self):
+        log, _ = self.router_run("DCP-T730DW 브로슈어 기준 인쇄 속도는?")
+        self.assertEqual((log["routes"], log["triggers"]), (["brochure"], {"brochure": "브로슈어"}))
+        self.assertEqual(log["hits"], {"brochure": [{"chunk_id": "BRO#p1", "parent": "BRO#p1", "by": "bm25", "rank": 1}]})
+        self.assertEqual((log["covered"], log["added"], log["error"]), ([], ["BRO#p1"], None))
+        self.assertEqual(log["qsg_trouble"], {"question": False, "note_added": False})
+        self.assertEqual(self.logged[-1]["route"]["added"], ["BRO#p1"])      # old record["route"] kept
+
+    def test_router_log_qsg_trouble(self):
+        log, llm = self.router_run("DCP-T730DW 빠른 설정 가이드는 설정 실패 시 무엇을 하라고 하나요?")
+        self.assertEqual(log["qsg_trouble"], {"question": True, "note_added": True})
+        self.assertEqual(log["hits"]["qsg_trouble"], [{"chunk_id": "QSG#s9", "parent": "QSG#s9", "by": "text", "rank": 1}])
+        self.assertIn(jb.QSG_TROUBLE_NOTE, llm.calls[0][0][1]["content"])
+        self.assertTrue(self.logged[-1]["generation"]["qsg_trouble_note"])
+
+    def test_router_log_off(self):
+        log, _ = self.router_run("DCP-T730DW 빠른 설정 가이드의 연결 단자는?", router=False)
+        self.assertEqual(log, {"enabled": False})
+        self.assertNotIn("route", self.logged[-1])
+
+    def test_assist_log_cited_intersection(self):
+        """record["assist"]: cited = the final answer's cited parents that the stage added (citation order)."""
+        stages = {"router": {"added": ["QSG#s7"], "covered": ["QSG#s8"]},
+                  "ask_slots": {"segments": ["a?", "b?"], "synonyms": [], "added": ["P9", "P4"]},
+                  "followup": {"mode": "terms", "model": None, "added": ["F1", "F2"], "kept": True}}
+        generation = {"cited": {"parents": ["P4", "M1", "F2", "QSG#s8", "P9", "P4"]}}
+        log = jb.assist_log(stages, generation, 3, 6)
+        self.assertEqual(log["router"], {"added": ["QSG#s7"], "covered": ["QSG#s8"], "cited": []})  # covered != added
+        self.assertEqual(log["ask_slots"]["cited"], ["P4", "P9"])
+        self.assertEqual(log["followup"]["cited"], ["F2"])
+        self.assertEqual((log["k_ranked"], log["k_sent"]), (3, 6))
+        self.assertEqual(jb.assist_log({"router": {"added": ["X"], "covered": []}}, None, 3, 3)["router"]["cited"], [])
+        self.assertEqual(jb.followup_mode({"terms": ["기지국 ID"], "added": []}), "terms")
+        self.assertEqual(jb.followup_mode({"terms": ["(answer)"], "added": []}), "answer")
+        self.assertEqual(jb.followup_mode({"terms": ["(answer)"], "model": "DCP-T730DW", "added": []}), "model")
+
+    def test_assist_log_leaves_out_stages_not_run(self):
+        """No route, one ask, nothing missing in the answer: only k_ranked / k_sent."""
+        self.router_run("DCP-T730DW 용지 걸림은 어떻게 해결하나요?")
+        record = self.logged[-1]
+        self.assertEqual(record["assist"], {"k_ranked": record["llm_k"]["k"],
+                                            "k_sent": record["generation"]["evidence"]})
+        self.assertEqual(record["followup"], {"terms": [], "skipped": "no_term"})      # old log kept
+
+    def test_assist_log_router(self):
+        self.router_run("DCP-T730DW 브로슈어 기준 인쇄 속도는?")
+        assist = self.logged[-1]["assist"]
+        self.assertEqual(assist["router"], {"added": ["BRO#p1"], "covered": [], "cited": []})   # no 근거 line
+        self.assertNotIn("ask_slots", assist)
+        self.assertEqual(assist["k_sent"], self.logged[-1]["generation"]["evidence"])    # blocks actually sent
+
+    def test_assist_log_followup_second_answer_citations(self):
+        """When the follow-up's second answer is kept, its citations (not the first answer's) are used."""
+        class SeqLLM(FakeLLM):
+            def __init__(self, texts):
+                super().__init__()
+                self.texts = list(texts)
+
+            def __call__(self, messages, **options):
+                self.text = self.texts[len(self.calls)]
+                return super().__call__(messages, **options)
+
+        class AllBM25:
+            def search(self, _text, _mask, k):
+                return [(i, 1.0) for i in range(3)][:k]
+        parents = [parent("MAN#p10#01", 10, "용지 걸림"), parent("MAN#p20#01", 20, "기지국 ID"),
+                   parent("MAN#p30#01", 30, "기타")]
+        index = FakeIndex(parents)
+        index.bm25 = AllBM25()
+        llm = SeqLLM(["먼저 **기지국 ID**를 설정합니다. 설정 경로는 설명서에서 확인되지 않습니다.\n근거: [1]",
+                      "먼저 기지국 ID를 설정합니다. 메뉴 > 팩스 > 기지국 ID 순서로 설정합니다.\n근거: [1][2]"])
+        with patch.dict(jb.DEFAULTS, {"router": None}):
+            JbAnswerTest.run_answer(self, fake_result(index, [(0, 0.05)]),
+                                    question="DCP-T730DW 팩스 표지는 어떻게 설정하나요?", generation=True, llm=llm)
+        record = self.logged[-1]
+        self.assertEqual(len(llm.calls), 2)
+        self.assertEqual(record["generation"]["cited"]["parents"], ["MAN#p10#01"])          # first answer
+        self.assertEqual(record["followup"]["added"], ["MAN#p20#01", "MAN#p30#01"])
+        self.assertTrue(record["followup"]["kept"])
+        self.assertEqual(record["assist"]["followup"],
+                         {"mode": "terms", "model": None, "added": ["MAN#p20#01", "MAN#p30#01"], "kept": True,
+                          "cited": ["MAN#p20#01"]})
+        self.assertNotIn("router", record["assist"])
+
+    def test_route_triggers(self):
+        self.assertEqual(jb.route_triggers("빠른 설정 가이드는 설정 실패 시 무엇을 하라고 하나요?"), {"qsg": "빠른 설정 가이드"})
+        self.assertEqual(jb.route_triggers("복사 매수는 어떻게 지정하나요?"), {})
+        self.assertEqual(jb.route_triggers("메뉴 경로는?", {"routes": ["menu"]}), {"menu": "메뉴 경로"})
+        self.assertEqual(jb.route_indices({"qsg": [(4, "bm25", 1), (7, "vector", 2)]}), {"qsg": [4, 7]})
+
     def test_ask_query_synonyms(self):
         self.assertEqual(jb.ask_query("자동 응답기 쪽의 응답 벨 횟수는?"), "자동 응답기 쪽의 응답 벨 횟수는? 외부 TAD 벨울림")
         self.assertEqual(jb.ask_query("복사 매수는?"), "복사 매수는?")
@@ -1067,6 +1238,11 @@ class NeighborTest(unittest.TestCase):
         # first k unchanged; the 2nd ask's parent (P9, not sent yet) is appended right after them
         self.assertEqual([c["parent_chunk_id"] for c in out[:4]], ["P0", "P1", "P2", "P9"])
         self.assertEqual(info["extra"], 1)
+        self.assertEqual(info["segment_texts"], ["번호는 어디에 입력하나요?", "또 다시 걸기를 누르면 몇 개가 표시되나요?"])
+        self.assertEqual(info["synonyms"], [])
+        with patch("pipelines.jb.retrieve.model_mask", return_value=None):
+            _, syn = jb.ask_slots("자동 응답기는 어디에 연결하나요? 벨 횟수는 몇 번인가요?", cands, FakeIndex(), [], 3)
+        self.assertEqual(syn["synonyms"], ["외부 TAD", "벨울림"])
         same, none = jb.ask_slots("복사 매수는?", cands, FakeIndex(), [], 3)
         self.assertEqual((same, none), (cands, {}))
 

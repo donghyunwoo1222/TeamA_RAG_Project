@@ -140,20 +140,34 @@ eval/grade_results.py에 "라우터·보조 단계" 채점 절을 추가해 주�
 
 ## Step 5 (사람이 실행)
 
-**목표:** 라우터가 정답을 늘렸는지 줄였는지 문항별로 확인합니다. API 비용이 들어서 WP가 아니라 사람이 실행합니다.
+**목표:** 라우터가 정답을 늘렸는지 줄였는지 문항별로 확인합니다. API 비용이 들어서 WP가 아니라 사람이 실행합니다. 켬(A)과 끔(B)을 **같은 도구(stage4_eval.py)·같은 질문 세트·같은 판정기**로 돌려야 비교가 공정합니다.
+
+1. 기록: `git log -1 --format=%h`로 지금 코드 SHA를 적어 둡니다(두 실행이 같은 코드여야 합니다).
+2. 질문 세트 고르기: 라우터는 질문에 "빠른 설정 가이드", "브로슈어" 같은 말이 있을 때만 동작하므로, 그런 질문이 들어 있는 세트를 고릅니다.
 
 ```powershell
-.\.venv\Scripts\python.exe main.py --pipeline jb --eval <질문.jsonl> > <결과_A.jsonl>
+Select-String -Path <질문.jsonl> -Pattern "빠른 설정 가이드|퀵 가이드|브로슈어|브로셔|카탈로그" | Measure-Object
 ```
+
+3. A(라우터 켬) 실행:
 
 ```powershell
-.\.venv\Scripts\python.exe pipelines\jb\artifacts\stage4_eval.py --config router_off --override '{\"router\": null}'
+.\.venv\Scripts\python.exe pipelines\jb\artifacts\stage4_eval.py --sets <질문.jsonl> --config router_on --repeat 2
 ```
 
-- A(켬)와 B(끔)를 각각 `grade_results.py --log ... --since ...`로 채점한 뒤, 두 `graded.md`의 문항별 판정을 비교합니다.
-- 비교 기능이 필요하면 Step 4 다음에 "grade_results.py --compare" 카드를 추가합니다.
+4. B(라우터 끔) 실행:
 
----
+```powershell
+.\.venv\Scripts\python.exe pipelines\jb\artifacts\stage4_eval.py --sets <질문.jsonl> --config router_off --repeat 2 --override '{\"router\": null}'
+```
+
+5. 문항별 비교:
+
+```powershell
+.\.venv\Scripts\python.exe pipelines\jb\artifacts\stage4_eval.py --compare router_on router_off
+```
+
+6. 판단: 라우터가 걸린 문항의 변화만 라우터 효과입니다. 라우터가 걸리지 않은 문항이 바뀌었다면 LLM·판정기 흔들림이므로, 그 개수를 흔들림 기준으로 봅니다.
 
 ## Step 6
 
