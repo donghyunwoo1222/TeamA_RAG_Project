@@ -246,7 +246,7 @@ DEFAULTS = {
     # D4: QSG s7 (D4-07) was outside the whole-question candidates. "menu" is not on by default: offline on the
     # 11/26 22:30 D4 run it pushed D4-04's answer page p.176 out for a settings-table page and fetched p.603,
     # not D4-06's p.549. QSG on D4 (BM25 side): D4-07 and D4-08 routed, no LLM parent pushed out.
-    # Read at answer time; logged as record["route"]. None = off.
+    # Read at answer time; logged as record["router"] (routed parents in record["assist"]["router"]). None = off.
     "router": {"routes": ["qsg", "brochure"], "per_route": 1},
     # Page route (2026-11-27): a brochure question that names a page ("잉크젯 브로슈어 4쪽", "6쪽 표"; page_refs)
     # gets that page's parent as LLM evidence (page_slots): a one-parent page (promo page, BRO-INKJET-T830#p4)
@@ -3459,15 +3459,12 @@ def _answer(question, request_id, started, state):
                     route_hits = route_search(question, index, result.get("targets") or (),
                                               result.get("query_vector"))
                 except Exception as error:  # noqa: BLE001  the router must not break the answer
-                    record["route"] = {"error": error_text(error)}
-                    if "error" in router:
-                        router["error"] = error_text(error)
+                    router["error"] = error_text(error)
             if route_hits:
                 if "hits" in router:
                     router["hits"] = route_hits_log(route_hits, chunks, parents)
                 llm_candidates, routed = route_slots(llm_candidates, route_indices(route_hits), chunks, parents,
                                                      llm_k + extra_k)
-                record["route"] = routed
                 if "covered" in router:
                     router["covered"], router["added"] = list(routed.get("covered", [])), list(routed.get("added", []))
                 extra_k += routed.get("extra", 0)

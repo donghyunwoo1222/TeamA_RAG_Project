@@ -8,7 +8,8 @@ For every line of the retrieval log (data/.logs/jb/retrieval.jsonl) whose ts sta
   and turned into parents with retrieve.to_evidence(..., SEARCH_K) - what _answer() hands to the router.
 - recompute with the current code: route_search(question, index, models, None) (BM25 only: the question
   vector is not in the log) -> route_slots(..., k) -> ask_slots(..., k + route extra), k = recorded llm_k.k.
-- compare with the recorded values: route.added (or router.added) and llm_k.ask_slots.parents.
+- compare with the recorded values: router.added (+ assist.router.added = route parents; older logs:
+  route.added / route.parents) and llm_k.ask_slots.parents.
   A difference whose recorded parent never shows up among the BM25 route hits (or router.hits marks it "by":
   "vector") is counted as "vector-only" (a route hit the replay cannot see).
 Lines without the expected fields (abstentions, compound questions, older logs, unknown chunk ids) are skipped
@@ -49,12 +50,24 @@ def read_log(path, since, limit):
                 return
 
 
+def recorded_route(rec):
+    """(router added, router parents, error) as logged. Current logs: record["router"] (added / error) and
+    record["assist"]["router"]["added"] (= route_slots parents); older logs also had record["route"]
+    (added / parents / error), which is still read when present."""
+    old = rec.get("route")
+    if isinstance(old, dict):
+        return list(old.get("added") or []), list(old.get("parents") or []), old.get("error")
+    router = rec.get("router") or {}
+    assist = (rec.get("assist") or {}).get("router") or {}
+    return list(router.get("added") or []), list(assist.get("added") or []), router.get("error")
+
+
 def recorded_values(rec):
     """(route added, route parents, ask parents, route hits log or None) as logged."""
-    route = rec.get("route") or rec.get("router") or {}
+    added, parents, _error = recorded_route(rec)
     ask = ((rec.get("llm_k") or {}).get("ask_slots") or {})
     hits = (rec.get("router") or {}).get("hits") or None
-    return list(route.get("added") or []), list(route.get("parents") or []), list(ask.get("parents") or []), hits
+    return added, parents, list(ask.get("parents") or []), hits
 
 
 def skip_reason(rec):
@@ -69,8 +82,7 @@ def skip_reason(rec):
     stages = rec.get("stages") or {}
     if not any(isinstance(stages.get(s), list) and stages[s] for s in ("rerank", "hybrid")):
         return "stages.rerank/hybrid 없음"
-    route = rec.get("route") or rec.get("router") or {}
-    if route.get("error"):
+    if recorded_route(rec)[2]:
         return "기록된 router 오류"
     return None
 

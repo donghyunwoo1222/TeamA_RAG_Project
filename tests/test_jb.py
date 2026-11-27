@@ -1124,7 +1124,8 @@ class NeighborTest(unittest.TestCase):
         self.assertEqual(log["hits"], {"brochure": [{"chunk_id": "BRO#p1", "parent": "BRO#p1", "by": "bm25", "rank": 1}]})
         self.assertEqual((log["covered"], log["added"], log["error"]), ([], ["BRO#p1"], None))
         self.assertEqual(log["qsg_trouble"], {"question": False, "note_added": False})
-        self.assertEqual(self.logged[-1]["route"]["added"], ["BRO#p1"])      # old record["route"] kept
+        self.assertNotIn("route", self.logged[-1])                          # only record["router"] since 11/27
+        self.assertEqual(self.logged[-1]["assist"]["router"]["added"], ["BRO#p1"])
 
     def test_router_log_qsg_trouble(self):
         log, llm = self.router_run("DCP-T730DW 빠른 설정 가이드는 설정 실패 시 무엇을 하라고 하나요?")

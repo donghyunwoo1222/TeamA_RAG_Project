@@ -131,6 +131,48 @@ parts가 1개이거나, 분해 호출이 실패하거나, 리라이트와 임베
 - 구성 비교와 반복 편차 측정에는 캐시를 끈 상태로 돌립니다(기본값). 캐시가 켜져 있으면 두 번째 실행이 같은 답을 돌려줘 편차가 0으로 나옵니다.
 - 실행 중 PC가 절전에 들어가면 그 문항의 시간이 크게 찍히고 실행이 멈춥니다. 남은 `run<N>.jsonl.part`를 지우고 같은 명령을 다시 실행하면 다음 run부터 이어서 돕니다.
 
+### 검색 로그의 `router`·`assist` 필드
+
+`data/.logs/jb/retrieval.jsonl`의 한 줄(답변 1건)에 남는 라우터·보조 단계 기록입니다. 11/27부터 예전 `route` 필드는 쓰지 않습니다(평가 스크립트는 예전 로그의 `route`도 읽음).
+
+| 필드 | 뜻 |
+| --- | --- |
+| `router.enabled` | `DEFAULTS["router"]`가 켜져 있었는지. 꺼져 있으면 `{"enabled": false}`만 남음 |
+| `router.routes` | 질문 단어로 고른 경로(`qsg`·`brochure`, 설정 순서). 빈 목록이면 분기하지 않음 |
+| `router.triggers` | 경로마다 질문에서 걸린 단어(`{"qsg": "빠른 설정 가이드"}`) |
+| `router.qsg_trouble` | `question`: QSG 문제 해결 질문인지, `note_added`: 답변 지시문에 QSG 문제 해결 안내를 붙였는지 |
+| `router.hits` | 경로별 검색 결과 `[{"chunk_id", "parent", "by": "bm25"/"vector"/"text", "rank"}]` |
+| `router.covered` | 경로 부모가 이미 앞 k개 안에 있어 따로 추가하지 않은 부모 |
+| `router.added` | 후보에 없어서 새로 근거에 넣은 경로 부모 |
+| `router.error` | 경로 검색 오류 문구(없으면 `null`). 오류가 나도 답변은 계속함 |
+| `assist.page_route` | 쪽 지정 질문으로 넣은 부모 `added`, 이미 보낸 `covered`, 답이 인용한 `cited` |
+| `assist.router` | 라우터가 LLM 근거 자리를 준 부모 `added`(= route_slots parents), `covered`, `cited` |
+| `assist.ask_slots` | 물음표 항목 `segments`, 바꾼 검색어 `synonyms`, 항목별로 넣은 부모 `added`, `cited` |
+| `assist.followup` | 빠진 항목 재검색 `mode`(model/answer/terms), `model`, `added`, 두 번째 답을 썼는지 `kept`, `cited` |
+| `assist.k_ranked` / `assist.k_sent` | 보조 단계 전 LLM 근거 수 k / 실제로 보낸 근거 부모 수 |
+
+`assist`에는 실제로 돈 단계만 들어가고, `cited`는 최종 답의 `generation.cited.parents` 중 그 단계가 넣은 부모입니다(인용 순서).
+
+### 라우터 평가: `grade_results.py --log`, `check_router_log.py`
+
+```powershell
+# 채점 결과에 "## 라우터·보조 단계" 절 추가 (채점 호출 추가 없음, 로그 질문 문장으로 연결, 같은 질문은 마지막 줄)
+& $ragPython eval/grade_results.py --questions eval/expected/mix50-1-qa.jsonl --results eval/router_on.jsonl --log data/.logs/jb/retrieval.jsonl --since 2026-11-27T10 --out eval/router_on-graded.md
+# 로그의 router·ask_slots 선택을 현재 코드로 재현 (API 호출 없음, 표준 출력에 표)
+& $ragPython eval/check_router_log.py --since 2026-11-27T10
+& $ragPython eval/check_router_log.py --log data/.logs/jb/retrieval.jsonl --limit 200
+```
+
+- `--log`: jb 검색 로그 경로. `--since`: 이 ISO 시각 접두어 이상인 `ts`만 씀(예: `2026-11-27T10`). 같은 질문을 여러 번 돌렸으면 실행 시작 시각을 주어 이번 실행 줄만 고릅니다.
+- 라우터 절 지표:
+  - **경로별 정밀도·재현율**(`qsg`·`brochure`): 예측 = `router.routes`(없으면 예전 `route.routes`), 정답 = 질문의 `route` 필드, 없으면 gold 문서 접두어(QSG- → qsg, BRO- → brochure, MAN-만 → none). 답 없는 질문·gold 없는 질문은 빼고 셈.
+  - **혼동표**: 행 = 예측, 열 = 정답(qsg / brochure / none). 경로가 여럿인 질문은 해당 칸마다 1.
+  - **라우터 근거 적중**: `assist.router.added` 부모 중 문서가 같고 정답 쪽이 부모 쪽 범위 안에 있는 비율(부모 쪽 범위는 `jb.current_index()`에서 읽음, 색인이 없으면 "계산 불가").
+  - **답 반영(cited / added)**: 넣은 부모 중 최종 답이 인용한 비율.
+  - **정답률: 분기한 질문 / 분기하지 않은 질문**: 경로가 하나라도 예측된 질문과 아닌 질문의 정답(부분 제외) 비율.
+  - **단계 표**: router·ask_slots·followup마다 동작 수, 추가 있음, 근거 적중, 답 반영, 해당 질문 정답률. 문항별 표에는 경로(예측/정답)·라우터 추가·답 반영 열이 붙음.
+- `check_router_log.py`: 로그의 최종 순위(`stages.rerank`, 없으면 `hybrid`)로 route_search(BM25만) → route_slots → ask_slots를 다시 계산해 기록값(`router.added`, `assist.router.added`, `llm_k.ask_slots.parents`; 예전 로그는 `route.added`·`route.parents`)과 비교합니다. 벡터에서만 나온 경로 근거 차이는 "vector-only"로 따로 셉니다. `--limit`은 `--since` 뒤 최대 줄 수(0 = 전체). 파일은 쓰지 않습니다.
+
 ### 캐시 위치와 지우는 방법
 
 | 무엇 | 위치 | 지우기 |
