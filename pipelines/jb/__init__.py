@@ -395,6 +395,11 @@ DEFAULTS = {
     # question asks what to set first or its path. Top-3 sent parents only; at most max_added; outside
     # MAX_EXTRA_SLOTS. None = off. Log: record["prereq_link"], record["assist"]["prereq_link"].
     "prereq_link": {"max_added": 1},
+    # Evidence cap (11/27, tokens: 5.9 parents a question, up to 9). After every added stage, parents beyond `max`
+    # are dropped from the end, except the first k ranked ones and the chain_link / prereq_link / section_next
+    # ones (the question's own procedure). The brochure spec rows (spec_main_row, short) come after the cap.
+    # None = off. Log: record["evidence_cap"] {"dropped"}.
+    "evidence_cap": {"max": 7},
     # Chain link (11/27, docs/jb-chain-link-tasks.md Step 1): for a chained question (count_asks >= 2 or CHAIN_ASK)
     # with question models, a manual troubleshooting-table parent in the LLM evidence (after bm25_slot) has the
     # "관련 정보: <절 제목>" links of the symptom group that best matches the question (BM25 token overlap >= 2)
@@ -479,6 +484,7 @@ ENV_SWITCHES = {   # env name -> (DEFAULTS key, kind)
     "JB_CHAIN_LINK": ("chain_link", "switch"),
     "JB_SECTION_NEXT": ("section_next", "switch"),
     "JB_PREREQ_LINK": ("prereq_link", "switch"),
+    "JB_EVIDENCE_CAP": ("evidence_cap", "count_max"),
     "JB_SPEC_MAIN_ROW": ("spec_main_row", "switch"),
     "JB_QUERY_SYNONYMS": ("query_synonyms", "switch"),
     "JB_PAGE_ROUTE": ("page_route", "switch"),
@@ -531,6 +537,10 @@ def apply_env_switches(defaults, environ=None):
             if not value.isdigit():
                 raise ValueError(f"{name}={raw!r}: expected 0 (off) or a number of BM25 top parents")
             new = {"top": int(value)} if int(value) > 0 else None
+        elif kind == "count_max":
+            if not value.isdigit():
+                raise ValueError(f"{name}={raw!r}: expected 0 (off) or the most LLM evidence parents")
+            new = {"max": int(value)} if int(value) > 0 else None
         elif value in ENV_TRUE:
             current = defaults.get(key)
             new = current if current not in (None, False) else ENV_ON[key]
@@ -2402,6 +2412,24 @@ def section_next(evidence, parents, targets, max_added=1):
     return list(evidence) + added, log
 
 
+def evidence_cap(evidence, k, max_items):
+    """(evidence, dropped parent ids): parents beyond `max_items` dropped from the end, keeping the first `k` and
+    the chain_link / prereq_link / section_next items (DEFAULTS["evidence_cap"])."""
+    items = list(evidence)
+    if not max_items or len(items) <= max_items:
+        return items, []
+    keep = [pos < k or bool(item.get("chain_link_of") or item.get("prereq_of") or item.get("section_next_of"))
+            for pos, item in enumerate(items)]
+    dropped = []
+    for pos in range(len(items) - 1, -1, -1):
+        if len(items) - len(dropped) <= max_items:
+            break
+        if not keep[pos]:
+            dropped.append(pos)
+    out = [item for pos, item in enumerate(items) if pos not in set(dropped)]
+    return out, [items[pos].get("parent_chunk_id") for pos in sorted(dropped)]
+
+
 def bm25_slots(evidence, bm25_stage, chunks, parents, top=1):
     """(LLM evidence, log) with the parents of the BM25 top `top` chunks (record["stages"]["bm25"], model-filtered
     main search) appended at the end when not in the evidence yet (DEFAULTS["bm25_slot"]). Nothing earlier
@@ -3618,7 +3646,15 @@ def followup_retry(question, first, llm_evidence, index, targets, record, starte
     if not added:
         info["skipped"] = "no_new_parent"
         return None
-    evidence = list(llm_evidence) + with_pages(added, chunks, parents)
+    if config.get("light", True):
+        # 11/27: the second call re-sent every first-call parent (about 4,100 tokens a call). Light: the parents
+        # the first answer cited (the first 2 sent when none were cited) + the new ones.
+        cited = set(((record.get("generation") or {}).get("cited") or {}).get("parents") or ())
+        base = [item for item in llm_evidence if item.get("parent_chunk_id") in cited] or list(llm_evidence)[:2]
+        info["light"] = {"kept": [item.get("parent_chunk_id") for item in base]}
+    else:
+        base = list(llm_evidence)
+    evidence = base + with_pages(added, chunks, parents)
     sub = {"timings_ms": {}}
     second = llm_answer(question, evidence, parents, targets, sub, started)
     record["timings_ms"]["followup_generate"] = sub["timings_ms"].get("generate")
@@ -4321,6 +4357,10 @@ def _answer(question, request_id, started, state):
                                                       int(sibling.get("max_added", 2)))
                 if added:
                     record["sibling"] = [item["parent_chunk_id"] for item in added]
+            cap = DEFAULTS.get("evidence_cap")
+            if cap and not compound:
+                llm_evidence, dropped = evidence_cap(llm_evidence, k_ranked, int(cap.get("max", 7)))
+                record["evidence_cap"] = {"max": int(cap.get("max", 7)), "dropped": dropped}
             if DEFAULTS.get("spec_main_row"):     # last: before build_messages() checks brochure_list_note
                 llm_evidence, added = spec_main_rows(llm_evidence, parents, result.get("targets") or ())
                 record["spec_main_row"] = {"added": [item["parent_chunk_id"] for item in added]}
