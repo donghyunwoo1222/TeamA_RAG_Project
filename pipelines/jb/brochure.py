@@ -532,6 +532,12 @@ SECTION_SLUG = {
 MAIN_SECTION = "주요 사양"
 SPEC_LABEL = "제품 브로슈어 사양표"
 PROMO_LABEL = "제품 브로슈어"
+# 제품 사진 위 배지(이미지라 텍스트로 추출되지 않음). 2026-11-27 PDF 4쪽 렌더링으로 사람이 확인.
+# (문서, 쪽) → {모델: [배지]}. 적힌 모델의 특징 목록이 그 쪽에 없으면 BrochureError(PDF 변경 감지).
+PHOTO_BADGES = {("BRO-INKJET-T830", 4): {"DCP-T730DW": ["ADF", "Wireless", "Duplex"],
+                                          "DCP-T830DW": ["ADF", "Wireless", "Duplex"],
+                                          "MFC-T930DW": ["ADF", "Wireless", "Duplex"]}}
+BADGE_GLOSS = {"ADF": "자동 문서 급지대", "Wireless": "무선", "Duplex": "양면 인쇄"}
 EXTRA_CHUNK_FIELDS = ("doc_type", "content_kind", "footnotes")
 WARN_TOKENS = 400
 # 표지 배지처럼 줄 순서가 깨지는 곳의 고친 글(검토표에 남김)
@@ -738,6 +744,95 @@ def is_target(doc_id, models):
     return any(m in TARGETS[doc_id] for m in models)
 
 
+def target_models(doc_id, col):
+    """열 모델 중 대상 모델만 (["MFC-T930DW", "MFC-T935DW"] → ["MFC-T930DW"])."""
+    return [m for m in col if m in TARGETS[doc_id]]
+
+
+def off_target_models(doc_id):
+    """그 문서 사양표 열에 나오지만 TARGETS에 없는 모델 이름."""
+    cols = DOCS[doc_id]["pages"].values()
+    return {m for page in cols for col in page for m in col if m not in TARGETS[doc_id]}
+
+
+MODEL_LIST = re.compile(rf"{MODEL_ONE}(?:(?:, |/){MODEL_ONE})+")
+
+
+def drop_listed_models(doc_id, value):
+    """값 안에서 대상 모델과 함께 나열된 대상 밖 모델 이름(off_target_models)을 구분자와 함께 뺀다.
+    → (새 값, 뺀 이름 목록). 대상 모델이 없는 나열·DOCS 열에 없는 이름은 그대로."""
+    off, targets, dropped = off_target_models(doc_id), TARGETS[doc_id], []
+
+    def fix(m):
+        parts = re.split(r"(, |/)", m.group(0))
+        names, seps = parts[0::2], parts[1::2]
+        if not any(n in targets for n in names) or not any(n in off for n in names):
+            return m.group(0)
+        dropped.extend(n for n in names if n in off)
+        out = [n for n in names if n not in off]
+        sep = seps[0] if len(set(seps)) == 1 else ", "
+        return sep.join(out)
+
+    return MODEL_LIST.sub(fix, value), list(dict.fromkeys(dropped))
+
+
+def clean_shared_models(doc_id, pno, rows, keep):
+    """대상 열 레코드의 값에서 대상 밖 모델 이름을 뺀 사본 → (rows, excluded "shared_column_model").
+    원래 값은 사본의 raw_value에 남는다(raw = PDF 칸 글은 그대로). 열 이름의 대상 밖 모델
+    (MFC-T930DW/MFC-T935DW의 MFC-T935DW)도 열마다 한 번 기록한다."""
+    out, log = [], {}
+    for r in rows:
+        col = tuple(r["column_models"])
+        if col not in keep:
+            out.append(r)
+            continue
+        value, dropped = drop_listed_models(doc_id, r["value"])
+        if dropped:
+            entry = log.setdefault(col, {"dropped": [], "values": []})
+            entry["dropped"] += dropped
+            entry["values"].append({"section": r["section"], "label": r["label"],
+                                    "raw_value": r.get("raw_value", r["value"]), "value": value})
+            r = {**r, "value": value, "raw_value": r.get("raw_value", r["value"])}
+        out.append(r)
+    excluded = []
+    for col in keep:
+        kept = target_models(doc_id, col)
+        entry = log.get(col, {"dropped": [], "values": []})
+        dropped = list(dict.fromkeys([m for m in col if m not in kept] + entry["dropped"]))
+        if not dropped:
+            continue
+        excluded.append({
+            "document_id": doc_id, "pdf_page": pno, "kind": "shared_column_model",
+            "column_models": list(col), "kept": kept, "dropped": dropped,
+            "reason": "대상 밖 모델 이름 제거(열 이름·값 나열)", "values": entry["values"],
+            "text": f"{col_name(col)} → {col_name(kept)}; 값 {len(entry['values'])}개에서 "
+                    f"{', '.join(entry['dropped']) or '-'} 제거"})
+    return out, excluded
+
+
+# (문서, 쪽, 행 이름, 원래 값) 전체 일치 → 칸 값. 괄호 조건이 어느 항목에 붙는지 밝히는 설명만
+# 뒤에 붙인다(원래 문구 유지). 일반 규칙이 아니라 이 칸 하나만. 키가 적용되지 않으면 BrochureError.
+CELL_NOTES = {("BRO-INKJET-T830", 7, "최대 팩스 크기", "A4, LTR, LEGAL(ADF 사용 시)"):
+              "A4, LTR, LEGAL(ADF 사용 시) [ADF 사용 시 조건은 LEGAL에만 표기됨]"}
+
+
+def apply_cell_notes(records, notes=None):
+    """spec_rows 레코드 → CELL_NOTES를 적용한 사본 목록. 원래 값은 사본의 raw_value에 남는다.
+    입력 레코드는 바꾸지 않는다. 적용되지 않은 키가 있으면(PDF 값 변경) BrochureError."""
+    notes = CELL_NOTES if notes is None else notes
+    out, used = [], set()
+    for r in records:
+        key = (r["document_id"], r["pdf_page"], r["label"], r["value"])
+        if key in notes:
+            used.add(key)
+            r = {**r, "value": notes[key], "raw_value": r["value"]}
+        out.append(r)
+    unused = [k for k in notes if k not in used]
+    if unused:
+        raise BrochureError(f"CELL_NOTES 키가 사양표 칸과 일치하지 않음(PDF 변경?): {unused}")
+    return out
+
+
 def build_spec_chunks(records):
     """spec_rows 레코드 → (children, parents, excluded)."""
     children, parents, excluded = [], [], []
@@ -754,6 +849,8 @@ def build_spec_chunks(records):
                                  "rows": len(mine),
                                  "text": " / ".join(f"{r['label']}: {r['value']}" for r in mine)})
         keep = [c for c in cols if is_target(doc_id, c)]
+        rows, shared = clean_shared_models(doc_id, pno, rows, keep)
+        excluded += shared
         sections = list(dict.fromkeys(r["section"] for r in rows))
         for sec in sections:
             if sec not in SECTION_SLUG:
@@ -768,18 +865,20 @@ def build_spec_chunks(records):
                 vals = [cell[(lb, col)] for lb in labels if (lb, col) in cell]
                 if not vals:
                     continue
-                name_col = col_name(col)
+                tcol = target_models(doc_id, col)
+                name_col = col_name(tcol)
                 text = (f"[{name_col} {SPEC_LABEL}] {name} — "
                         + " / ".join(f"{r['label']}: {r['value']}" for r in vals))
                 notes = [dict(f, label=r["label"]) for r in vals for f in r["footnotes"]]
                 kids.append(chunk_record(
                     chunk_id=f"{pid}#{name_col}", doc_id=doc_id, parent_id=pid, title=name,
-                    section_path=[SPEC_LABEL, name], page=pno, models=col, text=text,
+                    section_path=[SPEC_LABEL, name], page=pno, models=tcol, text=text,
                     split_method="brochure_spec_column", kind="spec", footnotes=notes,
                     part=(n, len(keep))))
             if not kids:
                 continue
-            head = "| 항목 | " + " | ".join(md(col_name(c)) for c in keep) + " |"
+            head = ("| 항목 | " + " | ".join(md(col_name(target_models(doc_id, c))) for c in keep)
+                    + " |")
             table = [head, "|---|" + "---|" * len(keep)]
             for lb in labels:
                 vs = [cell.get((lb, c)) for c in keep]
@@ -787,7 +886,7 @@ def build_spec_chunks(records):
                     table.append(f"| {md(lb)} | "
                                  + " | ".join(md(v["value"]) if v else "" for v in vs) + " |")
             ptext = f"[{SPEC_LABEL} · {doc_id} p.{pno}] {name}\n" + "\n".join(table)
-            models = [m for c in keep for m in c]
+            models = [m for c in keep for m in target_models(doc_id, c)]
             parents.append(chunk_record(
                 chunk_id=pid, doc_id=doc_id, parent_id=None, title=name,
                 section_path=[SPEC_LABEL, name], page=pno, models=models, text=ptext,
@@ -833,6 +932,10 @@ def build_promo_page(doc_id, pno, lines, doc_notes):
             chunk_id=f"{pid}#b{n}", doc_id=doc_id, parent_id=pid, title=title,
             section_path=[PROMO_LABEL, title], page=pno, models=models, text=text,
             split_method=f"brochure_{b['kind']}", kind=b["kind"], footnotes=fn))
+    badges = PHOTO_BADGES.get((doc_id, pno), {})
+    missing = [m for m in badges if m not in {h.text for h, _, _ in lists}]
+    if missing:
+        raise BrochureError(f"{doc_id} p.{pno} 배지 대상 모델의 특징 목록이 쪽에 없음: {missing}")
     for h, its, sec in lists:
         body = " / ".join(l.text for l in its)
         if h.text not in targets:
@@ -842,6 +945,9 @@ def build_promo_page(doc_id, pno, lines, doc_notes):
             continue
         title = " > ".join(t for t in (sec, f"{h.text} 주요 특징") if t)
         text = f"[{h.text} {PROMO_LABEL}] {title}\n{body}"
+        if h.text in badges:
+            text += "\n제품 사진 위 배지: " + ", ".join(
+                f"{b}({BADGE_GLOSS[b]})" for b in badges[h.text])
         children.append(chunk_record(
             chunk_id=f"{pid}#models#{h.text}", doc_id=doc_id, parent_id=pid, title=title,
             section_path=[PROMO_LABEL, title], page=pno, models=[h.text], text=text,
@@ -926,7 +1032,7 @@ def block_texts(page):
 
 def build_chunks(records, pages, data_dir=DATA):
     """→ (children, parents, excluded, review{doc: [str]})."""
-    children, parents, excluded = build_spec_chunks(records)
+    children, parents, excluded = build_spec_chunks(apply_cell_notes(records))
     review = {}
     general = {(pg["document_id"], pg["pdf_page"]): pg["review"]["general"] for pg in pages}
     spec_notes = {}

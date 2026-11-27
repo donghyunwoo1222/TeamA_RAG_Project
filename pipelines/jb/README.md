@@ -42,7 +42,7 @@ $ragPython = '.\.venv\Scripts\python.exe'
 
 ## 3단계: 검색 (기본 구성 고정, 근거 `artifacts/grid54_summary.md` 7·8절, 이전 Gemini 기준 `artifacts/stage3_summary.md`)
 
-기본 구성은 `__init__.py`의 `DEFAULTS` 한곳에 있습니다. OpenAI 임베딩 기준 검색 구성 비교(grid54, 확장셋 필터 on MRR, 0.02 규칙)로 정한 공식 구성입니다: 청킹 D′(`chunks.jsonl`, 부모 `chunks_B.jsonl`, 최고 D와 0.0191 차이로 더 단순한 D′) · 임베딩 `text-embedding-3-small`(1,536차원, 공식 평가 허용 모델) · 검색 B Hybrid(`retriever: "hybrid"`, RRF k=60, 검색기별 후보 50, BM25:Vector = 1:1, 모델 필터 on, 다중 모델 union. OpenAI에서는 Hybrid 1:1 0.645가 BM25 0.617·Vector 0.598보다 높음) · Re-ranking 끔 · 거절은 Hybrid 1위 RRF 점수 < 0.0261(확장셋 + dev셋 기준, 부당 거절 0) · index_run_id `a2ceaa3932aa` · 답변은 상위 근거 5개(부모 text를 근거당 tiktoken 800토큰까지, 절 경로, document_id, PDF 쪽)와 질문으로 `generate.generate()`를 1회 호출합니다(`gpt-6-luna`, 프롬프트는 `__init__.py`의 `ANSWER_PROMPT`에 v2 규칙을 더한 것(`prompt_version: "v2"`), `GENERATION = False`면 3단계 안내문 답변). 인접 부모 보강이 켜져 있습니다(`neighbor: {"enabled": True, "max_added": 2}`): 상위 근거 부모가 쪽 맨 위에서 이어지는 표·문단이면 같은 블록의 앞 부모를 LLM에 함께 넘기고(질문당 최대 2개), 응답 evidence에는 빈 칸이 있을 때만 들어갑니다. 쪽 넘김 표를 합친 청크(Dpm+Bm)는 확장셋 MRR 0.623으로 현재 0.645보다 0.02 넘게 낮아 채택하지 않았고, 청크와 색인은 그대로입니다(근거 `artifacts/page_split_summary.md`). LLM은 가격·출시일·보증 기간처럼 설명서가 다루지 않는 정보를 물을 때만 `[NO_ANSWER]`를 내고, 그러면 `abstained: true`, `evidence: []`가 됩니다. 호출이 실패하거나 30초를 넘기면 오류 문구 없이 안내문 답변으로 대체하고 로그에 `generation_error`를 남깁니다. 저소음 모드 질문은 LLM 없이 추출 답변을 씁니다(`QUIET_MODE_VIA_LLM`). 모든 응답에 Team Agent API v2 `usage`(model·SDK 토큰·total = input + output·embedding_model, LLM을 부르지 않으면 토큰 0)가 들어갑니다. 로그(`data/.logs/jb/retrieval.jsonl`)에는 `abstain_reason`(low_score / out_of_scope / llm_no_answer), 생성 시간, 토큰, 프롬프트 길이가 남습니다(점검: `artifacts/preflight_step3_summary.md`, `artifacts/preflight_step2_llm.md`)(근거: `artifacts/preflight_step1_summary.md`). `retriever: "vector"`로 바꾸면 검색 A를 쓰며, 다시 빌드해야 합니다(검색기는 `index_run_id`에 들어감). BM25 토큰은 질문 임베딩 실패 시 대체 검색에도 쓰입니다. `build_index`는 검색기 값, `chunk.DEFAULT_STRATEGY`·`retrieve.STEP4_HYBRID`가 이 값과 다르면 멈춥니다.
+기본 구성은 `__init__.py`의 `DEFAULTS` 한곳에 있습니다. OpenAI 임베딩 기준 검색 구성 비교(grid54, 확장셋 필터 on MRR, 0.02 규칙)로 정한 공식 구성입니다: 청킹 D′(`chunks.jsonl`, 부모 `chunks_B.jsonl`, 최고 D와 0.0191 차이로 더 단순한 D′) · 임베딩 `text-embedding-3-small`(1,536차원, 공식 평가 허용 모델) · 검색 B Hybrid(`retriever: "hybrid"`, RRF k=60, 검색기별 후보 50, BM25:Vector = 1:1, 모델 필터 on, 다중 모델 union. OpenAI에서는 Hybrid 1:1 0.645가 BM25 0.617·Vector 0.598보다 높음) · Re-ranking 끔 · 거절은 Hybrid 1위 RRF 점수 < 0.0261(확장셋 + dev셋 기준, 부당 거절 0) · index_run_id `a2ceaa3932aa` · 답변은 상위 근거 5개(부모 text를 근거당 tiktoken 800토큰까지, 절 경로, document_id, PDF 쪽)와 질문으로 `generate.generate()`를 1회 호출합니다(`gpt-6-luna`, 프롬프트는 `__init__.py`의 `ANSWER_PROMPT`에 v2 규칙을 더한 것(`prompt_version: "v2"`), `GENERATION = False`면 3단계 안내문 답변). 인접 부모 보강이 켜져 있습니다(`neighbor: {"enabled": True, "max_added": 2}`): 상위 근거 부모가 쪽 맨 위에서 이어지는 표·문단이면 같은 블록의 앞 부모를 LLM에 함께 넘기고(질문당 최대 2개), 같은 쪽의 둘째 이후 부모가 2단계 이상의 절차 번호로 시작하면 같은 절의 앞 부모(절차 앞부분)도 함께 넘깁니다(`procedure_head`, 11/26 D4-09). 같은 쪽에서 모델 그룹별로 나뉜 절차 뒤의 공통 안내 문장이 마지막 그룹 부모에만 있으면 앞 그룹 부모에도 답변 단계에서 붙입니다(`shared_tail`, 11/26 D4-07, 현재 색인 2곳: 레이저 p.299, 잉크젯 p.416). 질문이 출처를 밝히면(빠른 설정 가이드·브로슈어) 그 문서 청크만 따로 BM25·벡터로 찾아(문서 이름 단어는 검색어에서 뺌) 아직 보내지 않은 상위 부모를 기존 k개 뒤에 덧붙입니다(`router`, 11/26, 전체 검색은 그대로 두는 보조 분기; 메뉴 경로 분기는 D4-04 근거를 밀어내 기본에서 뺌). 답에 '확인되지 않습니다'가 있고 질문에 없는 굵은 핵심어(예: **기지국 ID**)가 있으면 그 핵심어로 BM25를 한 번 더 돌려 새 근거 2개를 붙이고 답을 다시 만듭니다. 빠진 문장이 줄었을 때만 두 번째 답을 씁니다(`followup`, 11/26 D4-06, 두 호출 토큰 모두 합산), 응답 evidence에는 빈 칸이 있을 때만 들어갑니다. 쪽 넘김 표를 합친 청크(Dpm+Bm)는 확장셋 MRR 0.623으로 현재 0.645보다 0.02 넘게 낮아 채택하지 않았고, 청크와 색인은 그대로입니다(근거 `artifacts/page_split_summary.md`). LLM은 가격·출시일·보증 기간처럼 설명서가 다루지 않는 정보를 물을 때만 `[NO_ANSWER]`를 내고, 그러면 `abstained: true`, `evidence: []`가 됩니다. 호출이 실패하거나 30초를 넘기면 오류 문구 없이 안내문 답변으로 대체하고 로그에 `generation_error`를 남깁니다. 저소음 모드 질문은 LLM 없이 추출 답변을 씁니다(`QUIET_MODE_VIA_LLM`). 단 질문이 저소음 모드를 이미 껐다고 하거나 끄는 방법을 물으면(`QUIET_MODE_OFF`, 11/26 D4-19) LLM으로 답합니다. 모든 응답에 Team Agent API v2 `usage`(model·SDK 토큰·total = input + output·embedding_model, LLM을 부르지 않으면 토큰 0)가 들어갑니다. 로그(`data/.logs/jb/retrieval.jsonl`)에는 `abstain_reason`(low_score / out_of_scope / llm_no_answer), 생성 시간, 토큰, 프롬프트 길이가 남습니다(점검: `artifacts/preflight_step3_summary.md`, `artifacts/preflight_step2_llm.md`)(근거: `artifacts/preflight_step1_summary.md`). `retriever: "vector"`로 바꾸면 검색 A를 쓰며, 다시 빌드해야 합니다(검색기는 `index_run_id`에 들어감). BM25 토큰은 질문 임베딩 실패 시 대체 검색에도 쓰입니다. `build_index`는 검색기 값, `chunk.DEFAULT_STRATEGY`·`retrieve.STEP4_HYBRID`가 이 값과 다르면 멈춥니다.
 
 ### 필요한 것
 
@@ -79,13 +79,13 @@ $ragPython = '.\.venv\Scripts\python.exe'
 | --- | --- | --- | --- | --- |
 | 쿼리 리라이트 | `rewrite` | `None` (11/26 저녁부터 끔, 질문당 토큰 약 2,000 예산. 켤 때 값 `{"mode": "expand"}`) | 켜면 `gpt-6-luna` 1회(5초 제한)로 설명서 용어 검색어 1개를 만들어 "원 질문 + 검색어"로 한 번 Hybrid 검색. 실패하면 원 질문으로 검색. 복합 질문 Step 6(5개 질문셋 × 3회)에서 정답 키 50 + portal31 대회 점수 추정 93.5(끔 88.3, decompose + compound 90.1) | `compound_summary.md`, `stage4_rewrite.md` |
 | 복합 질문 | `compound` | `None` (꺼짐) | 아래 "복합 질문 처리" 참고. compound_eval에서는 가장 좋았지만(99.6 대 expand 97.4), 단일 질문이 expand 검색어를 쓰지 못해 전체 점수가 낮아 채택하지 않음 | `compound_summary.md` |
-| 리랭킹 | `rerank` | `None` (11/26부터 끔. 옵션: 로컬 bge `{"model": "BAAI/bge-reranker-v2-m3", "top_n": 20, "input": "child"}`(LLM 토큰 0, 첫 질문에서 모델을 불러옴), LLM 리랭킹 `"model": "gpt-6-luna"`) | bge는 상위 부모 20개를 걸린 작은 청크 전체 텍스트로 점수 매겨 다시 정렬. gpt-6-luna는 상위 부모 20개를 걸린 작은 청크 앞 400자로 보여 주고 `gpt-6-luna` 1회(8초 제한)로 다시 정렬. 실패하면 Hybrid 순서 | `stage4_llm_rerank.md` |
-| 답변 생성 | `prompt_version`, `llm_evidence`, `evidence_clip` | `"v6"` (11/26부터, v5 규칙을 짧게 줄인 지시문 약 470토큰. v5는 v3 + 사용자가 이미 한 조치를 해결책으로 다시 안내하지 않는 규칙, D4-19), `{"k": 4, "per_ask": 2, "max": 6}` (11/26부터 k 4. 물음표 수 + "…며,"·"…이고,"·"…하고," 연결 또는 질문 모델 수로 센 질문 항목이 2개 이상이면 근거 부모를 2 × 항목 수(최대 6)로 늘림), `{"tokens": 400, "head": 60, "before": 40}` (400토큰이 넘는 부모는 앞 60토큰 + 검색에 걸린 작은 청크 주변만 보냄) | 서로 다른 부모 3개를 `[1]`~`[3]`로 붙여 `gpt-6-luna` 1회. round2-pre에서 LLM 인용이 모두 1~3번째였고, k 8 대비 생성 입력이 질문당 약 1,890토큰 줄고 점수 유지 | `stage4_baseline.md` |
+| 리랭킹 | `rerank` | `None` (11/26 밤 다시 끔. 옵션: 로컬 bge `{"model": "BAAI/bge-reranker-v2-m3", "top_n": 20, "input": "child"}`(LLM 토큰 0), LLM 리랭킹 `"model": "gpt-6-luna"`) | bge는 상위 부모 20개를 걸린 작은 청크 전체 텍스트로 점수 매겨 다시 정렬. gpt-6-luna는 상위 부모 20개를 걸린 작은 청크 앞 400자로 보여 주고 `gpt-6-luna` 1회(8초 제한)로 다시 정렬. 실패하면 Hybrid 순서 | `stage4_llm_rerank.md` |
+| 답변 생성 | `prompt_version`, `llm_evidence`, `evidence_clip` | `"v6"` (11/26부터, v5 규칙을 짧게 줄인 지시문 약 470토큰. v5는 v3 + 사용자가 이미 한 조치를 해결책으로 다시 안내하지 않는 규칙, D4-19), `{"k": 4, "per_ask": 2, "max": 6, "per_model": 2, "ask_slots": True}` (11/26부터 k 4. 모델이 1개이고 묻는 항목이 2개 이상이면 물음표로 나눈 항목마다 BM25 상위 3개 중 아직 보내지 않은 첫 부모를 기존 k개 뒤에 덧붙임(D4-05·02, 라우터와 합쳐 질문당 최대 2개). 질문 모델이 2개 이상이면 모델마다 근거 부모 2개를 먼저 채움(D4-09). 물음표 수 + "…며,"·"…이고,"·"…하고," 연결 또는 질문 모델 수로 센 질문 항목이 2개 이상이면 근거 부모를 2 × 항목 수(최대 6)로 늘림), `None` (11/26 21:43 실행에서 400토큰 자르기가 D4-07·20·21의 정답 문장을 잘라 끔. 옵션 `{"tokens": 400, "head": 60, "before": 40}`: 400토큰이 넘는 부모는 앞 60토큰 + 검색에 걸린 작은 청크 주변만 보냄) | 서로 다른 부모 3개를 `[1]`~`[3]`로 붙여 `gpt-6-luna` 1회. round2-pre에서 LLM 인용이 모두 1~3번째였고, k 8 대비 생성 입력이 질문당 약 1,890토큰 줄고 점수 유지 | `stage4_baseline.md` |
 | 거절 | `abstain` | `threshold 0.0261`, `text_rule: True` | `[NO_ANSWER]` 표식, 거절 문장으로만 된 답, 점수 거절(안전망), 범위 밖 모델 → `abstained: true`, `evidence: []` | `stage4_abstain.md` |
 | 근거 순서 | `evidence_order` | `"cited_first"` | 답 끝의 `근거: [2][7]` 줄(응답 answer에서는 지움)로 인용한 부모의 쪽을 evidence 앞에 둠 | `stage4_cited_evidence.md` |
 | 같은 질문 캐시 | `cache` | 둘 다 `False` | 공식 평가는 한 질문을 한 번만 물어 효과가 없으므로 끔. 데모·재시도에서만 켬 | `stage4_cache.md` |
 
-- 질문당 LLM 호출은 기본 1번(답변)이고 `gpt-6-luna`입니다(리라이트·리랭킹을 켜면 각각 1번씩 늘어남). 11/26 저녁부터 질문당 약 2,000토큰 예산(리라이트·리랭킹 끔, 지시문 v6, k 4, 근거 400토큰 자르기)이며 아직 실제 질문으로 측정하지 않았습니다. `usage`의 토큰은 호출한 SDK 값을 합칩니다. 임베딩은 `text-embedding-3-small`만 씁니다.
+- 질문당 LLM 호출은 기본 1번(답변)이고 `gpt-6-luna`입니다(리라이트·리랭킹을 켜면 각각 1번씩 늘어남). 11/26 저녁부터 질문당 약 2,000토큰 예산(리라이트·리랭킹 끔, 지시문 v6, k 4)이며 아직 실제 질문으로 측정하지 않았습니다. `usage`의 토큰은 호출한 SDK 값을 합칩니다. 임베딩은 `text-embedding-3-small`만 씁니다. 답변 호출은 묻는 항목이 2개 이상이면 추론 강도 `medium`, 하나면 `low`(`answer_effort`, 11/26), 나머지 호출은 `low`입니다.
 - 3회 평균: 대회 점수 추정 93.7(기준선 85.8), 질문당 약 9.7k 토큰, 약 $0.0011, P95 약 8.5초(로컬 Preflight 10문항 P95 16.9초).
 - 이전 동작으로 돌리려면 `rewrite`·`rerank`를 `None`, `evidence_order`를 `"retrieval"`로 바꿉니다. 색인은 다시 만들 필요가 없습니다(답변 쪽 설정이라 `index_run_id`가 바뀌지 않음).
 - 11/26 기본값(리라이트 expand, k 3) 3회 평균: 질문당 입력 약 7.7k 토큰, 약 $0.00088, P95 약 8.6초(로컬 Preflight 10문항 P95 9.0초, ALL PASS).
@@ -130,6 +130,48 @@ parts가 1개이거나, 분해 호출이 실패하거나, 리라이트와 임베
 - **자동 채점은 평가용입니다.** `answer()`와 `main.py --serve`(제출 경로)는 `stage4_eval.py`를 import하거나 부르지 않으며, 채점 토큰은 응답 `usage`에 들어가지 않습니다.
 - 구성 비교와 반복 편차 측정에는 캐시를 끈 상태로 돌립니다(기본값). 캐시가 켜져 있으면 두 번째 실행이 같은 답을 돌려줘 편차가 0으로 나옵니다.
 - 실행 중 PC가 절전에 들어가면 그 문항의 시간이 크게 찍히고 실행이 멈춥니다. 남은 `run<N>.jsonl.part`를 지우고 같은 명령을 다시 실행하면 다음 run부터 이어서 돕니다.
+
+### 검색 로그의 `router`·`assist` 필드
+
+`data/.logs/jb/retrieval.jsonl`의 한 줄(답변 1건)에 남는 라우터·보조 단계 기록입니다. 11/27부터 예전 `route` 필드는 쓰지 않습니다(평가 스크립트는 예전 로그의 `route`도 읽음).
+
+| 필드 | 뜻 |
+| --- | --- |
+| `router.enabled` | `DEFAULTS["router"]`가 켜져 있었는지. 꺼져 있으면 `{"enabled": false}`만 남음 |
+| `router.routes` | 질문 단어로 고른 경로(`qsg`·`brochure`, 설정 순서). 빈 목록이면 분기하지 않음 |
+| `router.triggers` | 경로마다 질문에서 걸린 단어(`{"qsg": "빠른 설정 가이드"}`) |
+| `router.qsg_trouble` | `question`: QSG 문제 해결 질문인지, `note_added`: 답변 지시문에 QSG 문제 해결 안내를 붙였는지 |
+| `router.hits` | 경로별 검색 결과 `[{"chunk_id", "parent", "by": "bm25"/"vector"/"text", "rank"}]` |
+| `router.covered` | 경로 부모가 이미 앞 k개 안에 있어 따로 추가하지 않은 부모 |
+| `router.added` | 후보에 없어서 새로 근거에 넣은 경로 부모 |
+| `router.error` | 경로 검색 오류 문구(없으면 `null`). 오류가 나도 답변은 계속함 |
+| `assist.page_route` | 쪽 지정 질문으로 넣은 부모 `added`, 이미 보낸 `covered`, 답이 인용한 `cited` |
+| `assist.router` | 라우터가 LLM 근거 자리를 준 부모 `added`(= route_slots parents), `covered`, `cited` |
+| `assist.ask_slots` | 물음표 항목 `segments`, 바꾼 검색어 `synonyms`, 항목별로 넣은 부모 `added`, `cited` |
+| `assist.followup` | 빠진 항목 재검색 `mode`(model/answer/terms), `model`, `added`, 두 번째 답을 썼는지 `kept`, `cited` |
+| `assist.k_ranked` / `assist.k_sent` | 보조 단계 전 LLM 근거 수 k / 실제로 보낸 근거 부모 수 |
+
+`assist`에는 실제로 돈 단계만 들어가고, `cited`는 최종 답의 `generation.cited.parents` 중 그 단계가 넣은 부모입니다(인용 순서).
+
+### 라우터 평가: `grade_results.py --log`, `check_router_log.py`
+
+```powershell
+# 채점 결과에 "## 라우터·보조 단계" 절 추가 (채점 호출 추가 없음, 로그 질문 문장으로 연결, 같은 질문은 마지막 줄)
+& $ragPython eval/grade_results.py --questions eval/expected/mix50-1-qa.jsonl --results eval/router_on.jsonl --log data/.logs/jb/retrieval.jsonl --since 2026-11-27T10 --out eval/router_on-graded.md
+# 로그의 router·ask_slots 선택을 현재 코드로 재현 (API 호출 없음, 표준 출력에 표)
+& $ragPython eval/check_router_log.py --since 2026-11-27T10
+& $ragPython eval/check_router_log.py --log data/.logs/jb/retrieval.jsonl --limit 200
+```
+
+- `--log`: jb 검색 로그 경로. `--since`: 이 ISO 시각 접두어 이상인 `ts`만 씀(예: `2026-11-27T10`). 같은 질문을 여러 번 돌렸으면 실행 시작 시각을 주어 이번 실행 줄만 고릅니다.
+- 라우터 절 지표:
+  - **경로별 정밀도·재현율**(`qsg`·`brochure`): 예측 = `router.routes`(없으면 예전 `route.routes`), 정답 = 질문의 `route` 필드, 없으면 gold 문서 접두어(QSG- → qsg, BRO- → brochure, MAN-만 → none). 답 없는 질문·gold 없는 질문은 빼고 셈.
+  - **혼동표**: 행 = 예측, 열 = 정답(qsg / brochure / none). 경로가 여럿인 질문은 해당 칸마다 1.
+  - **라우터 근거 적중**: `assist.router.added` 부모 중 문서가 같고 정답 쪽이 부모 쪽 범위 안에 있는 비율(부모 쪽 범위는 `jb.current_index()`에서 읽음, 색인이 없으면 "계산 불가").
+  - **답 반영(cited / added)**: 넣은 부모 중 최종 답이 인용한 비율.
+  - **정답률: 분기한 질문 / 분기하지 않은 질문**: 경로가 하나라도 예측된 질문과 아닌 질문의 정답(부분 제외) 비율.
+  - **단계 표**: router·ask_slots·followup마다 동작 수, 추가 있음, 근거 적중, 답 반영, 해당 질문 정답률. 문항별 표에는 경로(예측/정답)·라우터 추가·답 반영 열이 붙음.
+- `check_router_log.py`: 로그의 최종 순위(`stages.rerank`, 없으면 `hybrid`)로 route_search(BM25만) → route_slots → ask_slots를 다시 계산해 기록값(`router.added`, `assist.router.added`, `llm_k.ask_slots.parents`; 예전 로그는 `route.added`·`route.parents`)과 비교합니다. 벡터에서만 나온 경로 근거 차이는 "vector-only"로 따로 셉니다. `--limit`은 `--since` 뒤 최대 줄 수(0 = 전체). 파일은 쓰지 않습니다.
 
 ### 캐시 위치와 지우는 방법
 

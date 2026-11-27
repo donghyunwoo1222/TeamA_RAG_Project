@@ -206,7 +206,7 @@ class JbAnswerTest(unittest.TestCase):
         """Stage-4 Step 2 (decision 11/24): [NO_ANSWER] is no longer limited to question types."""
         from pipelines.jb import generate as gen
 
-        self.assertEqual(gen.PROMPT_VERSIONS, ("v1", "v2", "v3", "v4", "v5", "v6"))   # v2 kept next to v3
+        self.assertEqual(gen.PROMPT_VERSIONS, ("v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8"))   # v2 kept next to v3
         v2, v3 = (gen.answer_prompt(jb.ANSWER_PROMPT, v) for v in ("v2", "v3"))
         rule3 = next(line for line in v3.splitlines() if line.startswith("3. "))
         # missing value / procedure anywhere in the evidence -> marker alone, whatever the question type
@@ -746,6 +746,57 @@ def bparent(chunk_id, page, text, title="사양", end=None):
     return {**parent(chunk_id, page, title, text=text), "pdf_page_end": end or page}
 
 
+class Stage5PathsTest(unittest.TestCase):
+    """Stage-5 WP3: same-page sibling parents and table cell labels."""
+
+    PARENTS = {
+        "MAN-X#p55#01": {"document_id": "MAN-X", "title": "용지 확인 설정 변경", "pdf_page_start": 55,
+                         "applicable_models": ["DCP-T530DW", "DCP-T730DW"], "text": "메뉴 ..."},
+        "MAN-X#p55#02": {"document_id": "MAN-X", "title": "용지 확인 설정 변경", "pdf_page_start": 55,
+                         "applicable_models": ["MFC-T930DW", "MFC-T935DW"], "text": "설정 ..."},
+        "MAN-X#p55#03": {"document_id": "MAN-X", "title": "다른 절", "pdf_page_start": 55,
+                         "applicable_models": ["MFC-T930DW"], "text": "..."},
+        "MAN-X#p56#01": {"document_id": "MAN-X", "title": "용지 확인 설정 변경", "pdf_page_start": 56,
+                         "applicable_models": ["MFC-T930DW"], "text": "..."},
+    }
+
+    def evidence(self, *pids):
+        return [{"parent_chunk_id": p, "document_id": "MAN-X", "pdf_page": 55} for p in pids]
+
+    def test_sibling_of_other_question_model_added_after_its_page(self):
+        out, added = jb.sibling_parents(self.evidence("MAN-X#p55#01", "MAN-X#p56#01"), self.PARENTS,
+                                        ["DCP-T530DW", "MFC-T930DW"])
+        self.assertEqual([i["parent_chunk_id"] for i in out], ["MAN-X#p55#01", "MAN-X#p55#02", "MAN-X#p56#01"])
+        self.assertEqual(added[0]["sibling_of"], "MAN-X#p55#01")
+
+    def test_no_sibling_when_models_covered_or_not_asked(self):
+        both = self.evidence("MAN-X#p55#01", "MAN-X#p55#02")
+        self.assertEqual(jb.sibling_parents(both, self.PARENTS, ["DCP-T530DW", "MFC-T930DW"])[1], [])
+        # similar model (MFC-T935DW not asked) is not a reason to add #02
+        self.assertEqual(jb.sibling_parents(self.evidence("MAN-X#p55#01"), self.PARENTS,
+                                            ["DCP-T530DW", "DCP-T730DW"])[1], [])
+        self.assertEqual(jb.sibling_parents(self.evidence("MAN-X#p55#01"), self.PARENTS, ["DCP-T530DW", "MFC-T930DW"],
+                                            max_added=0)[1], [])
+
+    def test_table_row_condition_labels(self):
+        # inkjet p.461 scanner row (EXP-022): the ADF value is the one after "(ADF에서) 3"
+        row = ("| Resolution(해상도) | Resolution(해상도) 최대 19200 × 19200dpi(보간) 1 2 (스캐너 유리에서) "
+               "최대 1200 × 2400dpi(광학) (ADF에서) 3 최대 1200 × 600dpi(광학) |")
+        out = jb.label_table_cells(row)
+        self.assertIn("/ 스캐너 유리에서: 최대 1200 × 2400dpi(광학)", out)
+        self.assertIn("/ ADF에서(각주 3): 최대 1200 × 600dpi(광학)", out)
+        self.assertTrue(out.startswith("| Resolution(해상도) |"))
+        width = "| 스캔 너비 | (스캐너 유리) 폭: 최대 213.9mm (ADF) 3 폭: 최대 213.9mm 길이: 최대 353.6mm |"
+        self.assertIn("| 스캐너 유리: 폭: 최대 213.9mm / ADF(각주 3): 폭:", jb.label_table_cells(width))
+
+    def test_table_labels_leave_model_lists_and_single_labels(self):
+        printer = ("| Resolution(해상도) | 최대 1200 × 6000dpi (Windows만 해당) (DCP-T530DW/DCP-T535DW) "
+                   "최대 1200 × 6000dpi (DCP-T730DW/MFC-T930DW) |")
+        self.assertEqual(jb.label_table_cells(printer), printer)
+        single = "| 무게 | (본체) 약 8.6kg |\n(스캐너 유리에서) 최대 1 (ADF에서) 최대 2"
+        self.assertEqual(jb.label_table_cells(single), single)
+
+
 class NeighborTest(unittest.TestCase):
     PREV_TABLE = ("사양 > 인쇄 용지 사양\n| 용지 입력 | 용지함 | 용지 유형 | 일반 용지 |\n| --- | --- | --- | --- |\n"
                   "|  | 다용도 용지함 (DCP-T530DW/ | 용지 크기 | A4 |")
@@ -843,7 +894,7 @@ class NeighborTest(unittest.TestCase):
         self.assertTrue(v2.startswith(jb.ANSWER_PROMPT))
         self.assertEqual([n for n in range(1, 10) if f"\n{n}. " in "\n" + v2], list(range(1, 10)))
         with self.assertRaises(ValueError):
-            gen.answer_prompt(jb.ANSWER_PROMPT, "v7")
+            gen.answer_prompt(jb.ANSWER_PROMPT, "v9")
         self.assertEqual(jb.DEFAULTS["neighbor"], {"enabled": True, "max_added": 2})
         self.assertEqual(jb.DEFAULTS["prompt_version"], "v6")
 
@@ -881,7 +932,7 @@ class NeighborTest(unittest.TestCase):
             self.assertIn(words, cited)
         encoding = jb.token_encoding()
         if encoding:
-            self.assertLess(len(encoding.encode(cited)), 650)
+            self.assertLess(len(encoding.encode(cited)), 750)          # 11/26: + merge, no-guess and OK-step rules
 
     def test_prompt_v5_already_done_rule(self):
         """v5 (D4-19) = v3 + one rule: a step the user says is already done is not given back as the fix."""
@@ -921,6 +972,307 @@ class NeighborTest(unittest.TestCase):
         with patch.object(jb, "LLM_EVIDENCE_K", 8):                      # never below k
             self.assertEqual(jb.ask_llm_k("A? B?", 1, cfg), (8, 2))
 
+    def test_procedure_head(self):
+        """11/26 D4-09: part 2+ of a page starting at step 2+ gets the previous part (same section)."""
+        sec = ["네트워크", "WPS"]
+        parents = {
+            "D#p247#01": {"text": "WPS PIN 방법\nDCP-T730DW\n1. Wi-Fi을 누릅니다.", "section_path": sec,
+                          "applicable_models": ["DCP-T730DW"]},
+            "D#p247#02": {"text": "WPS PIN 방법\nDCP-T730DW\n4. LCD에 8자리 PIN이 표시됩니다.", "section_path": sec,
+                          "applicable_models": ["DCP-T730DW"]},
+            "D#p300#01": {"text": "다른 절\n본문", "section_path": ["다른"], "applicable_models": []},
+            "D#p300#02": {"text": "다른 절\n4. 단계", "section_path": ["또 다른"], "applicable_models": []},
+        }
+        with patch.object(jb, "body_lines", side_effect=lambda p: p["text"].split("\n")[2:]):
+            self.assertEqual(jb.procedure_head("D#p247#02", parents), ("D#p247#01", "procedure_head"))
+            self.assertEqual(jb.procedure_head("D#p247#01", parents), (None, None))      # first part
+            self.assertEqual(jb.procedure_head("D#p300#02", parents), (None, None))      # other section
+
+    def test_restore_icons(self):
+        """11/26: lost button shapes (icons.py table) come back by page and preceding text."""
+        table = {"MAN-LASER-CVL2508": {"79": [{"prev": "2.[예]을누릅니다.3.", "icon": "홈 버튼"}]}}
+        parent = {"document_id": "MAN-LASER-CVL2508", "pdf_page_start": 79, "pdf_page_end": 79}
+        text = "1. [시험 인쇄]를 누릅니다.\n2. [예]을 누릅니다.\n3.\n를 누릅니다."
+        with patch("pipelines.jb.icons.load", return_value=table):
+            self.assertEqual(jb.restore_icons(text, parent),
+                             "1. [시험 인쇄]를 누릅니다.\n2. [예]을 누릅니다.\n3.\n홈 버튼을 누릅니다.")
+            self.assertEqual(jb.restore_icons(text, {**parent, "pdf_page_start": 80, "pdf_page_end": 80}), text)
+            other = "2. [아니요]을 누릅니다.\n3.\n를 누릅니다."
+            self.assertEqual(jb.restore_icons(other, parent), other)          # preceding text differs
+        with patch("pipelines.jb.icons.load", return_value={}):
+            self.assertEqual(jb.restore_icons(text, parent), text)
+
+    def test_restore_power_icon(self):
+        """11/26 D4-22: '1. 을 길게 눌러 제품을 끕니다.' -> '1. 전원 버튼을 길게 눌러 제품을 끕니다.'"""
+        self.assertEqual(jb.restore_power_icon("1. 을 길게 눌러 제품을 끕니다. 열이 식도록"),
+                         "1. 전원 버튼을 길게 눌러 제품을 끕니다. 열이 식도록")
+        self.assertEqual(jb.restore_power_icon("• 를 길게 눌러 제품을 끕니다.\n6.\n을 눌러 제품을 켭니다."),
+                         "• 전원 버튼을 길게 눌러 제품을 끕니다.\n6.\n전원 버튼을 눌러 제품을 켭니다.")
+        for same in ("[설정]을 눌러 제품을 켭니다.", "을 눌러 준비 모드로 돌아갑니다.", "용지를 넣습니다."):
+            self.assertEqual(jb.restore_power_icon(same), same)
+
+    def test_shared_tails(self):
+        """11/26 D4-07: the note after model-group steps is shared with the earlier group's parent."""
+        sec = ["네트워크", "WLAN 보고서"]
+        parents = {
+            "L#p299#01": {"text": "WLAN 보고서 인쇄\n1. 메뉴를 누릅니다. 2. 시작을 누릅니다. 제품에서 WLAN 보고서를 인쇄합니다.",
+                          "section_path": sec, "applicable_models": ["HL-L2464DW"]},
+            "L#p299#02": {"text": "WLAN 보고서 인쇄\n1. [설정]을 누릅니다. 제품에서 WLAN 보고서를 인쇄합니다. "
+                                  "WLAN 보고서가 인쇄되지 않으면 1분 정도 기다렸다가 다시 인쇄해 보십시오.",
+                          "section_path": sec, "applicable_models": ["MFC-L2885DW"]},
+            "L#p300#01": {"text": "다른 절 본문입니다. 끝 문장입니다.", "section_path": ["a"], "applicable_models": ["A"]},
+            "L#p300#02": {"text": "다른 절 본문입니다. 끝 문장입니다. MFC-L2885DW 전용 안내입니다.",
+                          "section_path": ["a"], "applicable_models": ["B"]},
+        }
+        tails = jb.shared_tails(parents)
+        self.assertEqual(tails["L#p299#01"],
+                         ("L#p299#02", "WLAN 보고서가 인쇄되지 않으면 1분 정도 기다렸다가 다시 인쇄해 보십시오."))
+        self.assertNotIn("L#p300#01", tails)          # tail names a model code: group-specific
+        self.assertNotIn("L#p299#02", tails)          # the last parent is the source
+
+    def test_answer_effort_default(self):
+        """11/26: the answer call runs with reasoning effort medium; other calls keep generate's default."""
+        self.assertEqual(jb.DEFAULTS["answer_effort"], {"multi": "medium", "single": "low"})
+        token = jb.ANSWER_ASKS.set(2)
+        try:
+            self.assertEqual(jb.answer_effort(), "medium")
+            jb.ANSWER_ASKS.set(1)
+            self.assertEqual(jb.answer_effort(), "low")
+        finally:
+            jb.ANSWER_ASKS.reset(token)
+
+    def test_qsg_trouble(self):
+        """11/26 D4-07: QSG failure questions; the QSG troubleshooting box is recognised by its text."""
+        self.assertTrue(jb.qsg_trouble_question("빠른 설정 가이드는 설정 실패 시 무엇을 하라고 하나요?"))
+        self.assertFalse(jb.qsg_trouble_question("빠른 설정 가이드의 전화선 연결 단자는?"))
+        self.assertFalse(jb.qsg_trouble_question("무선 설정이 실패합니다. 메뉴 경로는?"))       # no QSG words
+        self.assertFalse(jb.qsg_trouble_question("MFC-L2885DW에서 수동 무선 설정이 실패하면 어떤 조치를 하나요?"))  # EXP-007
+        self.assertTrue(jb.is_qsg_trouble({"document_id": "QSG-LASER-CVL2480", "text": "연결이 안\n됩니까? 라우터"}))
+        self.assertFalse(jb.is_qsg_trouble({"document_id": "MAN-LASER-CVL2508", "text": "연결이 안 됩니까?"}))
+
+    def test_followup_query(self):
+        """11/26 D4-06: a missing part + a bold key term absent from the question -> follow-up query."""
+        q = "MFC-L2885DW로 팩스에 표지를 붙이려면 먼저 무엇이 설정되어 있어야 하나요? 메뉴 경로는?"
+        a = "표지 기능이 작동하려면 먼저 **기지국 ID**를 설정해야 합니다. 기지국 ID 설정 경로는 확인되지 않습니다."
+        query, terms = jb.followup_query(q, a)
+        self.assertEqual(terms, ["기지국 ID"])
+        self.assertIn("기지국 ID 설정 경로는 확인되지 않습니다.", query)
+        self.assertEqual(jb.followup_query(q, "직접 교체하는 방법은 설명서에서 확인되지 않습니다."), (None, []))
+        q2, t2 = jb.followup_query(q, "먼저 기지국 ID를 설정해야 합니다. 터치스크린 메뉴 경로는 설명서에서 확인되지 않습니다.")
+        self.assertEqual(t2, ["(answer)"])                  # no bold term: the answer's other sentence is used
+        self.assertIn("기지국 ID", q2)
+        self.assertEqual(jb.followup_query(q, "먼저 **기지국 ID**를 설정합니다."), (None, []))   # nothing missing
+        self.assertEqual(jb.followup_missing_count(a), 1)
+        self.assertEqual(jb.DEFAULTS["followup"], {"add": 2})
+
+    def test_router_routes_and_slots(self):
+        """11/26 soft router: QSG / brochure words route; routed parents get slots, top-1 stays."""
+        self.assertEqual(jb.DEFAULTS["router"], {"routes": ["qsg", "brochure"], "per_route": 1})
+        self.assertEqual(jb.route_names("빠른 설정 가이드는 설정 실패 시 무엇을 하라고 하나요?"), ["qsg"])
+        self.assertEqual(jb.route_names("브로슈어 기준 인쇄 속도는?"), ["brochure"])
+        self.assertEqual(jb.route_names("복사 매수는 어떻게 지정하나요?"), [])
+        self.assertEqual(jb.route_names("메뉴 경로는?", {"routes": ["menu"]}), ["menu"])
+        chunks = [{"chunk_id": "MAN#p1#01", "document_id": "MAN", "parent_chunk_id": "MAN#p1#01"},
+                  {"chunk_id": "QSG#s7-b1", "document_id": "QSG-LASER", "parent_chunk_id": "QSG#s7"}]
+        self.assertEqual(jb.route_mask("qsg", chunks), [False, True])
+        parents = {"MAN#p1#01": {"chunk_id": "MAN#p1#01", "document_id": "MAN", "pdf_page_start": 1},
+                   "QSG#s7": {"chunk_id": "QSG#s7", "document_id": "QSG-LASER", "pdf_page_start": 2}}
+        cands = [{"parent_chunk_id": "MAN#p1#01"}, {"parent_chunk_id": "X"}, {"parent_chunk_id": "Y"}]
+        with patch("pipelines.jb.retrieve.parent_of", side_effect=lambda c, p: p[c["parent_chunk_id"]]):
+            out, info = jb.route_slots(cands, {"qsg": [1]}, chunks, parents, 2)
+        self.assertEqual([c["parent_chunk_id"] for c in out[:3]], ["MAN#p1#01", "X", "QSG#s7"])   # no QSG sent
+        qsg_sent = [{"parent_chunk_id": "QSG#s8", "document_id": "QSG-LASER"}, {"parent_chunk_id": "M2", "document_id": "MAN"}]
+        with patch("pipelines.jb.retrieve.parent_of", side_effect=lambda c, p: p[c["parent_chunk_id"]]):
+            out2, _ = jb.route_slots(qsg_sent, {"qsg": [1]}, chunks, parents, 2)
+        self.assertEqual([c["parent_chunk_id"] for c in out2[:3]], ["QSG#s8", "QSG#s7", "M2"])   # next to its document
+        self.assertEqual((info["added"], info["extra"]), (["QSG#s7"], 1))
+        self.assertEqual(jb.route_slots(cands, {}, chunks, parents, 2), (cands, {}))
+
+    def router_run(self, question, router=None):
+        """Answer `question` over MAN / QSG (trouble box) / BRO parents; the route BM25 returns the route's
+        first chunk. Returns (record["router"], llm)."""
+        class FakeBM25:
+            def search(self, _text, mask, _k):
+                return [(i, 1.0) for i, ok in enumerate(mask or ()) if ok][:1]
+        parents = [parent("MAN#p10#01", 10, "용지 걸림"),
+                   parent("QSG#s9", 2, "연결", "연결이 안 됩니까? 라우터를 재시작하십시오.", doc="QSG-INKJET-X"),
+                   parent("BRO#p1", 1, "사양", "인쇄 속도 30ppm", doc="BRO-INKJET-X")]
+        index = FakeIndex(parents)
+        index.bm25 = FakeBM25()
+        llm = FakeLLM("답변입니다.")
+        overrides = {"router": None} if router is False else {}
+        with patch.dict(jb.DEFAULTS, overrides):
+            JbAnswerTest.run_answer(self, fake_result(index, [(0, 0.05)]), question=question, generation=True, llm=llm)
+        return self.logged[-1]["router"], llm
+
+    def test_router_log_no_route(self):
+        log, _ = self.router_run("DCP-T730DW 용지 걸림은 어떻게 해결하나요?")
+        self.assertEqual(log, {"enabled": True, "routes": [], "triggers": {}})
+
+    def test_router_log_qsg(self):
+        log, llm = self.router_run("DCP-T730DW 빠른 설정 가이드의 연결 단자는?")
+        self.assertEqual(log, {"enabled": True, "routes": ["qsg"], "triggers": {"qsg": "빠른 설정 가이드"},
+                               "qsg_trouble": {"question": False, "note_added": False},
+                               "hits": {"qsg": [{"chunk_id": "QSG#s9", "parent": "QSG#s9", "by": "bm25", "rank": 1}]},
+                               "covered": [], "added": ["QSG#s9"], "error": None})
+        self.assertNotIn(jb.QSG_TROUBLE_NOTE, llm.calls[0][0][1]["content"])
+        self.assertFalse(self.logged[-1]["generation"]["qsg_trouble_note"])
+
+    def test_router_log_brochure(self):
+        log, _ = self.router_run("DCP-T730DW 브로슈어 기준 인쇄 속도는?")
+        self.assertEqual((log["routes"], log["triggers"]), (["brochure"], {"brochure": "브로슈어"}))
+        self.assertEqual(log["hits"], {"brochure": [{"chunk_id": "BRO#p1", "parent": "BRO#p1", "by": "bm25", "rank": 1}]})
+        self.assertEqual((log["covered"], log["added"], log["error"]), ([], ["BRO#p1"], None))
+        self.assertEqual(log["qsg_trouble"], {"question": False, "note_added": False})
+        self.assertNotIn("route", self.logged[-1])                          # only record["router"] since 11/27
+        self.assertEqual(self.logged[-1]["assist"]["router"]["added"], ["BRO#p1"])
+
+    def test_router_log_qsg_trouble(self):
+        log, llm = self.router_run("DCP-T730DW 빠른 설정 가이드는 설정 실패 시 무엇을 하라고 하나요?")
+        self.assertEqual(log["qsg_trouble"], {"question": True, "note_added": True})
+        self.assertEqual(log["hits"]["qsg_trouble"], [{"chunk_id": "QSG#s9", "parent": "QSG#s9", "by": "text", "rank": 1}])
+        self.assertIn(jb.QSG_TROUBLE_NOTE, llm.calls[0][0][1]["content"])
+        self.assertTrue(self.logged[-1]["generation"]["qsg_trouble_note"])
+
+    def test_router_log_off(self):
+        log, _ = self.router_run("DCP-T730DW 빠른 설정 가이드의 연결 단자는?", router=False)
+        self.assertEqual(log, {"enabled": False})
+        self.assertNotIn("route", self.logged[-1])
+
+    def test_assist_log_cited_intersection(self):
+        """record["assist"]: cited = the final answer's cited parents that the stage added (citation order)."""
+        stages = {"router": {"added": ["QSG#s7"], "covered": ["QSG#s8"]},
+                  "ask_slots": {"segments": ["a?", "b?"], "synonyms": [], "added": ["P9", "P4"]},
+                  "followup": {"mode": "terms", "model": None, "added": ["F1", "F2"], "kept": True}}
+        generation = {"cited": {"parents": ["P4", "M1", "F2", "QSG#s8", "P9", "P4"]}}
+        log = jb.assist_log(stages, generation, 3, 6)
+        self.assertEqual(log["router"], {"added": ["QSG#s7"], "covered": ["QSG#s8"], "cited": []})  # covered != added
+        self.assertEqual(log["ask_slots"]["cited"], ["P4", "P9"])
+        self.assertEqual(log["followup"]["cited"], ["F2"])
+        self.assertEqual((log["k_ranked"], log["k_sent"]), (3, 6))
+        self.assertEqual(jb.assist_log({"router": {"added": ["X"], "covered": []}}, None, 3, 3)["router"]["cited"], [])
+        self.assertEqual(jb.followup_mode({"terms": ["기지국 ID"], "added": []}), "terms")
+        self.assertEqual(jb.followup_mode({"terms": ["(answer)"], "added": []}), "answer")
+        self.assertEqual(jb.followup_mode({"terms": ["(answer)"], "model": "DCP-T730DW", "added": []}), "model")
+
+    def test_assist_log_leaves_out_stages_not_run(self):
+        """No route, one ask, nothing missing in the answer: only k_ranked / k_sent."""
+        self.router_run("DCP-T730DW 용지 걸림은 어떻게 해결하나요?")
+        record = self.logged[-1]
+        self.assertEqual(record["assist"], {"k_ranked": record["llm_k"]["k"],
+                                            "k_sent": record["generation"]["evidence"]})
+        self.assertEqual(record["followup"], {"terms": [], "skipped": "no_term"})      # old log kept
+
+    def test_assist_log_router(self):
+        self.router_run("DCP-T730DW 브로슈어 기준 인쇄 속도는?")
+        assist = self.logged[-1]["assist"]
+        self.assertEqual(assist["router"], {"added": ["BRO#p1"], "covered": [], "cited": []})   # no 근거 line
+        self.assertNotIn("ask_slots", assist)
+        self.assertEqual(assist["k_sent"], self.logged[-1]["generation"]["evidence"])    # blocks actually sent
+
+    def test_assist_log_followup_second_answer_citations(self):
+        """When the follow-up's second answer is kept, its citations (not the first answer's) are used."""
+        class SeqLLM(FakeLLM):
+            def __init__(self, texts):
+                super().__init__()
+                self.texts = list(texts)
+
+            def __call__(self, messages, **options):
+                self.text = self.texts[len(self.calls)]
+                return super().__call__(messages, **options)
+
+        class AllBM25:
+            def search(self, _text, _mask, k):
+                return [(i, 1.0) for i in range(3)][:k]
+        parents = [parent("MAN#p10#01", 10, "용지 걸림"), parent("MAN#p20#01", 20, "기지국 ID"),
+                   parent("MAN#p30#01", 30, "기타")]
+        index = FakeIndex(parents)
+        index.bm25 = AllBM25()
+        llm = SeqLLM(["먼저 **기지국 ID**를 설정합니다. 설정 경로는 설명서에서 확인되지 않습니다.\n근거: [1]",
+                      "먼저 기지국 ID를 설정합니다. 메뉴 > 팩스 > 기지국 ID 순서로 설정합니다.\n근거: [1][2]"])
+        with patch.dict(jb.DEFAULTS, {"router": None}):
+            JbAnswerTest.run_answer(self, fake_result(index, [(0, 0.05)]),
+                                    question="DCP-T730DW 팩스 표지는 어떻게 설정하나요?", generation=True, llm=llm)
+        record = self.logged[-1]
+        self.assertEqual(len(llm.calls), 2)
+        self.assertEqual(record["generation"]["cited"]["parents"], ["MAN#p10#01"])          # first answer
+        self.assertEqual(record["followup"]["added"], ["MAN#p20#01", "MAN#p30#01"])
+        self.assertTrue(record["followup"]["kept"])
+        self.assertEqual(record["assist"]["followup"],
+                         {"mode": "terms", "model": None, "added": ["MAN#p20#01", "MAN#p30#01"], "kept": True,
+                          "cited": ["MAN#p20#01"]})
+        self.assertNotIn("router", record["assist"])
+
+    def test_route_triggers(self):
+        self.assertEqual(jb.route_triggers("빠른 설정 가이드는 설정 실패 시 무엇을 하라고 하나요?"), {"qsg": "빠른 설정 가이드"})
+        self.assertEqual(jb.route_triggers("복사 매수는 어떻게 지정하나요?"), {})
+        self.assertEqual(jb.route_triggers("메뉴 경로는?", {"routes": ["menu"]}), {"menu": "메뉴 경로"})
+        self.assertEqual(jb.route_indices({"qsg": [(4, "bm25", 1), (7, "vector", 2)]}), {"qsg": [4, 7]})
+
+    def test_ask_query_synonyms(self):
+        self.assertEqual(jb.ask_query("자동 응답기 쪽의 응답 벨 횟수는?"), "자동 응답기 쪽의 응답 벨 횟수는? 외부 TAD 벨울림")
+        self.assertEqual(jb.ask_query("복사 매수는?"), "복사 매수는?")
+        self.assertEqual(jb.FOLLOWUP_CLEAN.sub(" ", "**DCP-T730DW 용지함:** 인쇄면 방향은 설명서에서 확인되지 않습니다.").split(),
+                         ["DCP-T730DW", "용지함", "인쇄면", "방향은", "."])
+
+    def test_ask_segments(self):
+        """11/26 D4-05: ask segments split after '?', only pieces with a question word."""
+        self.assertEqual(jb.ask_segments("전화선을 연결하고, 응답기도 답니다. 단자는 어디인가요? 벨은 몇 번인가요?"),
+                         ["전화선을 연결하고, 응답기도 답니다. 단자는 어디인가요?", "벨은 몇 번인가요?"])
+        q = "PC-FAX로 팩스를 보냅니다. 이 번호는 어디에 입력하나요? 또 다시 걸기를 누르면 최근 몇 개의 번호가 표시되나요?"
+        self.assertEqual(jb.ask_segments(q), ["PC-FAX로 팩스를 보냅니다. 이 번호는 어디에 입력하나요?",
+                                              "또 다시 걸기를 누르면 최근 몇 개의 번호가 표시되나요?"])
+        self.assertEqual(jb.ask_segments("복사 매수는 어떻게 지정하나요?"), [])
+
+    def test_ask_slots_keeps_top1_and_adds_ask_tops(self):
+        class FakeBM25:
+            def search(self, text, _mask, _k):
+                return [(2, 1.0)] if "다시 걸기" in text else [(1, 1.0)]
+        class FakeIndex:
+            chunks = [{"chunk_id": "c0", "parent_chunk_id": "P0"}, {"chunk_id": "c1", "parent_chunk_id": "P1"},
+                      {"chunk_id": "c9", "parent_chunk_id": "P9"}]
+            bm25 = FakeBM25()
+        cands = [{"parent_chunk_id": p} for p in ("P0", "P1", "P2", "P3", "P4", "P9")]
+        q = "번호는 어디에 입력하나요? 또 다시 걸기를 누르면 몇 개가 표시되나요?"
+        with patch("pipelines.jb.retrieve.model_mask", return_value=None):
+            out, info = jb.ask_slots(q, cands, FakeIndex(), ["MFC-T930DW"], 3)
+        # first k unchanged; the 2nd ask's parent (P9, not sent yet) is appended right after them
+        self.assertEqual([c["parent_chunk_id"] for c in out[:4]], ["P0", "P1", "P2", "P9"])
+        self.assertEqual(info["extra"], 1)
+        self.assertEqual(info["segment_texts"], ["번호는 어디에 입력하나요?", "또 다시 걸기를 누르면 몇 개가 표시되나요?"])
+        self.assertEqual(info["synonyms"], [])
+        with patch("pipelines.jb.retrieve.model_mask", return_value=None):
+            _, syn = jb.ask_slots("자동 응답기는 어디에 연결하나요? 벨 횟수는 몇 번인가요?", cands, FakeIndex(), [], 3)
+        self.assertEqual(syn["synonyms"], ["외부 TAD", "벨울림"])
+        same, none = jb.ask_slots("복사 매수는?", cands, FakeIndex(), [], 3)
+        self.assertEqual((same, none), (cands, {}))
+
+    def test_balance_by_model(self):
+        """11/26 D4-09: 2+ question models -> each model's best per_model parents inside the first k."""
+        parents = {"L1": {"applicable_models": ["HL-L2464DW"]}, "L2": {"applicable_models": ["HL-L2464DW"]},
+                   "L3": {"applicable_models": ["HL-L2464DW"]}, "I1": {"applicable_models": ["DCP-T730DW"]},
+                   "I2": {"applicable_models": ["DCP-T730DW"]}, "X": {"applicable_models": []}}
+        cands = [{"parent_chunk_id": p} for p in ("L1", "L2", "L3", "X", "I1", "I2")]
+        out, info = jb.balance_by_model(cands, parents, {"HL-L2464DW", "DCP-T730DW"}, 4, 2)
+        self.assertEqual([c["parent_chunk_id"] for c in out[:4]], ["L1", "L2", "I1", "I2"])   # rank order kept
+        self.assertEqual(info["per_model"], {"DCP-T730DW": 2, "HL-L2464DW": 2})
+        self.assertEqual(len(out), 6)
+        same, none = jb.balance_by_model(cands, parents, {"HL-L2464DW"}, 4, 2)                # one model: as is
+        self.assertEqual(same, cands)
+        self.assertEqual(none, {})
+        out2, _ = jb.balance_by_model(cands, parents, {"HL-L2464DW", "DCP-T730DW"}, 4, None if False else 0)
+        self.assertEqual(out2, cands)                                                          # off
+
+    def test_quiet_mode_off_questions_go_to_llm(self):
+        """11/26 D4-19: a question saying quiet mode is already off is not a turn-on question."""
+        for q in ("DCP-T830DW로 사진을 테두리 없이 인쇄하니 느립니다. 저소음 모드는 이미 꺼 둔 상태입니다. 무엇을 바꿔야 하나요?",
+                  "MFC-L2805DW의 정숙 모드를 해제하려면 어떻게 하나요?"):
+            self.assertTrue(jb.QUIET_MODE.search(q) and jb.QUIET_MODE_OFF.search(q), q)
+        for q in ("DCP-T530DW에서 인쇄 소음을 줄이려면 어디에서 설정하나요? 켜면 인쇄 속도는 어떻게 되나요?",
+                  "MFC-L2805DW의 저소음 모드는 어떻게 켜나요?",
+                  "MFC-L2805DW에서 저소음 모드로 인쇄할 때 소비 전력은 얼마입니까?"):
+            self.assertIsNone(jb.QUIET_MODE_OFF.search(q), q)
+
     def test_evidence_clip(self):
         """evidence_clip (11/26): whole within the limit; else head + window around the matched small chunk."""
         encoding = jb.token_encoding()
@@ -949,12 +1301,12 @@ class NeighborTest(unittest.TestCase):
         self.assertEqual(d["prompt_version"], "v6")                         # 11/26: compact v5 rules
         self.assertIs(d["abstain"]["text_rule"], True)
         self.assertEqual(d["abstain"]["threshold"], 0.0261)
-        self.assertEqual(d["llm_evidence"], {"k": 4, "per_ask": 2, "max": 6})  # 11/26 token budget
-        self.assertEqual(d["evidence_clip"], {"tokens": 400, "head": 60, "before": 40})
+        self.assertEqual(d["llm_evidence"], {"k": 4, "per_ask": 2, "max": 6, "per_model": 2, "ask_slots": True})
+        self.assertIsNone(d["evidence_clip"])                                # off since 11/26 (D4-07/20/21)
         self.assertEqual(d["evidence_order"], "cited_first")
         self.assertIsNone(d["rewrite"])                                     # off since 11/26 (token budget)
         self.assertIsNone(d["compound"])                                    # compound Step 6: not adopted
-        self.assertIsNone(d["rerank"])                                      # off (11/26; bge option kept)
+        self.assertIsNone(d["rerank"])                                      # off again 11/26 late
         self.assertEqual(d["cache"], {"answer": False, "query_embedding": False})
         self.assertIs(jb.RERANK, d["rerank"])
         jb.check_defaults()
@@ -1750,7 +2102,8 @@ class RewriteTest(unittest.TestCase):
 
         searched = []
 
-        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail):
+        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail,
+                            bm25_query=None):
             searched.append((text, set(targets or ())))
             ranked = rankings[text]
             detail.update({"stages": {"bm25": ranked, "vector": ranked, "hybrid": ranked}, "timings": {},
@@ -1949,7 +2302,8 @@ class CompoundTest(unittest.TestCase):
 
         searched = []
 
-        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail):
+        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail,
+                            bm25_query=None):
             searched.append((text, set(targets or ())))
             ranked = rankings[text]
             detail.update({"stages": {"bm25": ranked, "vector": ranked, "hybrid": ranked}, "timings": {},
@@ -2228,7 +2582,7 @@ class RerankTest(unittest.TestCase):
         self.assertEqual(failed["order"], [0, 1, 2])                # Hybrid order kept
 
     def test_default_off_and_config_check(self):
-        self.assertIsNone(jb.DEFAULTS["rerank"])                            # off (11/26; bge option kept)
+        self.assertIsNone(jb.DEFAULTS["rerank"])                            # off again 11/26 late
         check = self.rr.check_config
         self.assertEqual(check(None), [])
         self.assertEqual(check(self.CONFIG), [])
@@ -2349,7 +2703,8 @@ class RerankTest(unittest.TestCase):
         ranked = list(self.RANKED if ranked is None else ranked)
         self.rerank_calls = []
 
-        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail):
+        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail,
+                            bm25_query=None):
             detail.update({"stages": {"bm25": ranked, "vector": ranked, "hybrid": ranked}, "timings": {},
                            "components": {}})
             return ranked
@@ -2931,20 +3286,27 @@ class BrochureChunkTest(unittest.TestCase):
         self.assertEqual(fax["parent_chunk_id"], "BRO-LASER-L2805#p5#fax")
         self.assertEqual(fax["applicable_models"], ["MFC-L2805DW"])
         self.assertEqual(tuple(fax)[:len(CHUNK_FIELDS)], CHUNK_FIELDS)
-        t930 = ids["BRO-INKJET-T830#p7#fax#MFC-T930DW/MFC-T935DW"]
-        self.assertEqual(t930["applicable_models"], ["MFC-T930DW", "MFC-T935DW"])
+        t930 = ids["BRO-INKJET-T830#p7#fax#MFC-T930DW"]   # 공유 열: 대상 밖 MFC-T935DW는 이름에서 뺌
+        self.assertEqual(t930["applicable_models"], ["MFC-T930DW"])
+        self.assertTrue(t930["text"].startswith("[MFC-T930DW 제품 브로슈어 사양표] 팩스 기능 — "))
         self.assertIn("BRO-INKJET-T830#p7#fax#DCP-T830DW", ids)
         # 대상이 아닌 열은 작은 청크·부모 모두에 없다
         all_text = "\n".join(c["text"] for c in children + parents)
         self.assertNotIn("HL-L2400D", all_text)
         self.assertNotIn("DCP-T236", all_text)
         self.assertNotIn("64 MB", all_text)
-        self.assertEqual(sorted((e["column_models"][0], e["reason"]) for e in excluded),
+        self.assertEqual(sorted((e["column_models"][0], e["reason"]) for e in excluded
+                                if e["kind"] == "spec_column"),
                          [("DCP-T236", "대상이 아닌 모델 열"), ("HL-L2400D", "대상이 아닌 모델 열")])
+        self.assertEqual([(e["pdf_page"], e["column_models"], e["kept"], e["dropped"], e["values"])
+                          for e in excluded if e["kind"] == "shared_column_model"],
+                         [(7, ["MFC-T930DW", "MFC-T935DW"], ["MFC-T930DW"], ["MFC-T935DW"], [])])
         # 부모 = 대상 열만 담은 Markdown 표, 머리말에 출처
         p = {x["chunk_id"]: x for x in parents}["BRO-INKJET-T830#p7#fax"]
         self.assertTrue(p["text"].startswith("[제품 브로슈어 사양표 · BRO-INKJET-T830 p.7] 팩스 기능"))
-        self.assertIn("| 항목 | DCP-T830DW | MFC-T930DW/MFC-T935DW |", p["text"])
+        self.assertIn("| 항목 | DCP-T830DW | MFC-T930DW |", p["text"])
+        self.assertEqual(p["applicable_models"], ["DCP-T830DW", "MFC-T930DW"])
+        self.assertNotIn("MFC-T935DW", all_text)
         self.assertIn("| 모뎀 속도 | 미지원 | 33,600 bps |", p["text"])
         # 공통 값의 조건·각주 보존
         sup = ids["BRO-LASER-L2805#p5#supplies#MFC-L2805DW"]
@@ -2954,6 +3316,17 @@ class BrochureChunkTest(unittest.TestCase):
         self.assertEqual(main["applicable_models"], ["DCP-T730DW"])
         ids_all = [c["chunk_id"] for c in children + parents]
         self.assertEqual(len(ids_all), len(set(ids_all)))
+
+    def test_drop_listed_models_only_off_target_with_targets(self):
+        from pipelines.jb.brochure import drop_listed_models, target_models
+        T = "BRO-INKJET-T830"
+        self.assertEqual(target_models(T, ("MFC-T930DW", "MFC-T935DW")), ["MFC-T930DW"])
+        self.assertEqual(drop_listed_models(T, "(DCP-T830DW, MFC-T930DW, MFC-T935DW의 경우 블랙 1병 추가 제공)"),
+                         ("(DCP-T830DW, MFC-T930DW의 경우 블랙 1병 추가 제공)", ["MFC-T935DW"]))
+        self.assertEqual(drop_listed_models(T, "MFC-T935DW/MFC-T930DW 전용"), ("MFC-T930DW 전용", ["MFC-T935DW"]))
+        # 대상 모델 없는 나열, DOCS 열에 없는 모델, 단독 이름은 그대로
+        for v in ("DCP-T236, DCP-T436W 공통", "MFC-T930DW, MFC-J999DW", "MFC-T935DW 단독"):
+            self.assertEqual(drop_listed_models(T, v), (v, []))
 
     def test_promo_page_notes_sections_and_model_lists(self):
         from pipelines.jb.brochure import PLine, build_promo_page
@@ -2975,8 +3348,9 @@ class BrochureChunkTest(unittest.TestCase):
         lines = [H("DCP-T236", 72, 667, 14), B("150매 표준 용지함", 43, 690, 11),
                  H("DCP-T730DW", 257, 667, 14), B("150매 표준 용지함", 235, 690, 11),
                  H("잉크 세트 제공", 43, 100, 15), B("흑백 7,500매#까지 인쇄", 43, 118, 8)]
-        children, parent, excluded, review = build_promo_page(
-            "BRO-INKJET-T830", 4, lines, [(6, {"#": "모델에 따라 제공 잉크 수량이 다릅니다."})])
+        with patch.dict("pipelines.jb.brochure.PHOTO_BADGES", clear=True):  # 배지 검사는 별도 테스트
+            children, parent, excluded, review = build_promo_page(
+                "BRO-INKJET-T830", 4, lines, [(6, {"#": "모델에 따라 제공 잉크 수량이 다릅니다."})])
         ids = {c["chunk_id"]: c for c in children}
         self.assertEqual(ids["BRO-INKJET-T830#p4#models#DCP-T730DW"]["applicable_models"], ["DCP-T730DW"])
         self.assertNotIn("DCP-T236", parent["text"])
@@ -2986,6 +3360,170 @@ class BrochureChunkTest(unittest.TestCase):
         self.assertEqual(ink["applicable_models"], ["DCP-T730DW"])  # 그 쪽에 나온 대상 모델
         self.assertIn("# 모델에 따라 제공 잉크 수량이 다릅니다.", ink["text"])
         self.assertEqual(ink["footnotes"][0]["page"], 6)
+
+    BADGE_LINE = "제품 사진 위 배지: ADF(자동 문서 급지대), Wireless(무선), Duplex(양면 인쇄)"
+
+    def model_list_page(self, models):
+        from pipelines.jb.brochure import PLine
+        H = lambda t, x, y, s=14: PLine(t, x, y, x + 8 * len(t), y + 20, size=s, head=True)
+        B = lambda t, x, y, s=11: PLine(t, x, y, x + 6 * len(t), y + 20, size=s)
+        lines = []
+        for i, m in enumerate(models):
+            x = 43 + 130 * i
+            lines += [H(m, x, 667), B("150매 표준 용지함", x, 690)]
+        return lines
+
+    def test_photo_badges_on_p4_target_model_features(self):
+        from pipelines.jb.brochure import build_promo_page
+        targets = ["DCP-T730DW", "DCP-T830DW", "MFC-T930DW"]
+        children, parent, excluded, _ = build_promo_page(
+            "BRO-INKJET-T830", 4, self.model_list_page(["DCP-T236"] + targets), [])
+        ids = {c["chunk_id"]: c for c in children}
+        for m in targets:
+            with self.subTest(model=m):
+                c = ids[f"BRO-INKJET-T830#p4#models#{m}"]
+                self.assertTrue(c["text"].endswith("\n150매 표준 용지함\n" + self.BADGE_LINE))
+                self.assertEqual(c["embed_text"], c["text"])
+        # 대상이 아닌 모델은 제외 목록에 그대로, 배지 없음
+        self.assertEqual([e["column_models"] for e in excluded], [["DCP-T236"]])
+        self.assertNotIn("배지", excluded[0]["text"])
+        # 다른 쪽(같은 모델 목록)에는 배지 없음
+        children, _, _, _ = build_promo_page(
+            "BRO-INKJET-T830", 2, self.model_list_page(["DCP-T236"] + targets), [])
+        self.assertTrue(children)
+        self.assertFalse(any(self.BADGE_LINE in c["text"] for c in children))
+
+    def test_photo_badges_missing_model_raises(self):
+        from pipelines.jb.brochure import BrochureError, build_promo_page
+        with self.assertRaisesRegex(BrochureError, "MFC-T930DW"):
+            build_promo_page("BRO-INKJET-T830", 4,
+                             self.model_list_page(["DCP-T730DW", "DCP-T830DW"]), [])
+
+    @unittest.skipUnless((jb.DATA_DIR / "BRO-INKJET-T830.pdf").is_file(), "BRO-INKJET-T830.pdf not present")
+    def test_photo_badges_real_pdf(self):
+        import pymupdf
+        from pipelines.jb import brochure
+        doc = "BRO-INKJET-T830"
+        pdf = pymupdf.open(jb.DATA_DIR / f"{doc}.pdf")
+        chunks, excluded = [], []
+        for p in brochure.PROMO_PAGES[doc]:
+            c, par, ex, _ = brochure.build_promo_page(doc, p, brochure.promo_lines(pdf[p - 1]), [])
+            chunks += c + ([par] if par else [])
+            excluded += ex
+        with_badge = sorted(c["chunk_id"] for c in chunks if self.BADGE_LINE in c["text"])
+        want = [f"{doc}#p4#models#{m}" for m in ("DCP-T730DW", "DCP-T830DW", "MFC-T930DW")]
+        # 쪽 부모는 자식 text를 모으므로 4쪽 부모에도 들어간다. 그 밖의 청크에는 없음
+        self.assertEqual(with_badge, sorted(want + [f"{doc}#p4"]))
+        for cid in want:
+            c = next(x for x in chunks if x["chunk_id"] == cid)
+            self.assertTrue(c["text"].endswith("\n" + self.BADGE_LINE))
+            self.assertEqual(c["embed_text"], c["text"])
+        p2 = sorted(e["column_models"][0] for e in excluded
+                    if e["pdf_page"] == 2 and e["kind"] == "model_features")
+        self.assertEqual(p2, ["DCP-T236", "DCP-T436W", "DCP-T536DW"])
+        self.assertFalse(any("배지" in e["text"] for e in excluded))
+
+    @unittest.skipUnless((jb.DATA_DIR / "BRO-INKJET-T830.pdf").is_file()
+                         and (jb.DATA_DIR / "BRO-LASER-L2805.pdf").is_file(), "brochure PDFs not present")
+    def test_shared_column_model_dropped_real_pdf(self):
+        """공유 열 MFC-T930DW/MFC-T935DW: 대상 밖 MFC-T935DW 이름만 빠지고 값·다른 열은 그대로."""
+        from pipelines.jb import brochure
+        T = "BRO-INKJET-T830"
+        pages = brochure.convert()
+        records = [r for pg in pages for r in pg["records"]]
+        children, parents, excluded, _ = brochure.build_chunks(records, pages)
+        # (a) 어느 청크의 text·applicable_models에도 MFC-T935DW 없음
+        for c in children + parents:
+            with self.subTest(chunk=c["chunk_id"]):
+                self.assertNotIn("MFC-T935DW", c["text"])
+                self.assertNotIn("MFC-T935DW", c["embed_text"])
+                self.assertNotIn("MFC-T935DW", c["applicable_models"] + c["raw_models"])
+                self.assertNotIn("MFC-T935DW", c["chunk_id"])
+        # 이름 제거 전 출력 = MFC-T935DW도 대상으로 두고 만든 사양표 청크
+        with patch.dict(brochure.TARGETS, {T: brochure.TARGETS[T] + ["MFC-T935DW"]}):
+            before, _, _ = brochure.build_spec_chunks(brochure.apply_cell_notes(records))
+        before = {c["chunk_id"]: c["text"] for c in before}
+        after = {c["chunk_id"]: c["text"] for c in children if c["content_kind"] == "spec"}
+        self.assertEqual(len(before), len(after))
+        strip = lambda s: s.replace("MFC-T930DW/MFC-T935DW", "MFC-T930DW").replace(", MFC-T935DW", "")
+        # (b) MFC-T930DW 7쪽 청크: 이름만 빼고 원래와 같음
+        t930 = sorted(k for k in after if k.startswith(f"{T}#p7#") and k.endswith("#MFC-T930DW"))
+        self.assertEqual(len(t930), 11)
+        for cid in t930:
+            with self.subTest(chunk=cid):
+                old = before[cid.replace("#MFC-T930DW", "#MFC-T930DW/MFC-T935DW")]
+                self.assertIn("MFC-T930DW/MFC-T935DW 제품 브로슈어 사양표", old)
+                self.assertEqual(after[cid], strip(old))
+        t930_text = "\n".join(after[k] for k in t930)
+        for v in ("그룹 다이얼: 최대 6개 그룹", "9.7kg", "(DCP-T830DW, MFC-T930DW의 경우 블랙 1병 추가 제공)"):
+            self.assertIn(v, t930_text)
+        # (c) 다른 열 청크(DCP-T830DW, p6 DCP-T730DW, 레이저 MFC-L2805DW)는 그대로.
+        #     단 DCP-T830DW 소모품 값의 같은 나열 문구에서도 MFC-T935DW만 빠진다
+        others = [k for k in after if k not in t930]
+        for cid in others:
+            with self.subTest(chunk=cid):
+                if cid == f"{T}#p7#supplies#DCP-T830DW":
+                    self.assertIn(", MFC-T935DW의 경우", before[cid])
+                    self.assertEqual(after[cid], strip(before[cid]))
+                else:
+                    self.assertEqual(after[cid], before[cid])
+        # 기록: excluded kind "shared_column_model", 원래 값은 raw_value에
+        shared = sorted((e["column_models"], e["kept"], e["dropped"], len(e["values"]))
+                        for e in excluded if e["kind"] == "shared_column_model")
+        self.assertEqual(shared, [(["DCP-T830DW"], ["DCP-T830DW"], ["MFC-T935DW"], 1),
+                                  (["MFC-T930DW", "MFC-T935DW"], ["MFC-T930DW"], ["MFC-T935DW"], 1)])
+        for e in excluded:
+            if e["kind"] == "shared_column_model":
+                self.assertEqual((e["document_id"], e["pdf_page"]), (T, 7))
+                self.assertIn(", MFC-T935DW의 경우", e["values"][0]["raw_value"])
+        # spec_rows 레코드 자체(값·raw)는 바뀌지 않음
+        self.assertTrue(any("MFC-T935DW의 경우" in r["value"] for r in records))
+
+    @unittest.skipUnless((jb.DATA_DIR / "BRO-INKJET-T830.pdf").is_file()
+                         and (jb.DATA_DIR / "BRO-LASER-L2805.pdf").is_file(), "brochure PDFs not present")
+    def test_cell_notes_real_pdf(self):
+        """CELL_NOTES: MFC-T930DW 7쪽 팩스 칸에만 설명이 붙고, 키 불일치는 BrochureError, 다른 칸은 그대로."""
+        from pipelines.jb import brochure
+        T = "BRO-INKJET-T830"
+        pages = brochure.convert()
+        records = [r for pg in pages for r in pg["records"]]
+        children, _, _, _ = brochure.build_chunks(records, pages)
+        after = {c["chunk_id"]: c["text"] for c in children if c["content_kind"] == "spec"}
+        before = {c["chunk_id"]: c["text"] for c in brochure.build_spec_chunks(records)[0]}
+        old, new = "A4, LTR, LEGAL(ADF 사용 시)", "A4, LTR, LEGAL(ADF 사용 시) [ADF 사용 시 조건은 LEGAL에만 표기됨]"
+        # (a) 설명이 붙은 청크는 MFC-T930DW 7쪽 팩스 청크 하나
+        changed = sorted(k for k in after if after[k] != before[k])
+        self.assertEqual(len(changed), 1)
+        cid = changed[0]
+        self.assertTrue(cid.startswith(f"{T}#p7#") and cid.endswith("#MFC-T930DW"), cid)
+        self.assertIn(f"최대 팩스 크기: {new}", after[cid])
+        self.assertEqual(after[cid], before[cid].replace(f"최대 팩스 크기: {old}", f"최대 팩스 크기: {new}"))
+        # (c) DCP-T830DW 팩스 청크는 "미지원" 그대로
+        fax830 = cid.replace("#MFC-T930DW", "#DCP-T830DW")
+        self.assertIn("최대 팩스 크기: 미지원", after[fax830])
+        self.assertEqual(after[fax830], before[fax830])
+        # 원래 값은 raw_value에, 입력 레코드는 불변
+        noted = [r for r in brochure.apply_cell_notes(records) if "raw_value" in r]
+        self.assertEqual([(r["label"], r["raw_value"], r["value"]) for r in noted],
+                         [("최대 팩스 크기", old, new)])
+        self.assertFalse(any(r["value"] == new for r in records))
+        # (b) 키 불일치(값이 PDF에서 바뀜) → BrochureError
+        bad = {(T, 7, "최대 팩스 크기", "A4, LTR(ADF 사용 시)"): "x"}
+        with patch.dict(brochure.CELL_NOTES, bad, clear=True):
+            with self.assertRaisesRegex(brochure.BrochureError, "CELL_NOTES"):
+                brochure.build_chunks(records, pages)
+
+    def test_cell_notes_unit(self):
+        from pipelines.jb.brochure import BrochureError, apply_cell_notes
+        rec = lambda lb, v: {"document_id": "D", "pdf_page": 7, "label": lb, "value": v}
+        rows = [rec("팩스", "A, B(조건)"), rec("다른", "A, B(조건)")]
+        out = apply_cell_notes(rows, {("D", 7, "팩스", "A, B(조건)"): "A, B(조건) [B에만]"})
+        self.assertEqual([r["value"] for r in out], ["A, B(조건) [B에만]", "A, B(조건)"])
+        self.assertEqual(out[0]["raw_value"], "A, B(조건)")
+        self.assertNotIn("raw_value", out[1])
+        self.assertEqual(rows[0]["value"], "A, B(조건)")
+        with self.assertRaises(BrochureError):
+            apply_cell_notes(rows, {("D", 7, "팩스", "A, B"): "x"})
 
     def test_cover_tags_all_targets_and_plus_after_paper_size(self):
         from pipelines.jb.brochure import PLine, build_promo_page
@@ -3121,7 +3659,8 @@ class DocHintTest(unittest.TestCase):
     def run_search(self, question, config, embed_ok=True):
         import numpy as np
 
-        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail):
+        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail,
+                            bm25_query=None):
             self.assertEqual(targets, {"DCP-T730DW"})             # model filter untouched by the hint
             ranked = list(self.RANKED)
             detail.update({"stages": {"bm25": ranked, "vector": ranked, "hybrid": ranked}, "timings": {},
@@ -3192,8 +3731,8 @@ class BrochureMergedChunkingTests(unittest.TestCase):
     """Brochure Step 4: chunking "Dp_qsg_bro" = Dp_qsg files + brochure chunk files (bytes unchanged)."""
 
     def test_chunkings_and_defaults(self):
-        self.assertEqual(jb.DEFAULTS["chunking"], "Dp_qsg")
-        self.assertEqual((jb.CHUNKS_FILE, jb.PARENTS_FILE), jb.CHUNKINGS["Dp_qsg"])
+        self.assertEqual(jb.DEFAULTS["chunking"], "Dp_qsg_bro")                  # 11/27: brochures in
+        self.assertEqual((jb.CHUNKS_FILE, jb.PARENTS_FILE), jb.CHUNKINGS["Dp_qsg_bro"])
         self.assertEqual([p.name for p in jb.chunking_files("Dp_qsg_bro")],
                          ["chunks_Dp_qsg_bro.jsonl", "chunks_B_qsg_bro.jsonl"])
         with self.assertRaises(ValueError):
@@ -3205,7 +3744,9 @@ class BrochureMergedChunkingTests(unittest.TestCase):
         with patch.object(jb, "CHUNKING", "Dp_qsg_bro"), patch.object(jb, "CHUNKS_FILE", files[0]), \
                 patch.object(jb, "PARENTS_FILE", files[1]):
             jb.check_defaults()
-        with patch.object(jb, "CHUNKING", "Dp_qsg_bro"):  # files still the Dp_qsg pair
+        old = jb.CHUNKINGS["Dp_qsg"]
+        with patch.object(jb, "CHUNKING", "Dp_qsg_bro"), patch.object(jb, "CHUNKS_FILE", old[0]), \
+                patch.object(jb, "PARENTS_FILE", old[1]):  # files still the Dp_qsg pair
             with self.assertRaisesRegex(ValueError, "Dp_qsg_bro"):
                 jb.check_defaults()
         with patch.object(jb, "CHUNKING", "Dx"):
@@ -3318,6 +3859,837 @@ class BrochureMergedChunkingTests(unittest.TestCase):
             chunk_view.main(["--chunking", "Dp_qsg_bro", "--stats"])
         self.assertIn("chunks_Dp_qsg_bro.jsonl", out.getvalue())
         self.assertIn("BRO-INKJET-T830", out.getvalue())
+
+
+class LeadRefusalTest(unittest.TestCase):
+    """Stage-5 WP2: candidate 2 (lead_refusal), candidate 3 (rerank_max gate), candidate 1 (prompt v7)."""
+
+    def test_refusal_then_related_info_is_refusal(self):   # EXP-087
+        question = "DCP-T730DW에서 카카오톡으로 받은 사진을 앱에서 바로 인쇄하는 공식 기능이 있나요?"
+        answer = ("설명서에는 카카오톡에서 받은 사진을 카카오톡 앱에서 바로 인쇄할 수 있는지는 확인되지 않습니다. "
+                  "다만 DCP-T730DW는 AirPrint를 지원하며, Apple 기기에서 사진 등을 무선으로 인쇄할 수 있습니다.")
+        self.assertTrue(jb.lead_refusal(answer, question))
+        self.assertFalse(jb.is_refusal(answer, question, alternative=True))   # the older rule misses it
+
+    def test_answer_first_sentence_is_kept(self):           # EXP-023, portal-20
+        self.assertFalse(jb.lead_refusal("- MFC-T930DW: 최대 6개까지 만들 수 있습니다.\n"
+                                         "- DCP-T835DW: 설명서에서 확인되지 않습니다.",
+                                         "MFC-T930DW와 DCP-T835DW에서 팩스 그룹은 각각 몇 개까지 만들 수 있나요?"))
+        self.assertFalse(jb.lead_refusal("전화선(LINE) 단자가 있는 모델은 MFC-L2885DW입니다. HL-L2464DW의 LINE 단자 "
+                                         "여부는 확인되지 않습니다.", "HL-L2464DW와 MFC-L2885DW 중 LINE 단자는?"))
+
+    def test_refusal_then_other_ask_answered_is_kept(self):
+        question = "A 용지함 용량과 B 트레이 무게는?"
+        self.assertFalse(jb.lead_refusal("A 용지함 용량은 확인되지 않습니다. 트레이 무게는 2kg입니다.", question))
+
+    def test_refusal_then_question_number_is_kept(self):
+        self.assertFalse(jb.lead_refusal("정확한 값은 확인되지 않습니다. 80 g/m² 용지는 50매입니다.",
+                                         "80 g/m² 용지를 몇 장 넣을 수 있나요?"))
+
+    def test_all_refusal_and_plain_answer(self):
+        self.assertTrue(jb.lead_refusal("설명서에서 확인되지 않습니다.", "토너 페이지 수는?"))
+        self.assertFalse(jb.lead_refusal("토너 페이지 수는 1,200매입니다.", "토너 페이지 수는?"))
+        self.assertFalse(jb.lead_refusal("", "토너 페이지 수는?"))
+
+    def test_rerank_gate(self):
+        self.assertFalse(jb.lead_refusal_applies(False, {}))
+        self.assertTrue(jb.lead_refusal_applies(True, {}))
+        gate = {"rerank_max": 0.5}
+        self.assertTrue(jb.lead_refusal_applies(gate, {"rerank": {"top_score": 0.1}}))
+        self.assertFalse(jb.lead_refusal_applies(gate, {"rerank": {"top_score": 0.9}}))
+        self.assertFalse(jb.lead_refusal_applies(gate, {}))                       # no score -> not applied
+
+    def test_default_off(self):
+        self.assertFalse(jb.DEFAULTS["abstain"]["lead_refusal"])
+        self.assertEqual(jb.DEFAULTS["prompt_version"], "v6")
+
+    def test_prompt_v7_is_v6_plus_rule_10(self):
+        from pipelines.jb import generate as gen
+
+        v6, v7 = gen.answer_prompt("", "v6"), gen.answer_prompt("", "v7")
+        self.assertTrue(v7.startswith(v6))
+        self.assertIn("\n10. ", v7)
+        self.assertIn("[NO_ANSWER]만", v7[len(v6):])
+        self.assertIn(gen.CITE_LABEL + ": [2][7]", gen.answer_prompt("", "v7", cite=True))
+
+    RULE10_V8 = ("10. 사양 값에 기준·조건(예: ISO/IEC 기준, '일부 모델만 해당', 'ADF 사용 시', 측정 조건)이 붙어 "
+                 "있으면 값과 함께 그 조건도 근거 그대로 쓰세요. 각주가 여러 내용을 담으면 질문이 묻는 내용을 "
+                 "빠짐없이 쓰세요.")
+    RULE11_V8 = ("11. 질문에 [질문 모델]이 아닌 모델(평가 대상이 아닌 모델)이 함께 나오면 그 모델의 값은 쓰지 말고, "
+                 "그 모델은 답할 수 없다고만 쓰세요. 표 열이나 문구에 함께 적혀 있어도 마찬가지입니다.")
+
+    def test_prompt_v8_is_v6_plus_rules_10_11(self):
+        from pipelines.jb import generate as gen
+
+        v6, v8 = gen.answer_prompt("", "v6"), gen.answer_prompt("", "v8")
+        self.assertEqual(v8, gen.ANSWER_PROMPT_V8)
+        self.assertEqual(v8, v6 + "\n" + self.RULE10_V8 + "\n" + self.RULE11_V8)
+        self.assertNotIn("[NO_ANSWER]만 출력하세요. 반대로", v8)                   # v7 rule 10 not in v8
+        self.assertEqual(jb.DEFAULTS["prompt_version"], "v6")                     # default unchanged
+
+    def test_prompt_v6_unchanged(self):
+        import hashlib
+
+        from pipelines.jb import generate as gen
+
+        # sha256 of ANSWER_PROMPT_V6 before v8 was added (11/27)
+        self.assertEqual(hashlib.sha256(gen.ANSWER_PROMPT_V6.encode("utf-8")).hexdigest(),
+                         "4eee9f0518c16a8d4ff48e6443a1c57707494d145c4dc57e79683e54065593f8")
+        self.assertEqual(gen.answer_prompt("", "v6"), gen.ANSWER_PROMPT_V6)
+
+    def test_prompt_v8_cite_compound_numbering(self):
+        from pipelines.jb import generate as gen
+
+        prompt = gen.compound_prompt(gen.answer_prompt("", "v8", cite=True))
+        numbers = [int(m) for m in re.findall(r"^(\d+)\. ", prompt, re.M)]
+        self.assertEqual(numbers, list(range(1, 13)))
+        lines = {int(line.split(".", 1)[0]): line for line in prompt.splitlines() if re.match(r"^\d+\. ", line)}
+        self.assertEqual(lines[5], gen.PROMPT_RULE5_CITE_V6)
+        self.assertEqual(lines[10], self.RULE10_V8)
+        self.assertEqual(lines[11], self.RULE11_V8)
+        self.assertEqual(lines[12], "12. " + gen.PROMPT_RULE_COMPOUND)
+        self.assertTrue(prompt.endswith(gen.PROMPT_RULE_COMPOUND))
+
+
+INK = "BRO-INKJET-T830"
+LASER = "BRO-LASER-L2805"
+
+
+class PageRouteTest(unittest.TestCase):
+    """11/27 page route: a brochure question naming a page gets that page's parent (DEFAULTS["page_route"])."""
+
+    def setUp(self):
+        target = patch.object(jb, "LLM_EVIDENCE_K", 2)
+        target.start()
+        self.addCleanup(target.stop)
+
+    class FakeBM25:
+        """Allowed chunks whose text shares a word with the query first, then the other allowed ones."""
+
+        def __init__(self, chunks):
+            self.chunks, self.queries = chunks, []
+
+        def search(self, text, mask, k):
+            self.queries.append(text)
+            allowed = [i for i, ok in enumerate(mask if mask is not None else [True] * len(self.chunks)) if ok]
+            words = set(text.split())
+            overlap = {i: len(words & set(self.chunks[i]["text"].split())) for i in allowed}
+            return [(i, 1.0) for i in sorted(allowed, key=lambda i: -overlap[i])][:k]
+
+    def index(self):
+        parents = [parent("MAN#p10#01", 10, "용지 걸림"), parent("MAN#p20#01", 20, "드럼"),
+                   parent("MAN#p30#01", 30, "기타"),
+                   parent(f"{INK}#p4", 4, "특징", "Wireless ADF Duplex 80매 다목적 용지함", doc=INK),
+                   parent(f"{INK}#p6#print", 6, "인쇄", "인쇄 속도 30ppm 1.8\" LCD", doc=INK),
+                   parent(f"{INK}#p6#paper", 6, "용지", "양면 인쇄 자동 A4", doc=INK)]
+        index = FakeIndex(parents)
+        index.bm25 = self.FakeBM25(index.chunks)
+        return index
+
+    def run_answer(self, question, ranked, overrides=None, signal=None, text="답변입니다."):
+        index = self.index()
+        llm = FakeLLM(text)
+        self.logged = []
+        with patch.dict(jb.DEFAULTS, {"router": None, "followup": None, **(overrides or {})}), \
+                patch.object(jb, "run_search", return_value=fake_result(index, ranked, signal=signal)), \
+                patch.object(jb, "write_log", side_effect=self.logged.append), \
+                patch.object(jb, "GENERATION", True), patch("pipelines.jb.generate.generate", llm):
+            response = jb.answer(question)
+        return response, self.logged[-1], llm, index
+
+    # (a)
+    def test_page_refs(self):
+        self.assertEqual(jb.DEFAULTS["page_route"], {"max_added": 2})
+        self.assertEqual(jb.page_refs("잉크젯 브로슈어 4쪽에서 80매 용지함이 있는 모델은?"), [(INK, 4)])
+        self.assertEqual(jb.page_refs("잉크젯 브로슈어 4쪽의 배지는? 6쪽 표에서 양면 인쇄는?"), [(INK, 4), (INK, 6)])
+        self.assertEqual(jb.page_refs("4쪽의 배지는 무엇인가요?"), [])                 # no brochure word
+        self.assertEqual(jb.page_refs("잉크젯 브로슈어 9쪽 표는?"), [])                  # outside 1-8
+        self.assertEqual(jb.page_refs("레이저 브로슈어 p.5 사양"), [(LASER, 5)])
+        self.assertEqual(jb.page_refs("브로슈어 3페이지"), [(INK, 3), (LASER, 3)])        # no document: both
+        chunks = [{"document_id": INK, "applicable_models": ["DCP-T730DW"]},
+                  {"document_id": LASER, "applicable_models": ["MFC-L2805DW"]}]
+        self.assertEqual(jb.page_refs("브로슈어 2쪽", {"MFC-L2805DW"}, chunks), [(LASER, 2)])  # the model's brochure
+        self.assertEqual(jb.page_refs("브로슈어 기준 인쇄 속도 5ppm 모델"), [])            # "ppm" is no page
+        self.assertEqual(jb.page_refs("DCP-T730DW 브로슈어 사양"), [])
+
+    # (b)
+    def test_page_slots_after_k_or_covered(self):
+        from pipelines.jb import retrieve as rt
+
+        index = self.index()
+        cands, _ids = rt.to_evidence([(0, 0.05), (1, 0.04), (2, 0.03), (4, 0.02)], index.chunks, index.parents, 50, 20)
+        q = "잉크젯 브로슈어 4쪽의 배지는? 6쪽 표에서 뒤집어 인쇄는 자동인가요?"
+        out, info = jb.page_slots(q, jb.page_refs(q), index, (), None, cands, 2)
+        ids = [c["parent_chunk_id"] for c in out]
+        self.assertEqual(ids[:2], ["MAN#p10#01", "MAN#p20#01"])                   # first k unchanged
+        self.assertEqual(ids[2:4], [f"{INK}#p4", f"{INK}#p6#paper"])              # added right after k
+        self.assertEqual((info["added"], info["covered"], info["extra"]), ([f"{INK}#p4", f"{INK}#p6#paper"], [], 2))
+        self.assertEqual([p["by"] for p in info["picks"]], ["single", "bm25"])
+        self.assertIn("양면 인쇄", info["query"])                                    # synonym in the page query
+        self.assertNotIn("브로슈어", info["query"])
+        self.assertNotIn("6쪽", info["query"])
+        # page parent inside the first k: covered, nothing moves
+        cands2, _ids = rt.to_evidence([(3, 0.05), (0, 0.04), (1, 0.03)], index.chunks, index.parents, 50, 20)
+        out2, info2 = jb.page_slots("잉크젯 브로슈어 4쪽 배지는?", [(INK, 4)], index, (), None, cands2, 2)
+        self.assertEqual(out2, cands2)
+        self.assertEqual((info2["covered"], info2["added"], info2["extra"]), ([f"{INK}#p4"], [], 0))
+        # max_added caps the additions
+        out3, info3 = jb.page_slots(q, jb.page_refs(q), index, (), None, cands, 2, max_added=1)
+        self.assertEqual(([c["parent_chunk_id"] for c in out3][:3], info3["extra"]),
+                         (["MAN#p10#01", "MAN#p20#01", f"{INK}#p4"], 1))
+
+    def test_page_parents_go_before_router_parents(self):
+        q = "잉크젯 브로슈어 4쪽의 배지와 6쪽 표에서 뒤집어 인쇄 방식은?"           # one ask: k 2
+        _resp, record, llm, _index = self.run_answer(q, [(0, 0.05), (1, 0.04), (2, 0.03)],
+                                                     {"router": {"routes": ["brochure"], "per_route": 1}})
+        content = llm.calls[0][0][1]["content"]
+        self.assertIn("Wireless ADF Duplex", content)                             # p4
+        self.assertIn("양면 인쇄 자동 A4", content)                                  # p6#paper
+        self.assertEqual(record["page_route"]["added"], [f"{INK}#p4", f"{INK}#p6#paper"])
+        self.assertEqual(record["assist"]["page_route"], {"added": [f"{INK}#p4", f"{INK}#p6#paper"],
+                                                          "covered": [], "cited": []})
+        self.assertEqual(record["llm_k"]["k_sent"], 4)                            # k 2 + MAX_EXTRA_SLOTS
+        self.assertEqual(record["router"]["routes"], ["brochure"])                # router ran, got no slot left
+
+    # (c)
+    def test_page_question_skips_low_score(self):
+        q = "잉크젯 브로슈어 4쪽에서 80매 다목적 용지함이 표시된 모델은?"
+        response, record, llm, _ = self.run_answer(q, [(0, 0.001), (1, 0.0009)], signal=0.001)
+        self.assertEqual(len(llm.calls), 1)
+        self.assertFalse(response["abstained"])
+        self.assertIsNone(record["abstain"]["reason"])
+        self.assertEqual(record["page_route"], {"refs": [[INK, 4]], "added": [f"{INK}#p4"], "covered": [],
+                                                "low_score_skipped": True, "error": None,
+                                                "query": record["page_route"]["query"],
+                                                "picks": record["page_route"]["picks"]})
+        # the LLM's [NO_ANSWER] still abstains
+        response, record, _llm, _ = self.run_answer(q, [(0, 0.001)], signal=0.001, text="[NO_ANSWER]")
+        self.assertTrue(response["abstained"])
+        self.assertEqual(record["abstain"]["reason"], "llm_no_answer")
+        # same signal, no page reference: low_score as before, no call
+        response, record, llm, _ = self.run_answer("잉크젯 브로슈어의 80매 다목적 용지함 모델은?", [(0, 0.001)],
+                                                   signal=0.001)
+        self.assertEqual(llm.calls, [])
+        self.assertEqual(record["abstain"]["reason"], "low_score")
+        self.assertEqual(record["page_route"], {"refs": []})
+        # out of scope still first
+        index = self.index()
+        result = fake_result(index, [(0, 0.001)], targets=(), others={"MFC-J1010DW"}, signal=0.001)
+        self.assertEqual(jb.abstain_reason(result, True), "out_of_scope")
+
+    def test_page_route_error_keeps_answering(self):
+        with patch.object(jb, "page_slots", side_effect=RuntimeError("boom")):
+            response, record, llm, _ = self.run_answer("잉크젯 브로슈어 4쪽 배지는?", [(0, 0.05)])
+        self.assertEqual(len(llm.calls), 1)
+        self.assertFalse(response["abstained"])
+        self.assertIn("boom", record["page_route"]["error"])
+        self.assertEqual(record["page_route"]["refs"], [[INK, 4]])
+
+    # (d)
+    def test_inch_synonym_in_search_query_only(self):
+        self.assertEqual(jb.ask_query("1.8인치 LCD 모델은?"), "1.8\" LCD 모델은?")
+        self.assertEqual(jb.ask_query("인치 단위는?"), "인치 단위는?")              # not after a number
+        self.assertEqual(jb.ask_query("용지를 뒤집어 인쇄하나요?"), "용지를 뒤집어 인쇄하나요? 양면 인쇄")
+        self.assertEqual(jb.ask_synonyms("1.8인치와 뒤집어서 인쇄"), ["양면 인쇄", "\""])
+        q = "잉크젯 브로슈어 6쪽 표에서 1.8인치 LCD가 적힌 행은?"
+        _resp, record, llm, index = self.run_answer(q, [(0, 0.05)])
+        self.assertTrue(index.bm25.queries)
+        self.assertTrue(all("1.8\"" in t and "인치" not in t for t in index.bm25.queries))
+        self.assertEqual(record["page_route"]["added"], [f"{INK}#p6#print"])     # '1.8"' matched the print row
+        self.assertTrue(llm.calls[0][0][1]["content"].endswith(f"[질문] {q}"))  # prompt keeps the question
+
+    # (e)
+    def test_page_route_off_is_unchanged(self):
+        volatile = {"ts", "log_id", "timings_ms", "generation"}
+
+        def same(record):
+            return {k: v for k, v in record.items() if k not in volatile}
+        q_page = "잉크젯 브로슈어 4쪽의 배지는?"
+        resp_off, rec_off, llm_off, _ = self.run_answer(q_page, [(0, 0.05), (1, 0.04)], {"page_route": None})
+        self.assertNotIn("page_route", rec_off)
+        self.assertNotIn("page_route", rec_off["assist"])
+        self.assertNotIn("Wireless", llm_off.calls[0][0][1]["content"])
+        self.assertEqual(rec_off["llm_k"].get("k_sent", rec_off["llm_k"]["k"]), 2)
+        # no page reference: on and off give the same record (except the empty page log) and the same prompt
+        q = "잉크젯 브로슈어 기준 DCP-T730DW 용지함은?"
+        resp_on, rec_on, llm_on, _ = self.run_answer(q, [(0, 0.05), (1, 0.04)])
+        resp_off, rec_off, llm_off, _ = self.run_answer(q, [(0, 0.05), (1, 0.04)], {"page_route": None})
+        self.assertEqual(rec_on.pop("page_route"), {"refs": []})
+        self.assertEqual(same(rec_on), same(rec_off))
+        self.assertEqual(llm_on.calls[0][0], llm_off.calls[0][0])
+        self.assertEqual((resp_on["answer"], resp_on["evidence"]), (resp_off["answer"], resp_off["evidence"]))
+
+    def test_pin_slots(self):
+        items = [{"parent_chunk_id": p} for p in ("A", "B", "R", "P", "C")]
+        self.assertEqual([i["parent_chunk_id"] for i in jb.pin_slots(items, ["P"], 4)], ["A", "B", "R", "P", "C"])
+        self.assertEqual([i["parent_chunk_id"] for i in jb.pin_slots(items, ["P"], 3)], ["A", "B", "P", "R", "C"])
+        self.assertEqual(jb.pin_slots(items, [], 2), items)
+
+
+class OutOfScopeNoteTest(unittest.TestCase):
+    """DEFAULTS["out_of_scope_note"] (11/27, JB-BRO-25)."""
+
+    Q = "MFC-T930DW의 그룹 다이얼 한도는 얼마인가요? 원본 표의 공용 열 제목에 MFC-T935DW도 보이는데, 어떤가요?"
+    NOTE = "MFC-T935DW는 이번 답변 대상 모델이 아니어서 그 모델의 사양은 답하지 않습니다."
+
+    def run_answer(self, text, targets=("MFC-T930DW",), others=("MFC-T935DW",), overrides=None, question=None):
+        parents = [parent("A#p10#01", 10, "팩스"), parent("A#p20#01", 20, "그룹 다이얼")]
+        result = fake_result(FakeIndex(parents), [(0, 0.05), (1, 0.04)], targets=targets, others=others)
+        llm = FakeLLM(text, 500, 30)
+        self.logged = []
+        with patch.dict(jb.DEFAULTS, {"router": None, "followup": None, **(overrides or {})}), \
+                patch.object(jb, "run_search", return_value=result), \
+                patch.object(jb, "write_log", side_effect=self.logged.append), \
+                patch.object(jb, "GENERATION", True), patch("pipelines.jb.generate.generate", llm):
+            response = jb.answer(question or self.Q)
+        return response, self.logged[-1], llm
+
+    def test_default_on(self):
+        self.assertIs(jb.DEFAULTS["out_of_scope_note"], True)
+
+    # (a) target + out-of-scope: the out-of-scope-only sentence goes, the note is appended
+    def test_removes_out_of_scope_sentence_and_adds_note(self):
+        text = "MFC-T930DW의 그룹 다이얼은 최대 6개입니다. MFC-T935DW의 한도는 브로슈어에서 확인되지 않습니다."
+        response, record, llm = self.run_answer(text)
+        self.assertFalse(response["abstained"])
+        self.assertEqual(response["answer"], "MFC-T930DW의 그룹 다이얼은 최대 6개입니다.\n\n" + self.NOTE)
+        self.assertEqual(record["out_of_scope_note"],
+                         {"models": ["MFC-T935DW"], "removed_sentences": 1, "added": True})
+        self.assertEqual(len(llm.calls), 1)
+        self.assertEqual(response["usage"]["input_tokens"], 500)          # usage unchanged
+        self.assertTrue(response["evidence"])
+
+    # (b) a sentence naming a target model together with the out-of-scope one stays
+    def test_sentence_with_target_model_is_kept(self):
+        text = "그룹 다이얼은 MFC-T930DW/MFC-T935DW에서 사용할 수 있습니다.\n최대 6개까지 등록됩니다."
+        response, record, _ = self.run_answer(text)
+        self.assertEqual(response["answer"], text + "\n\n" + self.NOTE)
+        self.assertEqual(record["out_of_scope_note"]["removed_sentences"], 0)
+        self.assertTrue(record["out_of_scope_note"]["added"])
+
+    # (c) out-of-scope models only: the out_of_scope abstention text, no LLM call, no note
+    def test_out_of_scope_only_keeps_abstention(self):
+        response, record, llm = self.run_answer("쓰이면 안 됨", targets=(), question="MFC-T935DW 그룹 다이얼 한도")
+        self.assertTrue(response["abstained"])
+        self.assertEqual(response["answer"], "질문의 모델(MFC-T935DW)은 이 설명서가 다루는 모델 10종에 없어 "
+                                             "설명서 근거로 답할 수 없습니다.")
+        self.assertEqual(record["abstain_reason"], "out_of_scope")
+        self.assertNotIn("out_of_scope_note", record)
+        self.assertEqual(llm.calls, [])
+
+    # (d) no out-of-scope model: answer unchanged
+    def test_no_out_of_scope_model_unchanged(self):
+        text = "MFC-T930DW의 그룹 다이얼은 최대 6개입니다. MFC-T935DW의 한도는 브로슈어에서 확인되지 않습니다."
+        response, record, _ = self.run_answer(text, others=(), question="MFC-T930DW의 그룹 다이얼 한도는?")
+        self.assertEqual(response["answer"], text)
+        self.assertNotIn("out_of_scope_note", record)
+
+    # (e) setting off: answer unchanged
+    def test_setting_off_unchanged(self):
+        text = "MFC-T930DW의 그룹 다이얼은 최대 6개입니다. MFC-T935DW의 한도는 브로슈어에서 확인되지 않습니다."
+        response, record, _ = self.run_answer(text, overrides={"out_of_scope_note": False})
+        self.assertEqual(response["answer"], text)
+        self.assertNotIn("out_of_scope_note", record)
+
+    def test_no_answer_and_emptied_answer_keep_current_behaviour(self):
+        response, record, _ = self.run_answer("[NO_ANSWER]")
+        self.assertEqual(response["answer"], jb.ABSTAIN_TEXT)
+        self.assertNotIn("out_of_scope_note", record)
+        only = "MFC-T935DW는 그룹 다이얼을 지원합니다."
+        response, record, _ = self.run_answer(only)
+        self.assertEqual(response["answer"], only)
+        self.assertEqual(record["out_of_scope_note"],
+                         {"models": ["MFC-T935DW"], "removed_sentences": 1, "added": False})
+
+
+class BrochureListNoteTest(unittest.TestCase):
+    """BROCHURE_LIST_NOTE: support question + brochure spec-table "기능" row of a question model (no API call)."""
+
+    TARGETS = {"DCP-T730DW"}
+    Q = "DCP-T730DW는 팩스를 보낼 수 있나요?"
+
+    def spec(self, models=("DCP-T730DW",), text=None, method="brochure_spec_table", doc="BRO-INKJET-T830"):
+        return {"document_id": doc, "split_method": method, "applicable_models": list(models),
+                "section_path": ["제품 브로슈어 사양표", "주요 사양"],
+                "text": text or ("[제품 브로슈어 사양표 · BRO-INKJET-T830 p.6] 주요 사양\n"
+                                 "| 항목 | DCP-T730DW |\n|---|---|\n| 기능 | 인쇄, 스캔, 복사 |")}
+
+    def build(self, question=None, parents=None, targets=None, **defaults):
+        parents = parents or {"man": {"document_id": "MAN-INKJET", "text": "팩스 설정", "applicable_models": ["DCP-T730DW"],
+                                      "section_path": ["팩스"]},
+                              "bro": self.spec()}
+        evidence = [{"parent_chunk_id": pid, "document_id": p["document_id"], "pdf_page": n}
+                    for n, (pid, p) in enumerate(parents.items(), 1)]
+        with patch.dict(jb.DEFAULTS, defaults), patch.object(jb, "cite_mode", return_value=False):
+            messages, info = jb.build_messages(question or self.Q, evidence, parents,
+                                               self.TARGETS if targets is None else targets)
+        return messages[1]["content"], info
+
+    def test_note_added(self):
+        user, info = self.build()
+        self.assertTrue(user.endswith(f"[질문] {self.Q}\n\n{jb.BROCHURE_LIST_NOTE}"))
+        self.assertTrue(info["brochure_list_note"])
+        column = self.spec(method="brochure_spec_column",
+                           text="[DCP-T730DW 제품 브로슈어 사양표] 주요 사양 — 해상도: 1200 / Scan To 기능: 이미지, OCR")
+        user, info = self.build("DCP-T730DW는 USB 메모리로 스캔할 수 있나요?", {"bro": column})
+        self.assertTrue(info["brochure_list_note"])
+
+    def test_not_support_question(self):
+        user, info = self.build("DCP-T730DW 가격은 얼마인가요?")
+        self.assertNotIn(jb.BROCHURE_LIST_NOTE, user)
+        self.assertFalse(info["brochure_list_note"])
+
+    def test_no_brochure_spec_evidence(self):
+        man = {"document_id": "MAN-INKJET", "text": "| 기능 | 인쇄 |", "applicable_models": ["DCP-T730DW"],
+               "section_path": ["사양"], "split_method": "brochure_spec_table"}
+        cases = {"manual doc": {"man": man},
+                 "brochure feature page": {"bro": self.spec(method="brochure_feature")},
+                 "spec without list row": {"bro": self.spec(text="| 항목 | DCP-T730DW |\n| 팩스 기능 | 없음 |")}}
+        for name, parents in cases.items():
+            with self.subTest(name):
+                user, info = self.build(parents=parents)
+                self.assertNotIn(jb.BROCHURE_LIST_NOTE, user)
+                self.assertFalse(info["brochure_list_note"])
+
+    def test_other_model_spec(self):
+        user, info = self.build(parents={"bro": self.spec(models=("MFC-T930DW",))})
+        self.assertNotIn(jb.BROCHURE_LIST_NOTE, user)
+        self.assertFalse(info["brochure_list_note"])
+        user, info = self.build(targets=set())
+        self.assertNotIn(jb.BROCHURE_LIST_NOTE, user)
+
+    def test_off(self):
+        user, info = self.build(brochure_list_note=False)
+        self.assertNotIn(jb.BROCHURE_LIST_NOTE, user)
+        self.assertFalse(info["brochure_list_note"])
+
+    def test_order_after_qsg_note(self):
+        parents = {"qsg": {"document_id": "QSG-INKJET-X", "text": "연결이 안 됩니까? 라우터를 재시작하십시오.",
+                           "applicable_models": ["DCP-T730DW"], "section_path": ["연결"]},
+                   "bro": self.spec()}
+        user, info = self.build("DCP-T730DW 빠른 설정 가이드대로 연결이 안 되면 무선으로 보낼 수 있나요?", parents)
+        self.assertTrue(info["qsg_trouble_note"] and info["brochure_list_note"])
+        self.assertTrue(user.endswith(f"\n\n{jb.QSG_TROUBLE_NOTE}\n\n{jb.BROCHURE_LIST_NOTE}"))
+
+    def test_logged_in_generation(self):
+        record = {"timings_ms": {}}
+        parents = {"bro": self.spec()}
+        evidence = [{"parent_chunk_id": "bro", "document_id": "BRO-INKJET-T830", "pdf_page": 6}]
+        usage = {"input_tokens": 10, "output_tokens": 5}
+        with patch.object(jb, "call_generate", return_value=("팩스는 기능 목록에 없습니다.", usage, 1)), \
+                patch.object(jb, "cite_mode", return_value=False):
+            jb.llm_answer(self.Q, evidence, parents, self.TARGETS, record, time.perf_counter())
+        self.assertTrue(record["generation"]["brochure_list_note"])
+
+    def test_index_record_without_split_method(self):
+        """The index payload has no split_method: section_path tells a spec-table chunk."""
+        spec = {k: v for k, v in self.spec().items() if k != "split_method"}
+        self.assertTrue(jb.is_brochure_spec(spec))
+        self.assertFalse(jb.is_brochure_spec(dict(spec, section_path=["제품 브로슈어", "p.4"])))
+        user, info = self.build(parents={"bro": spec})
+        self.assertTrue(info["brochure_list_note"])
+
+
+class SpecMainRowTest(unittest.TestCase):
+    """DEFAULTS["spec_main_row"] (11/27, BRO-38): a brochure spec-table parent in the LLM evidence brings the same
+    page's "#main" parent (기능 row) to the end of the evidence."""
+
+    Q = "DCP-T730DW는 팩스를 보낼 수 있나요?"
+    TARGETS = {"DCP-T730DW"}
+
+    @staticmethod
+    def bro(pid, page, models, text):
+        # index-like record: no split_method (compact_chunk), section_path marks the spec table
+        return {"chunk_id": pid, "document_id": INK, "parent_chunk_id": None, "title": "사양",
+                "section_path": ["제품 브로슈어 사양표", "사양"], "pdf_page_start": page, "pdf_page_end": page,
+                "printed_page_start": None, "applicable_models": list(models), "text": text}
+
+    def parents(self):
+        rows = [parent("MAN#p10#01", 10, "팩스", "팩스 설정"),
+                self.bro(f"{INK}#p6#paper", 6, ["DCP-T730DW"], "| 항목 | DCP-T730DW |\n| 양면 인쇄 | 자동 |"),
+                self.bro(f"{INK}#p6#main", 6, ["DCP-T730DW"],
+                         "[제품 브로슈어 사양표 · BRO-INKJET-T830 p.6] 주요 사양\n| 항목 | DCP-T730DW |\n|---|---|\n"
+                         "| 기능 | 인쇄, 스캔, 복사 |"),
+                self.bro(f"{INK}#p7#paper", 7, ["DCP-T830DW", "MFC-T930DW"], "| 양면 인쇄 | 자동 | 자동 |"),
+                self.bro(f"{INK}#p7#fax", 7, ["MFC-T930DW"], "| 팩스 | 33.6 kbps |"),
+                self.bro(f"{INK}#p7#main", 7, ["DCP-T830DW", "MFC-T930DW"],
+                         "| 기능 | 인쇄, 스캔, 복사 | 인쇄, 스캔, 복사, 팩스 |")]
+        return {p["chunk_id"]: p for p in rows}
+
+    @staticmethod
+    def evidence(*pids):
+        return [{"parent_chunk_id": pid, "document_id": pid.split("#")[0], "pdf_page": n}
+                for n, pid in enumerate(pids, 1)]
+
+    def rows(self, pids, targets=None, **defaults):
+        with patch.dict(jb.DEFAULTS, defaults):
+            out, added = jb.spec_main_rows(self.evidence(*pids), self.parents(),
+                                           self.TARGETS if targets is None else targets)
+        return [i["parent_chunk_id"] for i in out], [i["parent_chunk_id"] for i in added]
+
+    def test_default_on(self):
+        self.assertIs(jb.DEFAULTS["spec_main_row"], True)
+        self.assertIn("spec_main_row", jb.ASSIST_KEYS)
+
+    # (a)
+    def test_main_appended_at_end(self):
+        ids, added = self.rows(["MAN#p10#01", f"{INK}#p6#paper"])
+        self.assertEqual(ids, ["MAN#p10#01", f"{INK}#p6#paper", f"{INK}#p6#main"])
+        self.assertEqual(added, [f"{INK}#p6#main"])
+        # two question models on p.7: one "#main" for the page, even with two spec parents of that page
+        ids, added = self.rows([f"{INK}#p7#paper", f"{INK}#p7#fax"], targets={"DCP-T830DW", "MFC-T930DW"})
+        self.assertEqual(added, [f"{INK}#p7#main"])
+        self.assertEqual(ids[-1], f"{INK}#p7#main")
+        # one per page, at most SPEC_MAIN_MAX
+        _ids, added = self.rows([f"{INK}#p6#paper", f"{INK}#p7#paper"], targets={"DCP-T730DW", "DCP-T830DW"})
+        self.assertEqual(added, [f"{INK}#p6#main", f"{INK}#p7#main"])
+        _out, more = jb.spec_main_rows(self.evidence(f"{INK}#p6#paper", f"{INK}#p7#paper"), self.parents(),
+                                       {"DCP-T730DW", "DCP-T830DW"}, limit=1)
+        self.assertEqual([i["parent_chunk_id"] for i in more], [f"{INK}#p6#main"])
+
+    # (b)
+    def test_main_already_sent(self):
+        pids = [f"{INK}#p6#main", "MAN#p10#01", f"{INK}#p6#paper"]
+        self.assertEqual(self.rows(pids), (pids, []))
+
+    # (c)
+    def test_other_model_spec(self):
+        pids = ["MAN#p10#01", f"{INK}#p7#paper"]
+        self.assertEqual(self.rows(pids), (pids, []))                  # p.7 table: no DCP-T730DW column
+        self.assertEqual(self.rows([f"{INK}#p7#fax"], targets={"DCP-T830DW", "DCP-T730DW"}),
+                         ([f"{INK}#p7#fax"], []))                        # fax row: MFC-T930DW only
+        self.assertEqual(self.rows([f"{INK}#p6#paper"], targets=set()), ([f"{INK}#p6#paper"], []))
+
+    # (d)
+    def test_no_brochure_evidence(self):
+        self.assertEqual(self.rows(["MAN#p10#01"]), (["MAN#p10#01"], []))
+
+    # (e)
+    def test_off(self):
+        pids = ["MAN#p10#01", f"{INK}#p6#paper"]
+        self.assertEqual(self.rows(pids, spec_main_row=False), (pids, []))
+        _resp, record, llm = self.run_answer({"spec_main_row": False})
+        self.assertNotIn("spec_main_row", record)
+        self.assertNotIn("spec_main_row", record["assist"])
+        self.assertNotIn("인쇄, 스캔, 복사", llm.calls[0][0][1]["content"])
+        self.assertFalse(record["generation"]["brochure_list_note"])
+
+    # (f)
+    def test_added_main_turns_list_note_on(self):
+        parents = self.parents()
+        evidence = self.evidence("MAN#p10#01", f"{INK}#p6#paper")
+        with patch.object(jb, "cite_mode", return_value=False):
+            self.assertFalse(jb.build_messages(self.Q, evidence, parents, self.TARGETS)[1]["brochure_list_note"])
+            evidence, _ = jb.spec_main_rows(evidence, parents, self.TARGETS)
+            messages, info = jb.build_messages(self.Q, evidence, parents, self.TARGETS)
+        self.assertTrue(info["brochure_list_note"])
+        self.assertTrue(messages[1]["content"].endswith(jb.BROCHURE_LIST_NOTE))
+
+    def run_answer(self, overrides=None):
+        index = FakeIndex(list(self.parents().values()))
+        ranked = [(1, 0.05), (0, 0.04), (3, 0.03)]                    # p6#paper, MAN, p7#paper
+        llm = FakeLLM("팩스는 기능 목록에 없습니다.")
+        self.logged = []
+        with patch.dict(jb.DEFAULTS, {"router": None, "followup": None, **(overrides or {})}), \
+                patch.object(jb, "LLM_EVIDENCE_K", 2), \
+                patch.object(jb, "run_search", return_value=fake_result(index, ranked)), \
+                patch.object(jb, "write_log", side_effect=self.logged.append), \
+                patch.object(jb, "GENERATION", True), patch("pipelines.jb.generate.generate", llm):
+            response = jb.answer(self.Q)
+        return response, self.logged[-1], llm
+
+    def test_answer_flow_and_log(self):
+        _resp, record, llm = self.run_answer()
+        content = llm.calls[0][0][1]["content"]
+        self.assertIn("| 기능 | 인쇄, 스캔, 복사 |", content)
+        self.assertLess(content.index("팩스 설정"), content.index("| 기능 | 인쇄, 스캔, 복사 |"))   # at the end
+        self.assertEqual(record["spec_main_row"], {"added": [f"{INK}#p6#main"]})
+        self.assertEqual(record["assist"]["spec_main_row"], {"added": [f"{INK}#p6#main"], "cited": []})
+        self.assertTrue(record["generation"]["brochure_list_note"])
+        self.assertEqual(record["llm_k"].get("k_sent", record["llm_k"]["k"]), 2)   # not counted in the extra slots
+
+
+class QuestionIntentTest(unittest.TestCase):
+    """Stage-5 WP4: question_intent rules and DEFAULTS["intent"] (off by default)."""
+
+    def test_intent_rules(self):
+        cases = {
+            "MFC-L2885DW의 인쇄 방법은 무엇입니까?": "principle",
+            "DCP-T830DW는 어떤 방식의 프린터입니까?": "principle",
+            "DCP-T730DW를 WPA3-SAE 공유기에 수동으로 연결하려는데, 암호화 방식은 무엇을 고르면 되나요?": "procedure",
+            "DCP-L2605DW에서 문자를 어떤 버튼과 누르는 방식으로 선택하나요?": "procedure",
+            "MFC-L2885DW 원격 접속 코드는 몇 자리로 정하고, 쓰면 안 되는 번호도 있나요?": "spec",
+            "DCP-T830DW 와이파이 연결이 안 돼서 보고서를 뽑으려는데 어떻게 하나요?": "trouble",
+            "MFC-T930DW 용지함의 최대 용량은?": "spec",
+        }
+        for question, intent in cases.items():
+            self.assertEqual(jb.question_intent(question), intent, question)
+
+    def test_off_by_default(self):
+        self.assertIsNone(jb.DEFAULTS.get("intent"))
+        self.assertEqual(jb.intent_notes("MFC-L2885DW의 인쇄 방법은 무엇입니까? 그리고 속도는?"), [])
+        self.assertEqual(jb.intent_rerank_query("MFC-L2885DW의 인쇄 방법은 무엇입니까?"),
+                         "MFC-L2885DW의 인쇄 방법은 무엇입니까?")
+
+    def test_notes_and_rerank_query(self):
+        with patch.dict(jb.DEFAULTS, {"intent": {"hint": True, "items": True, "rerank": True}}):
+            q = "MFC-L2885DW의 인쇄 방법은 무엇입니까?"
+            self.assertEqual(jb.intent_notes(q), [jb.INTENT_NOTES["principle"]])
+            self.assertTrue(jb.intent_rerank_query(q).endswith(" 사양 방식 유형"))
+            two = "DCP-T530DW와 DCP-T835DW의 수동 급지 최대 매수는?"
+            self.assertEqual(jb.intent_notes(two, n_models=2), [jb.ITEMS_NOTE])   # spec: no intent line
+            self.assertEqual(jb.intent_notes("MFC-T930DW 용지함의 최대 용량은?", n_models=1), [])
+
+
+class AbstainRetryTest(unittest.TestCase):
+    """DEFAULTS["abstain_retry"] (2026-11-27): a first [NO_ANSWER] gets one more answer call over the next
+    parents of the search ranking. FakeIndex / FakeLLM only (no API)."""
+
+    Q = "DCP-T730DW 용지 걸림은 어떻게 해결하나요?"
+    CONFIG = {"next": 4, "depth": 20}
+
+    class SeqLLM(FakeLLM):
+        def __init__(self, texts, input_tokens=100, output_tokens=20):
+            super().__init__(input_tokens=input_tokens, output_tokens=output_tokens)
+            self.texts = list(texts)
+
+        def __call__(self, messages, **options):
+            self.text = self.texts[min(len(self.calls), len(self.texts) - 1)]
+            return super().__call__(messages, **options)
+
+    def result(self, n=10, **kwargs):
+        index = FakeIndex([parent(f"MAN#p{10 + i}#01", 10 + i, f"절 {i}") for i in range(n)])
+        return fake_result(index, [(i, 0.05 - i * 0.001) for i in range(n)], **kwargs)
+
+    def run_answer(self, result, texts, config=CONFIG, question=Q, **overrides):
+        self.logged = []
+        llm = self.SeqLLM(texts)
+        with patch.object(jb, "run_search", return_value=result), \
+                patch.object(jb, "write_log", side_effect=self.logged.append), \
+                patch.object(jb, "GENERATION", True), patch("pipelines.jb.generate.generate", llm), \
+                patch.dict(jb.DEFAULTS, {"router": None, "followup": None, "abstain_retry": config, **overrides}):
+            response = jb.answer(question)
+        return response, llm, self.logged[-1]
+
+    @staticmethod
+    def pages(llm, call):
+        return [int(p) for p in re.findall(r"PDF (\d+)쪽", llm.calls[call][0][-1]["content"])]
+
+    def test_default(self):
+        self.assertEqual(jb.DEFAULTS["abstain_retry"], {"next": 4, "depth": 20})
+        self.assertIn("abstain_retry", jb.ASSIST_KEYS)
+
+    def test_second_call_with_next_parents_is_kept(self):            # (a)
+        response, llm, record = self.run_answer(self.result(), ["[NO_ANSWER]", "6쪽의 순서로 꺼냅니다.\n근거: [2]"])
+        self.assertEqual(len(llm.calls), 2)
+        self.assertEqual(self.pages(llm, 0), [10, 11, 12, 13])
+        self.assertEqual(self.pages(llm, 1), [14, 15, 16, 17])                 # next 4 in rank order
+        self.assertEqual(llm.calls[0][0][0], llm.calls[1][0][0])               # same system prompt
+        self.assertEqual(llm.calls[0][1].get("reasoning_effort"), llm.calls[1][1].get("reasoning_effort"))
+        self.assertFalse(response["abstained"])
+        self.assertEqual(response["answer"], "6쪽의 순서로 꺼냅니다.")
+        self.assertEqual(response["evidence"][0]["pdf_page"], 15)               # cited parent of the 2nd call
+        self.assertEqual(record["abstain_reason"], None)
+        info = record["abstain_retry"]
+        self.assertEqual({k: info[k] for k in ("ran", "sent", "kept", "input_tokens", "output_tokens", "error")},
+                         {"ran": True, "sent": [f"MAN#p{p}#01" for p in range(14, 18)], "kept": True,
+                          "input_tokens": 100, "output_tokens": 20, "error": None})
+        self.assertIsInstance(info["seconds"], float)
+        self.assertEqual(record["assist"]["abstain_retry"],
+                         {"added": [f"MAN#p{p}#01" for p in range(14, 18)], "kept": True, "cited": ["MAN#p15#01"]})
+        self.assertEqual((response["usage"]["input_tokens"], response["usage"]["output_tokens"]), (200, 40))
+
+    def test_second_answer_gets_out_of_scope_note_and_lead_refusal(self):
+        result = self.result(others=("HL-L2460DW",))
+        response, _llm, record = self.run_answer(result, ["[NO_ANSWER]", "6쪽의 순서로 꺼냅니다."])
+        self.assertTrue(record["abstain_retry"]["kept"])
+        self.assertIn("out_of_scope_note", record)
+        self.assertNotEqual(response["answer"], "6쪽의 순서로 꺼냅니다.")      # note added after the answer
+        with patch.object(jb, "lead_refusal", return_value=True), \
+                patch.object(jb, "lead_refusal_applies", return_value=True):
+            response, _llm, record = self.run_answer(self.result(), ["[NO_ANSWER]", "6쪽의 순서로 꺼냅니다."],
+                                                     abstain={**jb.DEFAULTS["abstain"], "lead_refusal": True})
+        self.assertTrue(record["abstain_retry"]["kept"])
+        self.assertTrue(response["abstained"])
+        self.assertEqual(record["abstain_reason"], "llm_no_answer")
+
+    def test_second_no_answer_keeps_abstention(self):                # (b)
+        response, llm, record = self.run_answer(self.result(), ["[NO_ANSWER]", "[NO_ANSWER]"])
+        self.assertEqual(len(llm.calls), 2)
+        self.assertTrue(response["abstained"])
+        self.assertEqual((record["answer_kind"], record["abstain_reason"]), ("llm_abstain", "llm_no_answer"))
+        self.assertEqual(response["evidence"], [])
+        self.assertEqual((response["usage"]["input_tokens"], response["usage"]["output_tokens"]), (200, 40))
+        self.assertTrue(record["abstain_retry"]["ran"])
+        self.assertFalse(record["abstain_retry"]["kept"])
+        self.assertEqual(record["assist"]["abstain_retry"]["kept"], False)
+
+    def test_no_new_parent_no_call(self):                             # (c)
+        response, llm, record = self.run_answer(self.result(n=4), ["[NO_ANSWER]", "답"])
+        self.assertEqual(len(llm.calls), 1)
+        self.assertTrue(response["abstained"])
+        self.assertEqual(record["abstain_retry"]["skipped"], "no_new_parent")
+        self.assertFalse(record["abstain_retry"]["ran"])
+        self.assertNotIn("abstain_retry", record["assist"])
+        self.assertEqual((response["usage"]["input_tokens"], response["usage"]["output_tokens"]), (100, 20))
+        # depth limits the ranking read: the 5th parent is past depth 4
+        _response, llm, record = self.run_answer(self.result(), ["[NO_ANSWER]", "답"], config={"next": 4, "depth": 4})
+        self.assertEqual(len(llm.calls), 1)
+        self.assertEqual(record["abstain_retry"]["skipped"], "no_new_parent")
+
+    def test_first_answer_no_call(self):                              # (d)
+        response, llm, record = self.run_answer(self.result(), ["순서대로 꺼냅니다.", "[NO_ANSWER]"])
+        self.assertEqual(len(llm.calls), 1)
+        self.assertFalse(response["abstained"])
+        self.assertNotIn("abstain_retry", record)
+
+    def test_score_and_scope_abstentions_no_call(self):               # (e)
+        for result in (self.result(signal=-1.0), self.result(targets=(), others=("HL-L2460DW",))):
+            response, llm, record = self.run_answer(result, ["[NO_ANSWER]"])
+            self.assertEqual(llm.calls, [])
+            self.assertIn(record["abstain_reason"], ("low_score", "out_of_scope"))
+            self.assertNotIn("abstain_retry", record)
+
+    def test_compound_no_call(self):                                  # (f)
+        part1 = [parent(f"A#p{p}#01", p, f"항목1 {p}") for p in range(10, 25)]
+        part2 = [parent(f"A#p{p}#01", p, f"항목2 {p}") for p in range(30, 45)]
+        index = FakeIndex(part1 + part2)
+        picks, owners = jb.round_robin_pick([[f"A#p{p}#01" for p in range(10, 25)],
+                                             [f"A#p{p}#01" for p in range(30, 45)]], jb.SEARCH_K, 2)
+        pos = {c["chunk_id"]: i for i, c in enumerate(index.chunks)}
+        result = fake_result(index, [(pos[pid], 0.03) for pid, _p, _ph in picks])
+        result["record"]["compound"] = {}
+        result["compound"] = {"part_ranked": [[(i, 0.03) for i in range(15)], [(15 + i, 0.03) for i in range(15)]],
+                              "min_pages_per_part": 1,
+                              "owners": {pid: sorted(q + 1 for q in owners[pid]) for pid, _p, _ph in picks}}
+        response, llm, record = self.run_answer(result, ["[NO_ANSWER]", "답"], question="가와 나는?")
+        self.assertEqual(len(llm.calls), 1)
+        self.assertTrue(response["abstained"])
+        self.assertNotIn("abstain_retry", record)
+
+    def test_budget_no_call(self):                                    # (g)
+        with patch.object(jb, "RETRY_MIN_LEFT_S", jb.QUESTION_BUDGET_S + 1):
+            response, llm, record = self.run_answer(self.result(), ["[NO_ANSWER]", "답"])
+        self.assertEqual(len(llm.calls), 1)
+        self.assertTrue(response["abstained"])
+        self.assertEqual(record["abstain_retry"]["skipped"], "budget")
+        self.assertFalse(record["abstain_retry"]["ran"])
+
+    def test_off_unchanged(self):                                     # (h)
+        response, llm, record = self.run_answer(self.result(), ["[NO_ANSWER]", "답"], config=None)
+        self.assertEqual(len(llm.calls), 1)
+        self.assertTrue(response["abstained"])
+        self.assertNotIn("abstain_retry", record)
+        self.assertNotIn("abstain_retry", record["assist"])
+        self.assertEqual((response["usage"]["input_tokens"], response["usage"]["output_tokens"]), (100, 20))
+
+
+class QuerySynonymsTest(unittest.TestCase):
+    """DEFAULTS["query_synonyms"] (BM25 query of the main search) and the brochure photo route words."""
+
+    P15 = "DCP-T530DW 잉크병을 한 번 뜯은 뒤에는 얼마 안에 다 써야 하나요?"
+    PLAIN = "DCP-T530DW 잉크병 보관 온도는 얼마인가요?"
+    BRO04 = ("제품 사진 위에 Wireless 표시가 있고, 아래 특징 목록에는 팩스와 1.8인치 컬러 LCD가 함께 적힌 잉크젯 "
+             "모델은 무엇인가요? 같은 사진 위의 나머지 배지도 알려 주세요.")
+
+    def run_search(self, question, on=True):
+        """(record, [(query, bm25_query)]) of jb.run_search with a fake index and search_question."""
+        import numpy as np
+
+        searched = []
+
+        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail,
+                            bm25_query=None):
+            searched.append((text, bm25_query))
+            ranked = [(0, 0.03)]
+            detail.update({"stages": {"bm25": ranked, "vector": ranked, "hybrid": ranked}, "timings": {},
+                           "components": {}})
+            return ranked
+
+        with patch.dict(jb.DEFAULTS, {"rewrite": None, "rerank": None, "query_synonyms": on}), \
+                patch.object(jb, "current_index", return_value=RewriteTest.search_index(self)), \
+                patch.object(jb, "embed_question", return_value=(np.array([1.0]), 0.01, None)), \
+                patch("pipelines.jb.retrieve.search_question", search_question):
+            result = jb.run_search(question)
+        return result["record"], searched
+
+    def test_bm25_query_gets_synonym(self):                           # (a)
+        record, searched = self.run_search(self.P15)
+        text, bm25 = searched[0]
+        self.assertIn("개봉", bm25)
+        self.assertTrue(bm25.startswith(self.P15))
+        self.assertEqual(text, self.P15)                  # Vector / rerank / [질문] keep the original question
+        self.assertEqual(record["question"], self.P15)
+        self.assertEqual(record["query_synonyms"], {"added": ["개봉"]})
+
+    def test_other_synonyms_and_inch(self):
+        query, log = jb.bm25_query("뒤쪽 커버를 열기 전에 얼마나 기다려야 하나요?")
+        self.assertTrue(query.endswith("두십시오 식을 때까지"))
+        query, log = jb.bm25_query("무선 연결이 끊긴 상황을 복구하려면?")
+        self.assertEqual(log["added"], ["끊어집니다 복구"])
+        query, log = jb.bm25_query("1.8인치 LCD에 뒤집어 인쇄가 되나요?")
+        self.assertIn('1.8" LCD', query)
+        self.assertTrue(query.endswith("양면 인쇄"))
+        self.assertEqual(log, {"added": ["양면 인쇄"], "replaced": ["인치"]})
+
+    def test_vector_query_unchanged(self):                            # (b)
+        from pipelines.jb import retrieve as rt
+
+        seen = {}
+
+        class Stage:
+            def __init__(self, name):
+                self.name = name
+
+            def search(self, query, mask, k, query_vector=None):
+                seen[self.name] = query
+                return [(0, 1.0)]
+
+        hybrid = rt.HybridRetriever(Stage("bm25"), Stage("vector"))
+        bm25 = jb.bm25_query(self.P15)[0]
+        rt.search_question(hybrid, self.P15, [{"applicable_models": []}], {}, None, 5, [1.0], "union", None,
+                           bm25_query=bm25)
+        self.assertEqual(seen["vector"], self.P15)
+        self.assertEqual(seen["bm25"], bm25)
+        rt.search_question(hybrid, self.P15, [{"applicable_models": []}], {}, None, 5, [1.0], "union", None)
+        self.assertEqual(seen["bm25"], self.P15)          # no bm25_query: same text as before
+
+    def test_no_synonym_unchanged(self):                              # (c)
+        record, searched = self.run_search(self.PLAIN)
+        self.assertEqual(searched[0], (self.PLAIN, self.PLAIN))
+        self.assertEqual(record["query_synonyms"], {"added": []})
+
+    def test_off_unchanged(self):                                     # (f)
+        record, searched = self.run_search(self.P15, on=False)
+        self.assertEqual(searched[0], (self.P15, self.P15))
+        self.assertNotIn("query_synonyms", record)
+
+    def test_brochure_photo_route(self):                              # (d)
+        self.assertIn("brochure", jb.route_names(self.BRO04, {"routes": ["qsg", "brochure"]}))
+        self.assertEqual(jb.page_refs(self.BRO04), [])    # photo words alone are not a page reference
+
+    def test_icon_not_brochure(self):                                 # (e)
+        question = "HL-L2464DW 제어판의 아이콘이 깜박이면 무엇을 확인해야 하나요?"
+        self.assertNotIn("brochure", jb.route_names(question, {"routes": ["qsg", "brochure"]}))
+
+    def test_route_query_keeps_photo_words(self):
+        import types
+
+        queries = []
+
+        class Bm25:
+            def search(self, query, mask, k):
+                queries.append(query)
+                return []
+
+        chunks = [{"chunk_id": "BRO-INKJET-T830#p4", "document_id": "BRO-INKJET-T830",
+                   "applicable_models": ["MFC-T930DW"]}]
+        index = types.SimpleNamespace(chunks=chunks, parents={}, bm25=Bm25(), vector=None)
+        jb.route_search("잉크젯 브로슈어 " + self.BRO04, index, [], None, {"routes": ["brochure"]})
+        self.assertNotIn("브로슈어", queries[0])
+        self.assertIn("사진 위", queries[0])
+        self.assertIn("배지", queries[0])
+        self.assertIn("특징 목록", queries[0])
 
 
 if __name__ == "__main__":

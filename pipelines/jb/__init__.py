@@ -71,6 +71,9 @@ MANUAL_LABELS = {
 MODEL = re.compile(r"\b(?:DCP|MFC|HL)-[A-Z0-9]+\b", re.ASCII | re.I)
 MODEL_GROUP = re.compile(r"((?:DCP|MFC|HL)-[A-Z0-9]+(?:/\s*(?:DCP|MFC|HL)-[A-Z0-9]+)*)")
 QUIET_MODE = re.compile(r"인쇄\s*소음|(?:정숙|저소음)\s*모드|quiet\s*mode", re.I)
+# Quiet-mode questions that are NOT "how do I turn it on" (11/26, D4-19: "저소음 모드는 이미 꺼 둔 상태입니다"
+# got the extracted turn-on route): the mode is said to be off / turned off. These go to the LLM.
+QUIET_MODE_OFF = re.compile(r"(?:정숙|저소음)\s*모드[^.?!]{0,12}?(?:꺼|끈|끄|해제|off)|이미\s*(?:꺼|끈)", re.I)
 
 # ---------------------------------------------------------------- configuration (stage-3 defaults, fixed in Step 7)
 # The one place that fixes the stage-3 search configuration. Evidence: artifacts/stage3_summary.md.
@@ -110,7 +113,9 @@ QUIET_MODE = re.compile(r"인쇄\s*소음|(?:정숙|저소음)\s*모드|quiet\s*
 RETRIEVERS = ("vector", "hybrid")
 DEFAULTS = {
     "retriever": "hybrid",        # OpenAI: B 1:1 MRR 0.644 vs A 0.598 on the extended set (gap > 0.02 -> B)
-    "chunking": "Dp_qsg",      # D′ manual chunks + QSG step chunks; QSG supplement remains off per Q7.
+    # D′ manual chunks + QSG step chunks + brochure chunks (Dp_qsg_bro, 11/27 after Day-4 FINALIZED; Day-5 adds
+    # the brochures). Previous: "Dp_qsg" (backup index data/.indexes/jb_backup_20261127).
+    "chunking": "Dp_qsg_bro",
     "embedder": "openai",
     "hybrid": {"k_rrf": 60, "candidates": 50, "weights": [1, 1], "multi_model": "union"},
     # LLM re-ranking, search C′ (stage-4 Step 6, pipelines/jb/rerank.py). None = off (Hybrid order, search B).
@@ -129,7 +134,9 @@ DEFAULTS = {
     # the same top_n parents with the local cross-encoder of stage 3 (rerank.local_rerank, full small-chunk
     # text, 0 LLM tokens; the model loads on the first question). Stage 3 (Gemini embeddings, extended set):
     # C n20 [text] MRR 0.741 vs Hybrid 0.755, rerank 750 ms median on cuda. Not measured on the current
-    # index. Taken back out the same evening (user decision): default off, the bge option stays available.
+    # index. Taken out and turned back on the same evening (user decision). Set None to turn it off.
+    # Off again 11/26 late (user decision). bge option: {"model": "BAAI/bge-reranker-v2-m3", "top_n": 20,
+    # "input": "child"}.
     "rerank": None,
     # threshold: extended + dev sets, 0 false rejections. text_rule (stage-4 Step 2): an LLM answer made only
     # of refusal sentences ("확인되지 않습니다" ..., is_refusal) -> abstained=true. True keeps the behaviour of
@@ -138,7 +145,13 @@ DEFAULTS = {
     # alternative_rule (EXP-039, default off): a refusal first sentence followed by an alternative that starts
     # with "다만/대신/대안으로/참고로" and introduces another feature or method also counts as a refusal
     # (is_refusal / ALTERNATIVE_START). Read at answer time.
-    "abstain": {"signal": "rrf_top1", "threshold": 0.0261, "text_rule": True, "alternative_rule": False},
+    # lead_refusal (stage-5 WP2, default off; EXP-087): after the follow-up search, an answer whose first
+    # sentence is a refusal and whose other sentences carry no question term / number left out of the refusal
+    # (lead_refusal(); model codes do not count) is an abstention. True = always; {"rerank_max": x} = only
+    # when the bge top score (record["rerank"]["top_score"]) is below x (no score -> not applied).
+    # Comparison: artifacts/stage5_abstain.md.
+    "abstain": {"signal": "rrf_top1", "threshold": 0.0261, "text_rule": True, "alternative_rule": False,
+                "lead_refusal": False},
     # Step 3 (page-continuation safety net, answer side): when one of the top LLM_EVIDENCE_K parents is a
     # continuation that starts at the top of a page, the previous parent of the same block goes to the LLM
     # right before it (at most max_added per question). See attach_neighbors().
@@ -157,7 +170,9 @@ DEFAULTS = {
     # decision, not measured yet; check D4-16 / D4-19 and EXP-039~043 on the next run).
     # "v6" = the v5 rules in one compact prompt (generate.ANSWER_PROMPT_V6, ~600 instead of ~920 tokens with
     # the cite rule). Default since 11/26 (token budget ~2,000 per question; user decision, not measured yet).
-    "prompt_version": "v6",
+    # "v8" = v6 + rule 10 (value with its standard / condition) + rule 11 (off-target model). Default since
+    # 11/27 (user decision with evidence_page / doc_hint / sibling_parents / table_labels, not measured yet).
+    "prompt_version": "v8",
     # Parents sent to the LLM (D1 review: D1-06 / D1-07 / D1-30). The LLM gets the top k DISTINCT PARENTS
     # in rank order; the response evidence stays the top EVIDENCE_K distinct pages. Before, the LLM got the
     # page-deduplicated 5, so a second parent on an already listed page was dropped (D1-06: the 470 W row
@@ -175,14 +190,98 @@ DEFAULTS = {
     # Default 2 since 11/26 (user decision, not measured yet).
     # k 4 since 11/26 (rerank off: the answer page sat 4th in D4-08 / D4-20 runs); "max" caps per_ask (6 with
     # evidence clipped to ~400 tokens keeps a 3-ask question near 2,600 tokens). Token budget ~2,000.
-    "llm_evidence": {"k": 4, "per_ask": 2, "max": 6},
+    # "per_model" (11/26, D4-09: bge put three laser p.283 parents first, so the inkjet DCP-T730DW part got one
+    # parent and was answered "확인되지 않습니다"): with 2+ question models, each model first gets its best
+    # per_model parents (parent applicable_models), then the slots left follow the rank order. k is unchanged.
+    # "ask_slots" (11/26, D4-05): a one-model question with 2+ asks is cut into ask segments (ask_segments);
+    # each segment's BM25 top parent that is already among the candidates gets a slot (the ranking's top-1
+    # always stays). On D4 the answer page of the second ask (p.224 "마지막 5개") came 1st this way while it
+    # sat 13th in the whole-question ranking. Since 11/26 late: each ask takes its first parent among its BM25
+    # top ASK_DEPTH that is NOT sent yet (D4-02: p.234 "네 번 ... 두 번 권장" behind already-sent p.174 / p.235),
+    # and the picks are ADDED after the first k (nothing sent moves; at most MAX_EXTRA_SLOTS extra parents per
+    # question together with the router). Putting them inside k pushed D4-04's answer page p.176 out.
+    # BM25 only (no API call). False = off.
+    "llm_evidence": {"k": 4, "per_ask": 2, "max": 6, "per_model": 2, "ask_slots": True},
+    # Question intent (stage-5 WP4, artifacts/stage5_intent.md): None = off. {"hint": bool, "items": bool,
+    # "rerank": bool}: question_intent() (rules, no LLM call) -> "hint" adds an intent line to the answer user
+    # message (principle / procedure / trouble), "items" adds ITEMS_NOTE for 2+ asks, "rerank" appends
+    # " 사양 방식 유형" to the re-ranker query of a principle question.
+    "intent": None,
     # Evidence clip (11/26, token budget): a parent longer than "tokens" (o200k) is sent as its first "head"
     # tokens (section start, table header) + " … " + a window around the small chunk the search matched
     # (starting "before" tokens above it). Parents within the limit are sent whole. None = whole parent (up to
     # EVIDENCE_TOKEN_CAP). Read at answer time; logged as generation.evidence_clipped.
     # 400 since 11/26: offline on the 11/26 20:40 D4 run (top 4 parents, no API), 300 dropped answer facts in
     # 3 of 30 questions (D4-06 / 09 / 26), 350 in 2, 400 in none; evidence 1,217 -> 1,135 tokens per question.
-    "evidence_clip": {"tokens": 400, "head": 60, "before": 40},
+    # Off since 11/26 21:43 run (bge rerank): 400 cut the answer sentence of D4-07 (QSG s8 "재시작"), D4-20
+    # (p.628 "WPA2-PSK") and D4-21 (p.284 "네 자리") for about 80 tokens saved per question. Option kept:
+    # {"tokens": 400, "head": 60, "before": 40}.
+    "evidence_clip": None,
+    # Shared tail (11/26, D4-07): a page whose procedure is split into model-group parents (#01 HL-L2464DW ...,
+    # #02 MFC-L2885DW ...) keeps the note after the steps ("WLAN 보고서가 인쇄되지 않으면 ... 1분 정도 기다렸다가")
+    # only in the last group's parent, so the other groups never see it. When an earlier group's parent ends
+    # with a sentence the last parent also has, the text after it in the last parent (no model codes, not a
+    # step) is appended to that parent in the answer prompt (shared_tails). 2 parents of the current index:
+    # laser p.299 (WLAN report), inkjet p.416 (sleep mode). Answer side only; no rebuild. False = off.
+    "shared_tail": True,
+    # Stage-5 WP3 (type C, default off). sibling_parents: a 2+-model question whose LLM parent is one model
+    # group of a page (portal-18 p.55 #01 DCP-T530DW...) also gets the same-page, same-title parent of
+    # another question model (#02 MFC-T930DW) - {"max_added": 2}; None = off (sibling_parents()).
+    # table_labels: table cells with 2+ condition labels ("(스캐너 유리에서) 최대 ... (ADF에서) 3 최대 ...",
+    # EXP-022) are rewritten "... / ADF에서(각주 3): 최대 ..." in the answer prompt (label_table_cells()).
+    # Comparison: artifacts/stage5_paths.md.
+    # On since 11/27 (user decision, stage-5 recommendation; not measured on the brochure index).
+    "sibling_parents": {"max_added": 2},
+    "table_labels": True,
+    # Reasoning effort of the answer call (11/26): "medium" since the D4 runs of 23:26 / 23:34 - same evidence,
+    # the "low" answer dropped "네 번 ... 두 번 권장" (D4-02) and "길게" (D4-22) in one of the two runs. The other
+    # calls (rerank, rewrite, judge) keep generate.REASONING_EFFORT ("low"). Reasoning tokens count as output
+    # tokens in usage. Read at call time.
+    # 11/26 late (P95): medium only for 2+ asks (count_asks); medium raised the multi-ask answers' output to
+    # 550-830 tokens and their time to 4.9-6.5 s, while one-ask answers do not need it. A plain string applies
+    # to every question.
+    "answer_effort": {"multi": "medium", "single": "low"},
+    # Soft router (11/26): a question that names a source or asks for a menu path also gets a search limited to
+    # that route's chunks (BM25 + Vector with the question vector already computed; no API call), and the top
+    # "per_route" parents of each route get LLM evidence slots (the whole-question top-1 always stays, k
+    # unchanged). The whole-question search is not replaced, so a wrong route costs at most one slot.
+    # Since 11/26 late: the route words are removed from the route query (they match every chunk of the
+    # document: D4-07's QSG s7 went from 8th to 2nd) and a routed parent already sent is skipped for the next
+    # one; routed parents are ADDED after the first k (see MAX_EXTRA_SLOTS).
+    #   qsg       QSG_ROUTE words (new_normal's QSG_KEYWORDS: 10/10 QSG questions, 0 false routes) -> QSG-*
+    #   brochure  "브로슈어 / 브로셔 / 카탈로그 / 제품 소개서" -> BRO-* (needs the Dp_qsg_bro index)
+    #   menu      MENU_ROUTE words ("메뉴 경로", "어느 메뉴" ...) -> sections under ROUTE_MENU_SECTIONS
+    # D4: QSG s7 (D4-07) was outside the whole-question candidates. "menu" is not on by default: offline on the
+    # 11/26 22:30 D4 run it pushed D4-04's answer page p.176 out for a settings-table page and fetched p.603,
+    # not D4-06's p.549. QSG on D4 (BM25 side): D4-07 and D4-08 routed, no LLM parent pushed out.
+    # Read at answer time; logged as record["router"] (routed parents in record["assist"]["router"]). None = off.
+    "router": {"routes": ["qsg", "brochure"], "per_route": 1},
+    # Page route (2026-11-27): a brochure question that names a page ("잉크젯 브로슈어 4쪽", "6쪽 표"; page_refs)
+    # gets that page's parent as LLM evidence (page_slots): a one-parent page (promo page, BRO-INKJET-T830#p4)
+    # as is, a spec page (one parent per category) its BM25 / Vector top parent among that page's chunks. Added
+    # after the first k BEFORE the router's parents, within "max_added" and MAX_EXTRA_SLOTS; nothing in the
+    # first k moves. Such a question does not abstain on low_score when a page parent is sent (the answer LLM
+    # can still say [NO_ANSWER]). Cases: JB-BRO-02 (abstained low_score), JB-BRO-04 (BM25 1st -> 17th in the
+    # final ranking), JB-BRO-07 (p.6 duplex row 5th). Questions without a page reference are unchanged.
+    # Read at answer time; logged as record["page_route"]. None = off.
+    "page_route": {"max_added": 2},
+    # Follow-up search (11/26, D4-06): when the answer says a part is "확인되지 않습니다" and names a key term in
+    # bold that the question does not have ("**기지국 ID**"), BM25 is run once more with those terms + the
+    # missing sentences (question models), the top "add" parents not yet sent are added and the answer LLM is
+    # called once more. The second answer is kept only when it has fewer missing sentences and does not abstain;
+    # both calls are billed. On the 11/26 22:50 D4 run only D4-06 qualifies; its follow-up top-1 is p549#02
+    # ("[초기 설정] > [스테이션 ID]"). Skipped with less than RETRY_MIN_LEFT_S left. None = off.
+    "followup": {"add": 2},
+    # Abstain retry (2026-11-27): when the first answer call ends in [NO_ANSWER] (generated["abstained"]), the
+    # answer LLM is called once more over the next parents of the search ranking: the parents of the top
+    # "depth" ranked chunks, in rank order, that were not in the first call's evidence, at most "next" of them
+    # (spec_main_row and build_messages' rules apply as for the first call; same prompt, same effort). The second
+    # answer is used (with its evidence) only when it is not empty and not [NO_ANSWER]; both calls are billed.
+    # Not for compound questions or score / scope abstentions (no LLM call); skipped with less than
+    # RETRY_MIN_LEFT_S left or no new parent. Cases on 2026-11-27: R2-P16 (answer parent 14th in the search
+    # ranking) and JB-BRO-04 (17th), both llm_no_answer. Log: record["abstain_retry"],
+    # record["assist"]["abstain_retry"]. None = off.
+    "abstain_retry": {"next": 4, "depth": 20},
     # Response evidence order (stage-4 Step 3, D1-07 / D1-30: the answer parent was 7th-8th of the LLM's 8,
     # outside the 5 scored pages). "retrieval" = top EVIDENCE_K distinct pages in rank order (unchanged).
     # "cited_first" = the LLM evidence is numbered [1]..[N], the model ends with "근거: [2][7]" (removed from
@@ -228,7 +327,9 @@ DEFAULTS = {
     # (default off): when the cited parent spans 2+ PDF pages, the page of its small chunk that shares the most
     # answer numbers (with unit, then bare) and key words with the answer text (answer_page); no overlap ->
     # "start". Page dedup and the EVIDENCE_K cap unchanged. Read at answer time; logged as evidence_page.
-    "evidence_page": "start",
+    # "answer_match" since 11/27 (user decision; R2-P08 cited p.18 of a p.18-19 parent, gold p.19; R2-E13 p.622
+    # of p.622-624, gold p.623). Not measured yet.
+    "evidence_page": "answer_match",
     # Compound questions (compound Step 3, artifacts/compound_retrieval.md). None = off. With
     # {"min_parents_per_part": 2, "min_pages_per_part": 1} and DEFAULTS["rewrite"] {"mode": "decompose"}, a
     # question the decompose call split into 2+ parts is searched once per part (part query for BM25 and
@@ -248,7 +349,35 @@ DEFAULTS = {
     # in the ranking move (the model filter is unchanged); the abstain signal stays the score before the bonus.
     # Applied after the rewrite and before the LLM re-ranking; skipped on the BM25 fallback, the vector
     # retriever (no RRF scores) and compound searches. Read at call time; logged as record["doc_hint"].
-    "doc_hint": None,
+    # On since 11/27 (user decision; brochure questions whose BRO candidates rank below manual pages, BRO-36).
+    # Watch BRO-44~46 (manual + brochure questions). Not measured yet.
+    "doc_hint": {"brochure": True},
+    # Out-of-scope note (11/27, JB-BRO-25): a question naming target models and also catalog out-of-scope
+    # models (result["others"]) that the LLM answers gets OUT_OF_SCOPE_NOTE appended, after the answer's
+    # sentences naming only out-of-scope models are removed (JB-BRO-25: "MFC-T935DW의 한도는 브로슈어에서
+    # 확인되지 않습니다" made the grading waver). Questions naming only out-of-scope models keep the
+    # out_of_scope abstention. Evidence / cited / usage unchanged. False = off. Log: record["out_of_scope_note"].
+    "out_of_scope_note": True,
+    # Brochure feature-list note (11/27): a support question ("할 수 있나요", "지원되나요" ..., SUPPORT_ASK) whose
+    # evidence holds a brochure spec-table parent with a "기능" / "Scan To 기능" row for a question model gets
+    # BROCHURE_LIST_NOTE at the end of the user message (after QSG_TROUBLE_NOTE). The system prompt (v6) is
+    # unchanged. Cases: BRO-38 (p.6 "기능: 인쇄, 스캔, 복사" was the 3rd evidence block, answer [NO_ANSWER]),
+    # BRO-37 (the Scan To chunk ranked 1st, answer held back). False = off. Log: generation.brochure_list_note.
+    "brochure_list_note": True,
+    # Spec main row (11/27): when the LLM evidence holds a brochure spec-table parent ("BRO-…#p<N>#<분류>") of a
+    # question model, the same page's "BRO-…#p<N>#main" parent ("주요 사양": the "기능: 인쇄, 스캔, 복사" row,
+    # about 50 tokens) is appended at the END of the evidence if it covers a question model and is not sent yet
+    # (one per page, at most SPEC_MAIN_MAX = 2, outside MAX_EXTRA_SLOTS; nothing earlier moves). It runs before
+    # build_messages(), so the added row can turn brochure_list_note on. Case: 2026-11-27 BRO-38 (the 기능 row was
+    # outside the ranked parents -> [NO_ANSWER], and brochure_list_note was not added either).
+    # False = off. Log: record["spec_main_row"] {"added"}, record["assist"]["spec_main_row"] {"added", "cited"}.
+    "spec_main_row": True,
+    # Query synonyms (11/27): the main search's BM25 query (hybrid BM25 stage, and the BM25 fallback) gets the
+    # manual words of QUERY_SYNONYMS and of ASK_SYNONYMS appended ("<n>인치" -> '<n>"' replaced) - bm25_query().
+    # The Vector query (embedding input), the rerank query and the [질문] of the answer prompt keep the original
+    # question. Cases: R2-P15 ("뜯은" -> 설명서 "개봉"), R2-P16 ("기다려" -> "식을 때까지 두십시오"), R2-E07
+    # ("끊긴" -> "끊어집니다 ... 복구"). False = off. Log: record["query_synonyms"] {"added": [...]}.
+    "query_synonyms": True,
 }
 DOC_HINT_KEYS = ("brochure",)
 DOC_HINT_WORDS = {
@@ -839,6 +968,7 @@ def run_search(question, request_id=None):
         pool.shutdown(wait=False)
     embed_info = {}
     vector, seconds, error = embed_question(index, question, embed_info)
+    result["query_vector"] = vector                      # in memory only (router); never logged
     record["timings_ms"]["embed_query"] = round(seconds * 1000, 3)
     if "cache_hit" in embed_info:
         record["embedding"]["cache_hit"] = embed_info["cache_hit"]
@@ -865,7 +995,7 @@ def run_search(question, request_id=None):
     elif vector is not None:
         record["embedding"]["ok"] = True
         ranked = rt.search_question(index.hybrid, question, chunks, parents, targets, SEARCH_K, vector,
-                                    index.multi_model, detail)
+                                    index.multi_model, detail, bm25_query=main_bm25_query(question, record))
         rt.add_hybrid_detail(record, detail, chunks, keep=SEARCH_K)
         vector_hits = detail.get("stages", {}).get("vector") or []
         result["signal"] = {"vector_top1": vector_hits[0][1] if vector_hits else 0.0,
@@ -873,7 +1003,8 @@ def run_search(question, request_id=None):
     else:
         record["embedding"].update({"ok": False, "error": error, "fallback": EMBED_FALLBACK})
         result["fallback"] = EMBED_FALLBACK
-        ranked, seconds = rt.timed(index.bm25.search, question, rt.model_mask(chunks, targets), SEARCH_K)
+        ranked, seconds = rt.timed(index.bm25.search, main_bm25_query(question, record),
+                                   rt.model_mask(chunks, targets), SEARCH_K)
         rt.add_stage(record, "bm25", ranked, chunks, seconds)
         result["signal"] = {"bm25_top1": ranked[0][1] if ranked else 0.0}
     if vector is not None and (result.get("rewrite") or {}).get("queries"):
@@ -1325,6 +1456,7 @@ def llm_rerank(index, question, targets, ranked, config, record):
         candidates.append({"document_id": parent["document_id"], "pdf_page": page,
                            "section": section_label(parent), "text": rr.head(body), "full": body,
                            "models": ", ".join(parent.get("applicable_models") or [])})
+    question = intent_rerank_query(question)            # DEFAULTS["intent"]["rerank"] (WP4), off: unchanged
     if config.get("model") in rr.LOCAL_MODELS:          # local cross-encoder (bge), 0 tokens
         info = rr.local_rerank(question, candidates, config["model"])
     else:
@@ -1333,6 +1465,7 @@ def llm_rerank(index, question, targets, ranked, config, record):
     record["rerank"] = {"model": config.get("model"), "top_n": top_n, "input": mode, "text_source": text_source,
                         "candidates": len(candidates), "ok": info["ok"], "listed": info["listed"],
                         "dropped": info["dropped"], "seconds": info["seconds"], "tokens": info["tokens"],
+                        "top_score": max(info.get("scores") or [None], key=lambda s: -1e9 if s is None else s),
                         "error": info["error"], "parents_before": pids,
                         "parents_after": [pids[p] for p in info["order"]] if info["ok"] else pids}
     record["timings_ms"]["rerank"] = round(info["seconds"] * 1000, 3)
@@ -1451,6 +1584,663 @@ def ask_llm_k(question, n_models=0, config=None):
         return LLM_EVIDENCE_K, asks
     cap = int((config or {}).get("max") or MAX_COMPOUND_LLM_K)
     return max(LLM_EVIDENCE_K, min(cap, asks * int(per_ask))), asks
+
+
+# Question intent (stage-5 WP4, DEFAULTS["intent"]): rule-based, no LLM call. Order: trouble > principle >
+# procedure > spec. "principle" = how the product works / which method or type ("인쇄 방법은 무엇", "방식",
+# "원리"); "procedure" = steps ("하는 방법", "하려면", "어떻게"). A "방법" right after a verb ending
+# ("하는 방법", "넣는 방법") is a procedure; after a bare noun ("인쇄 방법은 무엇") it is a principle (DEV-02).
+INTENT_TROUBLE = re.compile(r"안\s*(?:돼|되(?:요|고|는데|네|어|서|면)|나와|나요|켜|들어)|"
+                            r"않(?:아요|아서|습니다|는데|고|네)|오류|에러|문제|걸림|걸렸|실패|"
+                            r"해결|원인|고장|막혔|번져|흐려|줄무늬|깨져")
+# A setting / step choice ("암호화 방식은 무엇을 고르면", "누르는 방식으로", "사용하려는데 ... 방법") is not a principle.
+INTENT_PRINCIPLE = re.compile(r"(?:어떤|무슨)\s*방식의|원리|(?<![는을를])\s(?:인쇄|스캔|복사|급지)\s*(?:방식|방법)(?:은|이)\s*"
+                              r"(?:무엇|뭐|어떻게\s*되)")
+INTENT_SETUP = re.compile(r"려(?:는데|면|고)|하면서|고르|선택|누르는")
+INTENT_PROCEDURE = re.compile(r"(?:는|하는|ㄴ|을|를)\s*방법|방법|어떻게|절차|순서|하려면|려면|설정하|등록하|"
+                              r"바꾸|변경하|누르|넣|교체|청소|연결하")
+INTENT_VERB_METHOD = re.compile(r"[가-힣]*(?:는|할|하는|려는)\s+방법")
+INTENT_TYPES = ("spec", "procedure", "principle", "trouble")
+INTENT_NOTES = {
+    "principle": "[질문 유형] 이 질문은 조작 절차가 아니라 제품의 방식·유형(예: 사양표의 '인쇄 방법' 행)을 묻습니다. "
+                 "근거의 사양 값으로 답하고, 근거에 그 값이 있으면 조작 절차는 쓰지 마세요.",
+    "procedure": "[질문 유형] 이 질문은 조작 절차를 묻습니다. 근거의 단계를 순서대로 답하세요.",
+    "trouble": "[질문 유형] 이 질문은 문제 해결을 묻습니다. 근거의 원인과 조치를 빠짐없이 답하세요.",
+    "spec": None,
+}
+ITEMS_NOTE = ("[답 형식] 질문이 묻는 항목(모델별 값, 값과 그 조건, 제한·주의, 결과)마다 하나씩 빠짐없이 답하세요. "
+              "근거에 있는 제한(예: 쓸 수 없는 코드)이나 결과(예: 삭제되는 작업)가 질문과 관련되면 함께 쓰세요. "
+              "근거에서 찾지 못한 항목만 '설명서에서 확인되지 않습니다'라고 쓰세요.")
+
+
+def question_intent(question):
+    """'trouble' | 'principle' | 'procedure' | 'spec' for one question (rules above)."""
+    text = question or ""
+    if INTENT_TROUBLE.search(text):
+        return "trouble"
+    if INTENT_PRINCIPLE.search(text) and not (INTENT_VERB_METHOD.search(text) or INTENT_SETUP.search(text)):
+        return "principle"
+    if INTENT_PROCEDURE.search(text):
+        return "procedure"
+    return "spec"
+
+
+def intent_config():
+    return DEFAULTS.get("intent") or {}
+
+
+def intent_rerank_query(question):
+    """Re-ranker query: a principle question gets ' 사양 방식 유형' appended when DEFAULTS["intent"]["rerank"]
+    (the spec row then outranks a same-word procedure page, DEV-02). Otherwise the question itself."""
+    if intent_config().get("rerank") and question_intent(question) == "principle":
+        return f"{question} 사양 방식 유형"
+    return question
+
+
+def intent_notes(question, n_models=0):
+    """Lines added to the answer user message (DEFAULTS["intent"]): "hint" -> the intent line (not for spec),
+    "items" -> ITEMS_NOTE when the question has 2+ asks (count_asks, models included). [] when off."""
+    config = intent_config()
+    notes = []
+    if config.get("hint"):
+        note = INTENT_NOTES.get(question_intent(question))
+        if note:
+            notes.append(note)
+    if config.get("items") and count_asks(question, n_models) >= 2:
+        notes.append(ITEMS_NOTE)
+    return notes
+
+
+QSG_ROUTE = re.compile(
+    r"빠른\s*설정\s*가이드|퀵\s*가이드|처음\s*(?:설치|설정)|초기\s*(?:설치|설정|잉크|청소|사용\s*언어)|"
+    r"설치\s*(?:할|하는|시|중)|포장\s*재|보호\s*(?:테이프|필름)|잉크\s*탱크.{0,12}채우|인쇄\s*정렬|"
+    r"간편\s*설정|(?:화면|LCD|사용)\s*언어|수동\s*(?:으로\s*)?무선\s*설정")
+# BROCHURE_NAME: words naming the brochure (stripped from the route's search query, page_refs). BROCHURE_ROUTE:
+# the route trigger = the names + brochure photo wording (11/27, JB-BRO-04: "제품 사진 위에 Wireless 표시 ...
+# 특징 목록 ... 배지"). The photo words are NOT stripped: they match the promo page's "제품 사진 위 배지: …" line.
+# "아이콘" is not one (the manuals use it for control-panel icons).
+BROCHURE_NAME = re.compile(r"브로슈어|브로셔|카탈로그|제품\s*소개서")
+BROCHURE_PHOTO = r"사진\s*위|배지|특징\s*목록"
+BROCHURE_ROUTE = re.compile(rf"{BROCHURE_NAME.pattern}|{BROCHURE_PHOTO}")
+MENU_ROUTE = re.compile(r"메뉴\s*경로|어느\s*메뉴|어떤\s*메뉴|메뉴에서\s*(?:어떻게|설정|바꾸|변경)|설정\s*메뉴\s*표|"
+                        r"(?:터치스크린|제어판)에서\s*(?:설정|변경|바꾸)")
+ROUTE_MENU_SECTIONS = ("제어판에서 제품 설정 변경", "설정 및 기능 표")
+
+
+# QSG failure questions (11/26, D4-07): each quick setup guide has one troubleshooting box ("연결이 안
+# 됩니까? ... 라우터를 재시작 ... 제품과 컴퓨터를 재시작"). A QSG-route question that asks about a failure gets
+# that box as a route hit ("qsg_trouble"), and the answer prompt gets QSG_TROUBLE_NOTE when it is sent: the
+# answer LLM had it but followed only the step-8 sentence "설정에 실패한 경우 ... 재시작하고 반복합니다".
+QSG_FAIL = re.compile(r"실패|안\s*됩|안\s*되|연결이\s*안|연결되지\s*않")
+QSG_TROUBLE_TEXT = "연결이 안 됩니까"
+QSG_TROUBLE_NOTE = ("[참고] 빠른 설정 가이드의 '연결이 안 됩니까?' 안내도 설정·연결 실패 시 조치입니다. 질문이 실패 시 "
+                    "조치를 물으면 다른 근거의 조치와 함께 그 안내의 단계(재시작 순서 포함)를 빠짐없이 쓰세요.")
+
+
+QSG_NAMED = re.compile(r"빠른\s*설정\s*가이드|퀵\s*가이드")
+
+
+def qsg_trouble_question(question):
+    """The question names the quick setup guide itself and asks about a failure. Only naming counts: EXP-007
+    ("수동 무선 설정이 실패하면 ...", a QSG-route word but no guide name) expects the step-8 sentence alone."""
+    return bool(QSG_NAMED.search(question or "") and QSG_FAIL.search(question or ""))
+
+
+def is_qsg_trouble(parent):
+    return (str(parent.get("document_id") or "").startswith("QSG-")
+            and QSG_TROUBLE_TEXT in re.sub(r"\s+", " ", parent.get("text") or ""))
+
+
+# Brochure feature-list note (DEFAULTS["brochure_list_note"]): the spec table's "기능" / "Scan To 기능" rows list
+# every item of the model, so an item missing from the list is a "not listed" answer, not [NO_ANSWER].
+SUPPORT_ASK = re.compile(r"할\s*수\s*있|가능한가|가능하|지원하|지원되|있나요|되나요|보낼\s*수|쓸\s*수")
+BROCHURE_SPEC_METHODS = ("brochure_spec_column", "brochure_spec_table")
+BROCHURE_SPEC_LABEL = "제품 브로슈어 사양표"     # brochure.SPEC_LABEL: section_path[0] of spec-table chunks
+# "| 기능 | ... |" (parent table row) or "기능: ..." (column chunk, " / " joined); "| 팩스 기능 |" does not match.
+BROCHURE_LIST_ROW = re.compile(r"(?:^|[|/—]\s*)(?:Scan To\s+)?기능\s*[:|]", re.M)
+BROCHURE_LIST_NOTE = ("[참고] 브로슈어 사양표의 '기능'·'Scan To 기능' 행은 그 모델의 해당 항목을 모두 나열한 목록입니다. "
+                      "질문한 기능이 질문 모델의 그 목록에 없으면 [NO_ANSWER] 대신 그 목록을 그대로 인용해 "
+                      "'브로슈어 사양표의 ○○ 목록에 없습니다'라고 답하세요. 목록에 있으면 그대로 답하세요.")
+
+
+def is_brochure_spec(parent):
+    """A brochure spec-table chunk. The index payload (compact_chunk) has no split_method, so a record without
+    one is told by its section_path ("제품 브로슈어 사양표", set only on spec-table chunks in brochure.py)."""
+    if not str(parent.get("document_id") or "").startswith("BRO-"):
+        return False
+    method = parent.get("split_method")
+    if method is not None:
+        return method in BROCHURE_SPEC_METHODS
+    return (parent.get("section_path") or [None])[0] == BROCHURE_SPEC_LABEL
+
+
+def is_brochure_list(parent, targets):
+    """A brochure spec-table chunk with a "기능" / "Scan To 기능" row whose models overlap the question models."""
+    return (is_brochure_spec(parent)
+            and bool(BROCHURE_LIST_ROW.search(parent.get("text") or ""))
+            and bool(set(targets or ()) & set(parent.get("applicable_models") or ())))
+
+
+def brochure_list_note(question, evidence, parents, targets):
+    """True when BROCHURE_LIST_NOTE goes with the answer prompt (DEFAULTS["brochure_list_note"])."""
+    if not DEFAULTS.get("brochure_list_note") or not targets or not SUPPORT_ASK.search(question or ""):
+        return False
+    return any(is_brochure_list(item.get("_record") or parents.get(item.get("parent_chunk_id"), {}), targets)
+               for item in evidence)
+
+
+MAX_EXTRA_SLOTS = 2      # routed + ask parents added on top of k (about 400 tokens each)
+ROUTE_DEPTH = 5          # route hits looked at (BM25, then Vector); per_route NEW parents are taken from them
+ROUTE_WORDS = {"qsg": QSG_ROUTE, "brochure": BROCHURE_ROUTE, "menu": MENU_ROUTE}
+# Words route_search() strips from the route's query (the document names; brochure photo words stay).
+ROUTE_STRIP = {"qsg": QSG_ROUTE, "brochure": BROCHURE_NAME, "menu": MENU_ROUTE}
+
+
+def route_names(question, config=None):
+    """Routes (in config order) whose words the question has (see DEFAULTS["router"])."""
+    config = DEFAULTS.get("router") if config is None else config
+    if not config:
+        return []
+    words = {"qsg": QSG_ROUTE, "brochure": BROCHURE_ROUTE, "menu": MENU_ROUTE}
+    return [name for name in config.get("routes") or () if name in words and words[name].search(question or "")]
+
+
+def route_triggers(question, config=None):
+    """{route: matched text} for the routes route_names() returns, e.g. {"qsg": "빠른 설정 가이드"} (log only)."""
+    out = {}
+    for name in route_names(question, config):
+        match = ROUTE_WORDS[name].search(question or "")
+        if match:
+            out[name] = match.group(0)
+    return out
+
+
+def route_indices(route_hits):
+    """{route: [chunk index, ...]} from route_search() hits (what route_slots() takes)."""
+    return {name: [hit[0] for hit in hits] for name, hits in (route_hits or {}).items()}
+
+
+def route_mask(name, chunks):
+    """Chunks of a route: document id prefix (qsg / brochure) or section path (menu)."""
+    if name == "qsg":
+        return [str(c.get("document_id") or c["chunk_id"]).startswith("QSG-") for c in chunks]
+    if name == "brochure":
+        return [str(c.get("document_id") or c["chunk_id"]).startswith("BRO-") for c in chunks]
+    if name == "menu":
+        def section(c):
+            path = c.get("section_path")
+            return " > ".join(path) if isinstance(path, (list, tuple)) else str(path or "")
+        return [any(s in section(c) for s in ROUTE_MENU_SECTIONS) for c in chunks]
+    return [False] * len(chunks)
+
+
+def route_search(question, index, targets, query_vector, config=None):
+    """{route: [(chunk index, by, rank), ...]} - BM25 and (with a question vector) Vector top hits inside each
+    route's chunks and the question models, best first, at most ROUTE_DEPTH x 2 per route. by: "bm25" /
+    "vector" ("text" for the qsg_trouble box), rank: 1-based place in that search. route_indices() gives the
+    chunk indexes route_slots() takes. No API call."""
+    from pipelines.jb import retrieve as rt
+
+    config = DEFAULTS.get("router") if config is None else config
+    names = route_names(question, config)
+    if not names:
+        return {}
+    chunks = index.chunks
+    models = rt.model_mask(chunks, targets)
+    per_route = int((config or {}).get("per_route", 1))
+    out = {}
+    for name in names:
+        mask = route_mask(name, chunks)
+        if models is not None:
+            mask = [a and b for a, b in zip(mask, models)]
+        if not any(mask):
+            out[name] = []
+            continue
+        # The route words name the document; as search words they match every chunk of it (D4-07: with
+        # "빠른 설정 가이드" in the query QSG s7 was 8th of the QSG chunks, without it 2nd).
+        query = ROUTE_STRIP[name].sub(" ", question)
+        hits, seen = [], set()
+        for rank, (i, _score) in enumerate(index.bm25.search(query, mask, ROUTE_DEPTH), 1):
+            hits.append((i, "bm25", rank))
+            seen.add(i)
+        if query_vector is not None and getattr(index, "vector", None) is not None:
+            for rank, (i, _score) in enumerate(
+                    index.vector.search(query, mask, ROUTE_DEPTH, query_vector=query_vector), 1):
+                if i not in seen:
+                    hits.append((i, "vector", rank))
+                    seen.add(i)
+        out[name] = hits
+        if name == "qsg" and qsg_trouble_question(question):
+            trouble = [i for i, ok in enumerate(mask) if ok and is_qsg_trouble(rt.parent_of(chunks[i], index.parents))]
+            if trouble:
+                out["qsg_trouble"] = [(trouble[0], "text", 1)]
+    return out
+
+
+def route_slots(candidates, route_hits, chunks, parents, k):
+    """(candidates with up to per_route routed parents per route put right after the first k, log info).
+    A routed parent already in the first k counts as covered and the route's next hit is tried; routed parents
+    missing from the candidates are added as evidence items. Nothing in the first k moves; the caller raises
+    k by info["extra"]."""
+    from pipelines.jb import retrieve as rt
+
+    if not route_hits or not candidates or not k:
+        return list(candidates), {}
+    items = list(candidates)
+    position = {item.get("parent_chunk_id"): pos for pos, item in enumerate(items)}
+    per_route = int((DEFAULTS.get("router") or {}).get("per_route", 1))
+    extra, added, covered = [], [], []
+    for name, hits in route_hits.items():
+        taken = 0
+        for i in hits:
+            if taken >= per_route:
+                break
+            pid = rt.parent_of(chunks[i], parents)["chunk_id"]
+            if pid in position and position[pid] < k:      # already sent: look for the next route parent
+                covered.append(pid)
+                continue
+            if pid not in position:
+                item, _ids = rt.to_evidence([(i, 0.0)], chunks, parents, 1, 1)
+                items.append({**item[0], "routed": name})
+                position[pid] = len(items) - 1
+                added.append(pid)
+            if position[pid] not in extra:
+                extra.append(position[pid])
+                taken += 1
+    # A routed parent goes right after the last sent parent of the same document (D4-07: QSG s7 next to the
+    # sent QSG s8, not 7th of 8 where the answer LLM did not use it), else after the first k.
+    order = list(range(min(k, len(items))))
+    for pos in extra:
+        if pos in order:                 # k past the end of the list: already there (no duplicate)
+            continue
+        doc = items[pos].get("document_id")
+        same = [n for n, i in enumerate(order) if items[i].get("document_id") == doc]
+        order.insert(same[-1] + 1 if same else len(order), pos)
+    order += [i for i in range(len(items)) if i not in set(order)]
+    return ([items[i] for i in order],
+            {"routes": list(route_hits), "parents": [items[p]["parent_chunk_id"] for p in extra],
+             "covered": covered, "added": added, "extra": len(extra)})
+
+
+def router_log(question):
+    """record["router"] before the route search: {"enabled": False} with the router off; routes + triggers when
+    no route matches; with routes, also qsg_trouble / hits / covered / added / error (filled in by _answer)."""
+    config = DEFAULTS.get("router")
+    if not config:
+        return {"enabled": False}
+    routes = route_names(question, config)
+    log = {"enabled": True, "routes": routes, "triggers": route_triggers(question, config)}
+    if routes:
+        log.update({"qsg_trouble": {"question": qsg_trouble_question(question), "note_added": False},
+                    "hits": {}, "covered": [], "added": [], "error": None})
+    return log
+
+
+def route_hits_log(route_hits, chunks, parents):
+    """{route: [{"chunk_id", "parent", "by", "rank"}]} from route_search() hits."""
+    from pipelines.jb import retrieve as rt
+
+    return {name: [{"chunk_id": chunks[i]["chunk_id"], "parent": rt.parent_of(chunks[i], parents)["chunk_id"],
+                    "by": by, "rank": rank} for i, by, rank in hits]
+            for name, hits in route_hits.items()}
+
+
+ASK_SEGMENT = re.compile(r"(?<=[?？])\s*")
+# Per ask segment, the first of its top ASK_DEPTH BM25 parents that is not sent yet gets a slot (D4-02: the 2nd
+# ask's top-2 p.174 / p.235 were already sent, the 3rd p.234 "네 번 ... 두 번 권장" was not).
+ASK_DEPTH = 3
+ASK_WORD = re.compile(r"어떻게|무엇|몇|어디|어느|언제|왜|인가요|나요|습니까|할까요|되나요")
+
+
+# Manual words for everyday ones in an ask segment's BM25 query (11/26 late, D4-02 without reranking: the
+# manual says "외부 TAD" and "벨울림"; with them p.234 "벨울림이 네 번 ... 두 번 권장" is the segment's top-1).
+# 11/27 (page route, JB-BRO-07 / brochure wording): "뒤집어 인쇄" -> "양면 인쇄"; "인치" right after a number is
+# REPLACED by '"' (ASK_INCH: "1.8인치" -> '1.8"', the brochure writes 1.8"), not appended. Search queries only:
+# the question the answer prompt gets is not changed.
+ASK_SYNONYMS = {"자동 응답기": "외부 TAD", "자동응답기": "외부 TAD", "벨 횟수": "벨울림", "벨소리 횟수": "벨울림",
+                "뒤집어 인쇄": "양면 인쇄", "뒤집어서 인쇄": "양면 인쇄", "인치": "\""}
+ASK_INCH = re.compile(r"(?<=\d)인치")
+ASK_REPLACED = ("인치",)          # ASK_SYNONYMS keys handled by a regex replacement, not appended
+
+
+def ask_synonyms(segment):
+    """Manual words / replacements ask_query() uses for a segment (log)."""
+    text = segment or ""
+    out = [v for k, v in ASK_SYNONYMS.items() if k not in ASK_REPLACED and k in text]
+    if ASK_INCH.search(text):
+        out.append(ASK_SYNONYMS["인치"])
+    return list(dict.fromkeys(out))
+
+
+def ask_query(segment):
+    """The segment ("<number>인치" -> '<number>"') plus the manual words of the ASK_SYNONYMS keys it has."""
+    text = ASK_INCH.sub(ASK_SYNONYMS["인치"], segment or "") if segment else segment
+    extra = [v for k, v in ASK_SYNONYMS.items() if k not in ASK_REPLACED and k in (segment or "")]
+    return text if not extra else f"{text} {' '.join(dict.fromkeys(extra))}"
+
+
+# Manual words for everyday ones in the MAIN search's BM25 query (DEFAULTS["query_synonyms"], 11/27): the key
+# found in the question -> the value appended. R2-P15 "뜯은" (설명서: "개봉한 후"), R2-E07 "끊긴" (설명서: "연결이
+# 끊어집니다 ... 복구"), R2-P16 "기다려" (설명서: "제품이 식을 때까지 두십시오").
+QUERY_SYNONYMS = {"뜯은": "개봉", "뜯고": "개봉", "뜯으면": "개봉", "개봉한": "개봉",
+                  "끊긴": "끊어집니다 복구", "끊겼": "끊어집니다 복구", "끊어진": "끊어집니다 복구",
+                  "기다려": "두십시오 식을 때까지", "기다리": "두십시오 식을 때까지"}
+
+
+def bm25_query(question):
+    """(BM25 query, log) of the main search: the question with "<number>인치" -> '<number>"' and the values of
+    the ASK_SYNONYMS (appended ones) and QUERY_SYNONYMS keys it has appended. log: {"added": [...]} plus
+    "replaced": ["인치"] when the inch replacement happened. Without any, the question as is."""
+    text = question or ""
+    query = ASK_INCH.sub(ASK_SYNONYMS["인치"], text)
+    added = [v for k, v in ASK_SYNONYMS.items() if k not in ASK_REPLACED and k in text]
+    added += [v for k, v in QUERY_SYNONYMS.items() if k in text]
+    added = list(dict.fromkeys(added))
+    log = {"added": added}
+    if query != text:
+        log["replaced"] = ["인치"]
+    return (f"{query} {' '.join(added)}" if added else query), log
+
+
+def main_bm25_query(question, record=None):
+    """BM25 query of the main search (DEFAULTS["query_synonyms"]); the question as is when off. Fills
+    record["query_synonyms"] when on."""
+    if not DEFAULTS.get("query_synonyms"):
+        return question
+    query, log = bm25_query(question)
+    if record is not None:
+        record["query_synonyms"] = log
+    return query
+
+
+def ask_segments(question):
+    """Ask segments of a question: pieces split after "?" (9+ characters) that hold a question word. Splitting
+    at "...며," / "...고," too changed the LLM parents of 9 of the 30 D4 questions (background clauses);
+    this way 4 change, D4-05 gets p.224, D4-02 does not get p.234."""
+    parts = [p.strip() for p in ASK_SEGMENT.split(question or "") if p and len(p.strip()) > 8]
+    parts = [p for p in parts if ASK_WORD.search(p)]
+    return parts if len(parts) >= 2 else []
+
+
+def ask_slots(question, candidates, index, targets, k):
+    """(candidates with each ask segment's first not-yet-sent parent (BM25 top ASK_DEPTH, among the
+    candidates) put right after the first k, log info) - see DEFAULTS["llm_evidence"]["ask_slots"]. Nothing in
+    the first k moves; the caller raises k by info["extra"]."""
+    from pipelines.jb import retrieve as rt
+
+    segments = ask_segments(question)
+    if len(segments) < 2 or not candidates or not k:
+        return list(candidates), {}
+    chunks = index.chunks
+    position = {}
+    for pos, item in enumerate(candidates):
+        position.setdefault(item.get("parent_chunk_id"), pos)
+    mask = rt.model_mask(chunks, targets)
+    extra = []
+    for segment in segments:
+        seen = []
+        for i, _score in index.bm25.search(ask_query(segment), mask, 10):
+            pid = chunks[i].get("parent_chunk_id") or chunks[i]["chunk_id"]
+            if pid in seen:
+                continue
+            seen.append(pid)
+            if len(seen) > ASK_DEPTH:
+                break
+            if pid not in position or position[pid] < k or position[pid] in extra:
+                continue                    # already sent (or not a candidate): the ask's next parent
+            extra.append(position[pid])
+            break
+    # For record["assist"] only (_answer moves them there; record["llm_k"]["ask_slots"] keeps the old keys).
+    texts = {"segment_texts": list(segments),
+             "synonyms": list(dict.fromkeys(v for s in segments for v in ask_synonyms(s)))}
+    if not extra:
+        return list(candidates), {"segments": len(segments), "extra": 0, **texts}
+    order = list(range(min(k, len(candidates)))) + extra
+    order += [i for i in range(len(candidates)) if i not in set(order)]
+    return ([candidates[i] for i in order],
+            {"segments": len(segments), "parents": [candidates[p]["parent_chunk_id"] for p in extra],
+             "extra": len(extra), **texts})
+
+
+# ---------------------------------------------------------------- page route (DEFAULTS["page_route"], 11/27)
+# Page reference: "<n>쪽 / <n>페이지 / <n>p" or "p.<n>" (not part of a longer number, "ppm" is no "p").
+PAGE_REF = re.compile(r"(?<![\d.])(\d+)\s*(?:쪽|페이지|p\.?(?![A-Za-z]))|(?<![A-Za-z])p\.?\s*(\d+)(?![\d.])")
+PAGE_RANGE = (1, 8)                 # brochure PDF pages (inkjet 8, laser 6)
+PAGE_DOC_WORDS = (("잉크젯", "BRO-INKJET-T830"), ("레이저", "BRO-LASER-L2805"))
+
+
+def page_numbers(question):
+    """Page numbers the question names (question order, no repeats, PAGE_RANGE only)."""
+    out = []
+    for match in PAGE_REF.finditer(question or ""):
+        page = int(match.group(1) or match.group(2))
+        if PAGE_RANGE[0] <= page <= PAGE_RANGE[1] and page not in out:
+            out.append(page)
+    return out
+
+
+def page_docs(question, targets=(), chunks=None):
+    """Brochures a page reference points at: named by "잉크젯" / "레이저"; else the brochures whose chunks list a
+    question model (applicable_models); else both."""
+    named = [doc for word, doc in PAGE_DOC_WORDS if word in (question or "")]
+    if named:
+        return named
+    if targets and chunks:
+        models = set(targets)
+        docs = {c.get("document_id") for c in chunks
+                if str(c.get("document_id") or "").startswith("BRO-") and models.intersection(c.get("applicable_models") or ())}
+        found = [doc for _word, doc in PAGE_DOC_WORDS if doc in docs]
+        if found:
+            return found
+    return [doc for _word, doc in PAGE_DOC_WORDS]
+
+
+def page_refs(question, targets=(), chunks=None):
+    """[(document_id, pdf_page), ...] a brochure question points at ("잉크젯 브로슈어 4쪽 ... 6쪽 표" ->
+    [(BRO-INKJET-T830, 4), (BRO-INKJET-T830, 6)]); [] without a BROCHURE_NAME word or a page in PAGE_RANGE.
+    chunks: the index chunks (for a question without "잉크젯" / "레이저": the question models' brochure)."""
+    if not BROCHURE_NAME.search(question or ""):      # names only: photo words alone do not make a page ref
+        return []
+    pages = page_numbers(question)
+    if not pages:
+        return []
+    docs = page_docs(question, targets, chunks)
+    return [(doc, page) for page in pages for doc in docs]
+
+
+def page_query(question):
+    """Search query of a page slot: the question without the brochure words and page references, with the
+    ask_query() synonyms ("뒤집어 인쇄" -> + "양면 인쇄", "1.8인치" -> '1.8"')."""
+    text = PAGE_REF.sub(" ", BROCHURE_NAME.sub(" ", question or ""))
+    return ask_query(re.sub(r"\s+", " ", text).strip())
+
+
+def page_chunks(chunks, doc, page, targets=()):
+    """Chunk indexes of one brochure page (and of the question models when there are any)."""
+    from pipelines.jb import retrieve as rt
+
+    models = rt.model_mask(chunks, targets)
+    out = []
+    for i, c in enumerate(chunks):
+        start = c.get("pdf_page_start")
+        end = c.get("pdf_page_end") or start
+        if (c.get("document_id") == doc and start is not None and start <= page <= end
+                and (models is None or models[i])):
+            out.append(i)
+    return out
+
+
+def page_pick(question, ref, index, targets, query_vector):
+    """{"ref", "parent", "chunk", "by"} for one (document, page): its only parent ("single"), or with several
+    parents (spec page categories) the parent of the top BM25 hit (then Vector) among the page's chunks, as in
+    route_search(); None when the page has no chunk (or no hit)."""
+    from pipelines.jb import retrieve as rt
+
+    chunks, parents = index.chunks, index.parents
+    found = page_chunks(chunks, ref[0], ref[1], targets)
+    if not found:
+        return None
+    pids = list(dict.fromkeys(rt.parent_of(chunks[i], parents)["chunk_id"] for i in found))
+    if len(pids) == 1:
+        return {"ref": list(ref), "parent": pids[0], "chunk": found[0], "by": "single"}
+    allowed = set(found)
+    mask = [i in allowed for i in range(len(chunks))]
+    query = page_query(question)
+    for i, _score in index.bm25.search(query, mask, ROUTE_DEPTH):
+        return {"ref": list(ref), "parent": rt.parent_of(chunks[i], parents)["chunk_id"], "chunk": i, "by": "bm25"}
+    if query_vector is not None and getattr(index, "vector", None) is not None:
+        for i, _score in index.vector.search(query, mask, ROUTE_DEPTH, query_vector=query_vector):
+            return {"ref": list(ref), "parent": rt.parent_of(chunks[i], parents)["chunk_id"], "chunk": i,
+                    "by": "vector"}
+    return None
+
+
+def page_slots(question, refs, index, targets, query_vector, candidates, k, max_added=None):
+    """(candidates with the referenced pages' parents put right after the first k, log info). A page parent
+    already in the first k is "covered"; the others (at most max_added, within MAX_EXTRA_SLOTS) follow the
+    first k in ref order. Nothing in the first k moves; the caller raises k by info["extra"]."""
+    from pipelines.jb import retrieve as rt
+
+    if max_added is None:
+        max_added = int((DEFAULTS.get("page_route") or {}).get("max_added", 2))
+    limit = max(0, min(int(max_added), MAX_EXTRA_SLOTS))
+    info = {"query": page_query(question), "picks": [], "added": [], "covered": [], "extra": 0}
+    if not refs or not candidates or not k:
+        return list(candidates), info
+    chunks, parents = index.chunks, index.parents
+    items = list(candidates)
+    position = {}
+    for pos, item in enumerate(items):
+        position.setdefault(item.get("parent_chunk_id"), pos)
+    extra = []
+    for ref in refs:
+        pick = page_pick(question, ref, index, targets, query_vector)
+        if pick is None:
+            info["picks"].append({"ref": list(ref), "parent": None})
+            continue
+        pid = pick["parent"]
+        info["picks"].append({"ref": pick["ref"], "parent": pid, "chunk_id": chunks[pick["chunk"]]["chunk_id"],
+                              "by": pick["by"]})
+        if pid in position and position[pid] < k:
+            if pid not in info["covered"]:
+                info["covered"].append(pid)
+            continue
+        if pid in info["added"] or len(extra) >= limit:
+            continue
+        if pid not in position:
+            item, _ids = rt.to_evidence([(pick["chunk"], 0.0)], chunks, parents, 1, 1)
+            items.append({**item[0], "page_route": True})
+            position[pid] = len(items) - 1
+        extra.append(position[pid])
+        info["added"].append(pid)
+    info["extra"] = len(extra)
+    if not extra:
+        return items, info
+    order = list(range(min(k, len(items)))) + extra
+    order += [i for i in range(len(items)) if i not in set(order)]
+    return [items[i] for i in order], info
+
+
+def page_route(question, result, index, candidates, record):
+    """Page route of one answer (DEFAULTS["page_route"]): fills record["page_route"] ({"refs": []} without a
+    page reference; refs / picks / added / covered / low_score_skipped / error with one) and returns
+    page_slots()'s (candidates, info), or None (off, no reference, compound search, error: the answer goes on).
+    Runs before the abstain decision: a sent page parent lifts "low_score"."""
+    config = DEFAULTS.get("page_route")
+    if config is None:
+        return None
+    log = {"refs": []}
+    record["page_route"] = log
+    try:
+        targets = result.get("targets") or ()
+        refs = page_refs(question, targets, index.chunks)
+        if not refs:
+            return None
+        log.update({"refs": [list(r) for r in refs], "added": [], "covered": [], "low_score_skipped": False,
+                    "error": None})
+        if result.get("compound") or not candidates:
+            return None
+        llm_k, _asks = ask_llm_k(question, len(targets))
+        if not llm_k:
+            return None
+        items, info = page_slots(question, refs, index, targets, result.get("query_vector"), candidates, llm_k,
+                                 int(config.get("max_added", 2)))
+        log.update({"query": info["query"], "picks": info["picks"], "added": list(info["added"]),
+                    "covered": list(info["covered"])})
+        return items, info
+    except Exception as error:  # noqa: BLE001  the page route must not break the answer
+        log.setdefault("refs", [])
+        log["error"] = error_text(error)
+        return None
+
+
+def pin_slots(items, pids, sent):
+    """Items with the `pids` parents moved up (kept together, in their order) so that all of them are among the
+    first `sent` (later slot stages and the model balance can push them back). Nothing moves when they are."""
+    pids = [p for p in pids if p]
+    where = {item.get("parent_chunk_id"): pos for pos, item in reversed(list(enumerate(items)))}
+    if not pids or all(where.get(p, sent) < sent for p in pids if p in where):
+        return list(items)
+    pinned = [items[where[p]] for p in pids if p in where]
+    keep = [item for item in items if item.get("parent_chunk_id") not in set(pids)]
+    at = max(0, min(min(where[p] for p in pids if p in where), sent - len(pinned)))
+    return keep[:at] + pinned + keep[at:]
+
+
+ASSIST_KEYS = ("page_route", "router", "ask_slots", "spec_main_row", "followup", "abstain_retry")
+
+
+def followup_mode(info):
+    """"model" (search narrowed to the one model the missing sentence names), "answer" (no bold term: the
+    answer's sentences) or "terms" (bold key terms) for a record["followup"] that searched."""
+    if info.get("model"):
+        return "model"
+    return "answer" if info.get("terms") == ["(answer)"] else "terms"
+
+
+def assist_log(stages, generation, k_ranked, k_sent):
+    """record["assist"]: the stages that ran (router / ask_slots / followup, each with "added"), each with
+    "cited" = the final answer's generation.cited.parents that the stage added (citation order); stages that
+    did not run are left out. `generation` is the generation log of the answer that was used."""
+    cited = ((generation or {}).get("cited") or {}).get("parents") or []
+    out = {}
+    for name in ASSIST_KEYS:
+        if name not in stages:
+            continue
+        entry = dict(stages[name])
+        added = set(entry.get("added") or ())
+        entry["cited"] = [p for p in dict.fromkeys(cited) if p in added]
+        out[name] = entry
+    out["k_ranked"], out["k_sent"] = k_ranked, k_sent
+    return out
+
+
+def balance_by_model(candidates, parents, targets, k, per_model=None):
+    """(candidates reordered so that the first k hold each target model's best per_model parents, models
+    filled) - only for 2+ targets; otherwise the list as is. Kept picks stay in rank order; the rest follow."""
+    if per_model is None:
+        per_model = (DEFAULTS.get("llm_evidence") or {}).get("per_model")
+    targets = sorted(targets or ())
+    if not per_model or len(targets) < 2 or not k:
+        return list(candidates), {}
+    chosen, counts = [], {m: 0 for m in targets}
+    for model in targets:
+        for pos, item in enumerate(candidates):
+            if counts[model] >= per_model or len(chosen) >= k:
+                break
+            models = parents.get(item.get("parent_chunk_id"), {}).get("applicable_models") or ()
+            if model in models and pos not in chosen:
+                chosen.append(pos)
+                counts[model] += 1
+    for pos in range(len(candidates)):                      # remaining slots: rank order
+        if len(chosen) >= k:
+            break
+        if pos not in chosen:
+            chosen.append(pos)
+    picked = sorted(chosen)
+    rest = [i for i in range(len(candidates)) if i not in set(picked)]
+    order = picked + rest
+    return [candidates[i] for i in order], {"per_model": counts, "moved": [i for i in picked if i >= k]}
 
 
 def llm_parents(candidates, chunks, parents, k=None):
@@ -1578,6 +2368,31 @@ def parent_order(path, _modified_ns):
     return sha256_file(path), previous, records
 
 
+# Procedure head (11/26, D4-09): a page split into parents #01, #02 ... repeats the section title, so a later
+# part whose body starts at step 2+ ("4. LCD에 8자리 PIN이 ...") lost steps 1-3 ("1. Wi-Fi을 누릅니다") when
+# only it reached the LLM. Such a part gets the previous part of the same page and section attached (same
+# max_added budget as the page-continuation rule). 58 parents of the index start this way.
+PART_ID = re.compile(r"^(?P<base>.+#p\d+#)(?P<n>\d+)$")
+STEP_START = re.compile(r"^(?:[2-9]|1\d)\.\s")
+
+
+def procedure_head(pid, parents):
+    """(previous part id, "procedure_head") when `pid` is part 2+ of a page whose body starts at step 2+ and
+    the previous part of the same page has the same section path; else (None, None)."""
+    match = PART_ID.match(pid or "")
+    if not match or int(match.group("n")) < 2:
+        return None, None
+    width = len(match.group("n"))
+    prev_id = f"{match.group('base')}{int(match.group('n')) - 1:0{width}d}"
+    parent, prev = parents.get(pid), parents.get(prev_id)
+    if not parent or not prev or section_label(parent) != section_label(prev):
+        return None, None
+    body = body_lines(parent)
+    if not body or not STEP_START.match(body[0]):
+        return None, None
+    return prev_id, "procedure_head"
+
+
 def attach_neighbors(evidence, index, max_added):
     """(LLM evidence with attached parents, attached evidence items, log info). Attached parents go right
     before the parent they precede; a parent already in the evidence is not attached again."""
@@ -1610,6 +2425,18 @@ def attach_neighbors(evidence, index, max_added):
                     present.add(prev_id)
                     info["added"].append({"parent_chunk_id": prev_id, "before": pid, "reason": reason,
                                           "pdf_page": extra["pdf_page"]})
+        head_id, head_reason = procedure_head(pid, parents)
+        if len(added) < max_added and head_id and head_id not in present:
+            prev = parents[head_id]
+            extra = {"chunk_id": None, "parent_chunk_id": head_id, "document_id": prev["document_id"],
+                     "pdf_page": prev.get("pdf_page_start"), "printed_page": None,
+                     "parent_pdf_page": prev.get("pdf_page_start"), "neighbor_of": pid,
+                     "neighbor_reason": head_reason, "_record": prev}
+            llm_evidence.append(extra)
+            added.append(extra)
+            present.add(head_id)
+            info["added"].append({"parent_chunk_id": head_id, "before": pid, "reason": head_reason,
+                                  "pdf_page": extra["pdf_page"]})
         llm_evidence.append(item)
     return llm_evidence, added, info
 
@@ -1629,6 +2456,110 @@ def merge_evidence(evidence, added, limit=EVIDENCE_K):
         if len(out) == limit:
             break
     return out
+
+
+# ---------------------------------------------------------------- stage-5 WP3 (type C)
+SIBLING_PAGE = re.compile(r"^(?P<page>.+#p\d+)#\d+$")
+
+
+def sibling_parents(evidence, parents, targets, max_added=2):
+    """(LLM evidence, added items). A page whose procedure is split into model-group parents ("DOC#p55#01"
+    DCP-T530DW..., "#02" MFC-T930DW...) may send only one group. For each evidence parent, a parent of the
+    same page with the same title whose applicable_models cover a question model that no evidence parent
+    of that title covers yet is added right after it (at most max_added). Similar models are never added:
+    only exact question models count."""
+    targets = set(targets or ())
+    present = {item["parent_chunk_id"] for item in evidence}
+    covered = {}                                         # (page, title) -> question models covered
+    for item in evidence:
+        parent = item.get("_record") or parents.get(item["parent_chunk_id"]) or {}
+        m = SIBLING_PAGE.match(item["parent_chunk_id"] or "")
+        if m:
+            key = (m.group("page"), parent.get("title"))
+            covered.setdefault(key, set()).update(targets & set(parent.get("applicable_models") or ()))
+    out, added = [], []
+    for item in evidence:
+        out.append(item)
+        m = SIBLING_PAGE.match(item["parent_chunk_id"] or "")
+        if not m or len(added) >= max_added:
+            continue
+        title = (item.get("_record") or parents.get(item["parent_chunk_id"]) or {}).get("title")
+        key = (m.group("page"), title)
+        prefix = m.group("page") + "#"
+        for pid in sorted(p for p in parents if p.startswith(prefix) and p not in present):
+            sib = parents[pid]
+            new = (targets & set(sib.get("applicable_models") or ())) - covered[key]
+            if sib.get("title") != title or not new or len(added) >= max_added:
+                continue
+            extra = {"chunk_id": None, "parent_chunk_id": pid, "document_id": sib["document_id"],
+                     "pdf_page": sib.get("pdf_page_start"), "printed_page": None,
+                     "parent_pdf_page": sib.get("pdf_page_start"), "sibling_of": item["parent_chunk_id"],
+                     "_record": sib}
+            out.append(extra)
+            added.append(extra)
+            present.add(pid)
+            covered[key] |= new
+    return out, added
+
+
+# ---------------------------------------------------------------- spec main row (DEFAULTS["spec_main_row"], 11/27)
+SPEC_MAIN_PAGE = re.compile(r"^(?P<page>BRO-[^#]+#p\d+)#(?!main$)[^#]+$")
+SPEC_MAIN_MAX = 2        # "#main" parents added per question (about 50-180 tokens each; not in MAX_EXTRA_SLOTS)
+
+
+def spec_main_rows(evidence, parents, targets, limit=SPEC_MAIN_MAX):
+    """(LLM evidence, added items). For each brochure spec-table parent ("BRO-…#p<N>#<분류>") of the evidence
+    whose applicable_models overlap the question models, the same page's "BRO-…#p<N>#main" parent (the "주요
+    사양" table: the model's 기능 list) is appended at the end when its models overlap them too and it is not
+    in the evidence yet (at most `limit`, one per page). Nothing earlier moves. No targets: unchanged."""
+    targets = set(targets or ())
+    if not DEFAULTS.get("spec_main_row") or not targets:
+        return list(evidence), []
+    present = {item.get("parent_chunk_id") for item in evidence}
+    added = []
+    for item in evidence:
+        if len(added) >= limit:
+            break
+        pid = item.get("parent_chunk_id") or ""
+        m = SPEC_MAIN_PAGE.match(pid)
+        record = item.get("_record") or parents.get(pid) or {}
+        if not m or not is_brochure_spec(record) or not targets & set(record.get("applicable_models") or ()):
+            continue
+        main_id = m.group("page") + "#main"
+        main = parents.get(main_id)
+        if (main_id in present or not main or not is_brochure_spec(main)
+                or not targets & set(main.get("applicable_models") or ())):
+            continue
+        added.append({"chunk_id": None, "parent_chunk_id": main_id, "document_id": main["document_id"],
+                      "pdf_page": main.get("pdf_page_start"), "printed_page": None,
+                      "parent_pdf_page": main.get("pdf_page_start"), "spec_main_of": pid, "_record": main})
+        present.add(main_id)
+    return list(evidence) + added, added
+
+
+# A condition label inside a table cell followed by an optional footnote number and a value
+# ("(스캐너 유리에서) 최대 1200 × 2400dpi(광학) (ADF에서) 3 최대 1200 × 600dpi(광학)"). Model lists are not labels:
+# their position (before or after the value) differs between cells of the same page.
+CELL_LABEL = re.compile(r"\s*\((?P<label>[^()|\d]{1,15})\)\s*(?P<note>(?:\d\s+){1,2})?(?=(?:최대|최소|폭|길이|약)\b)")
+
+
+def label_table_cells(text):
+    """Table rows of `text` with each cell holding 2+ condition labels rewritten "값 / 라벨(각주 n): 값", so the
+    label reads with the value after it. Other lines and cells are unchanged."""
+    def cell(value):
+        if len(CELL_LABEL.findall(value)) < 2:
+            return value
+        def repl(m):
+            note = f"(각주 {' '.join(m.group('note').split())})" if m.group("note") else ""
+            return f" / {m.group('label').strip()}{note}: "
+        return " " + CELL_LABEL.sub(repl, value).lstrip(" /")
+
+    lines = []
+    for line in (text or "").split("\n"):
+        if line.lstrip().startswith("|") and "(" in line:
+            line = "|".join(cell(c) if i else c for i, c in enumerate(line.split("|")))
+        lines.append(line)
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- cited evidence (stage-4 Step 3)
@@ -1785,7 +2716,9 @@ def write_log(record):
         print(f"jb: retrieval log not written: {error}", file=sys.stderr)
 
 
-def abstain_reason(result):
+def abstain_reason(result, page_hit=False):
+    # page_hit (DEFAULTS["page_route"]): the question names a brochure page and that page's parent is sent to
+    # the answer LLM -> no "low_score" (the LLM's [NO_ANSWER] still abstains); the other reasons are unchanged.
     # "others" holds only models the catalog marks out of scope (retrieve.question_models).
     # "unknown" holds prefixed codes (DCP/MFC/HL-...) the catalog does not know, e.g. MFC-L2750DW;
     # a question whose only codes are unknown ones abstains as "unknown_model". Unknown codes next
@@ -1797,7 +2730,8 @@ def abstain_reason(result):
     if not result["ranked"]:
         return "no_candidates"
     signal = result["signal"] or {}
-    if ABSTAIN_THRESHOLD is not None and ABSTAIN_SIGNAL in signal and signal[ABSTAIN_SIGNAL] < ABSTAIN_THRESHOLD:
+    if (ABSTAIN_THRESHOLD is not None and ABSTAIN_SIGNAL in signal and signal[ABSTAIN_SIGNAL] < ABSTAIN_THRESHOLD
+            and not page_hit):
         return "low_score"
     return None
 
@@ -1852,6 +2786,44 @@ def _alternative_refusal(sentences, question):
     return not any(t in alternative for t in uncovered)
 
 
+MODEL_CODE = re.compile(r"^[a-z]{2,4}-[a-z]?\d{3,5}[a-z]{0,4}$")
+MODEL_IN_TEXT = re.compile(r"[A-Za-z]{2,4}-[A-Za-z]?\d{3,5}[A-Za-z]{0,4}")
+NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
+
+
+def lead_refusal(text, question):
+    """Stage-5 WP2 (EXP-087): the first sentence is a refusal and the rest adds no answer to the question:
+    no question term left out of the leading refusal sentences (model codes and stopwords do not count) and
+    no number of the question. "설명서에는 X가 확인되지 않습니다. 다만 <모델>은 AirPrint를 지원합니다." -> True;
+    "A는 확인되지 않습니다. B는 30매입니다." (question on A and B) -> False; a first sentence that answers
+    ("A: 6개. B: 확인되지 않습니다.") -> False. An all-refusal answer is is_refusal()'s case (True here too)."""
+    sentences = [s.strip() for s in SENTENCE_BREAK.split(MARKUP.sub("", text or "")) if s.strip(" .")]
+    if not sentences or not REFUSAL_PHRASE.search(sentences[0]) or ALTERNATIVE_START.match(sentences[0]):
+        return False
+    end = 1
+    while end < len(sentences) and REFUSAL_PHRASE.search(sentences[end]):
+        end += 1
+    refused = " ".join(sentences[:end]).lower()
+    rest = " ".join(sentences[end:]).lower()
+    if not rest:
+        return True
+    uncovered = {t for t in question_terms(question) if t not in refused and not MODEL_CODE.match(t)}
+    if any(t in rest for t in uncovered):
+        return False
+    # numbers of the question outside model codes ("730" of DCP-T730DW is not an asked value)
+    return not any(n in rest for n in NUMBER.findall(MODEL_IN_TEXT.sub(" ", question or "")))
+
+
+def lead_refusal_applies(config, record):
+    """DEFAULTS["abstain"]["lead_refusal"]: True, or {"rerank_max": x} with the bge top score below x."""
+    if not config:
+        return False
+    if isinstance(config, dict) and config.get("rerank_max") is not None:
+        top = (record.get("rerank") or {}).get("top_score")
+        return top is not None and top < float(config["rerank_max"])
+    return True
+
+
 def is_refusal(text, question=None, alternative=None):
     """True when the answer is only refusal sentences (see REFUSAL_PHRASE). With the alternative rule
     (`alternative`, default DEFAULTS["abstain"]["alternative_rule"] read now) a refusal followed by a
@@ -1876,6 +2848,49 @@ PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\n")
 def answer_sentences(text):
     """Sentences of an answer as is_refusal() splits them (markup removed)."""
     return [s.strip() for s in SENTENCE_BREAK.split(MARKUP.sub("", text or "")) if s.strip(" .")]
+
+
+# ---------------------------------------------------------------- out-of-scope note (DEFAULTS["out_of_scope_note"])
+def out_of_scope_note(others):
+    return f"{', '.join(sorted(others))}는 이번 답변 대상 모델이 아니어서 그 모델의 사양은 답하지 않습니다."
+
+
+def drop_out_of_scope_sentences(text, targets, others):
+    """(text, removed count): sentences (SENTENCE_BREAK, as answer_sentences cuts them) naming an out-of-scope
+    model of `others` and no model of `targets` are removed; the rest keeps its original text and breaks.
+    Model names are read with the catalog (variants included), as in retrieve.question_models."""
+    from pipelines.jb import models as catalog
+
+    targets, others = set(targets or ()), set(others or ())
+    pieces, start = [], 0
+    for m in SENTENCE_BREAK.finditer(text or ""):
+        pieces.append((text[start:m.start()], m.group(0)))
+        start = m.end()
+    pieces.append(((text or "")[start:], ""))
+    kept, removed = [], 0
+    for sentence, sep in pieces:
+        inside, outside, _unknown = catalog.resolve_codes(sentence)
+        named = set(inside) | set(outside)
+        if sentence.strip() and named & others and not named & targets:
+            removed += 1
+            continue
+        kept.append(sentence + sep)
+    return "".join(kept).strip(), removed
+
+
+def apply_out_of_scope_note(text, targets, others, config=None):
+    """(answer text, log or None) - DEFAULTS["out_of_scope_note"] on an LLM answer. Only when the question
+    names target and out-of-scope models; an answer emptied by the removal is returned unchanged ("added": False)."""
+    config = DEFAULTS.get("out_of_scope_note") if config is None else config
+    if not (config and targets and others and text):
+        return text, None
+    trimmed, removed = drop_out_of_scope_sentences(text, targets, others)
+    info = {"models": sorted(others), "removed_sentences": removed, "added": False}
+    if not trimmed.strip(" .\n") or NO_ANSWER.search(trimmed):
+        return text, info
+    info["added"] = True
+    note = out_of_scope_note(others)
+    return trimmed[:MAX_ANSWER_CHARS - len(note) - 2] + "\n\n" + note, info
 
 
 def answer_items(text, n_parts):
@@ -2003,6 +3018,130 @@ def compound_retry(question, first, base, compound, index, targets, record, star
 _ENCODING = []          # [tiktoken encoding or None]; a failed load is remembered (no download per question)
 
 
+FOLLOWUP_MISSING = re.compile(r"확인되지\s*않|나와\s*있지\s*않|확인할\s*수\s*없")
+FOLLOWUP_CLEAN = re.compile(r"설명서(?:에서|에는|의)?|확인되지\s*않습니다|나와\s*있지\s*않습니다|확인할\s*수\s*없습니다|[*:]")
+FOLLOWUP_TERM = re.compile(r"\*\*([^*>\n]{2,30})\*\*")
+
+
+def followup_query(question, answer):
+    """(BM25 query, terms) for DEFAULTS["followup"], or (None, []) when the answer has no missing sentence or
+    no bold key term absent from the question."""
+    sentences = answer_sentences(answer)
+    missing = [s for s in sentences if FOLLOWUP_MISSING.search(s)]
+    if not missing:
+        return None, []
+    squeeze = lambda text: re.sub(r"\s+", "", text or "")
+    terms = list(dict.fromkeys(t.strip() for t in FOLLOWUP_TERM.findall(answer or "")
+                               if squeeze(t) not in squeeze(question)))
+    if not terms:
+        # No bold term (11/26 late, D4-06 without reranking: "먼저 기지국 ID를 설정해야 합니다."): the answer's
+        # other sentences carry the key term; they are used when they have a word the question does not.
+        asked = set(re.findall(r"[0-9A-Za-z가-힣]{2,}", question or ""))
+        found = [s for s in sentences if s not in missing
+                 and set(re.findall(r"[0-9A-Za-z가-힣]{2,}", s)) - asked]
+        if not found:
+            return None, []
+        return " ".join(found + missing), ["(answer)"]
+    return " ".join(terms + missing), terms
+
+
+def followup_missing_count(answer):
+    return sum(bool(FOLLOWUP_MISSING.search(s)) for s in answer_sentences(answer))
+
+
+def followup_retry(question, first, llm_evidence, index, targets, record, started, config):
+    """Second answer call with follow-up parents (see DEFAULTS["followup"]); None when no call was made.
+    Returns {"generated", "llm_evidence", "kept"}."""
+    from pipelines.jb import retrieve as rt
+
+    query, terms = followup_query(question, first.get("answer"))
+    info = {"terms": terms}
+    record["followup"] = info
+    if not query:
+        info["skipped"] = "no_term"
+        return None
+    left = QUESTION_BUDGET_S - (time.perf_counter() - started)
+    if left < RETRY_MIN_LEFT_S:
+        info["skipped"] = "budget"
+        return None
+    chunks, parents = index.chunks, index.parents
+    present = {item.get("parent_chunk_id") for item in llm_evidence}
+    added = []
+    # The missing sentence names one question model (D4-10 "DCP-T730DW 용지함: 인쇄면 방향은 ... 확인되지
+    # 않습니다"): search that model only, with the missing sentences minus the refusal words.
+    missing = [x for x in answer_sentences(first.get("answer")) if FOLLOWUP_MISSING.search(x)]
+    named = sorted({m for m in targets if any(m in x for x in missing)})
+    if len(named) == 1 and len(targets or ()) >= 2:
+        # + the question's required-action verbs ("넣어야"): with them D4-10's p.39 "인쇄면이 아래로 향하도록 하여
+        # ... 넣습니다" is the top-1, without them 4th behind other inkjet pages.
+        verbs = re.findall(r"[가-힣]+(?:어야|아야|해야)", question or "")
+        query = " ".join([FOLLOWUP_CLEAN.sub(" ", x) for x in missing] + verbs)
+        targets = named
+        info["model"] = named[0]
+    for i, _score in index.bm25.search(query, rt.model_mask(chunks, targets), 20):
+        item = rt.to_evidence([(i, 0.0)], chunks, parents, 1, 1)[0][0]
+        if item["parent_chunk_id"] in present:
+            continue
+        present.add(item["parent_chunk_id"])
+        added.append(item)
+        if len(added) >= int(config.get("add", 2)):
+            break
+    info["added"] = [e["parent_chunk_id"] for e in added]
+    if not added:
+        info["skipped"] = "no_new_parent"
+        return None
+    evidence = list(llm_evidence) + with_pages(added, chunks, parents)
+    sub = {"timings_ms": {}}
+    second = llm_answer(question, evidence, parents, targets, sub, started)
+    record["timings_ms"]["followup_generate"] = sub["timings_ms"].get("generate")
+    kept = bool(second.get("answer")) and not second["abstained"] and (
+        followup_missing_count(second["answer"]) < followup_missing_count(first.get("answer")))
+    info.update(tried=True, kept=kept, generation=sub.get("generation"))
+    return {"generated": second, "llm_evidence": evidence, "kept": kept}
+
+
+def abstain_retry_parents(ranked, llm_evidence, chunks, parents, config):
+    """Evidence items of the parents of the top config["depth"] ranked chunks (rank order, one per parent)
+    that are not in `llm_evidence`, at most config["next"]."""
+    from pipelines.jb import retrieve as rt
+
+    depth, limit = int(config.get("depth", 20)), int(config.get("next", 4))
+    present = {item.get("parent_chunk_id") for item in llm_evidence}
+    candidates, _ids = rt.to_evidence(list(ranked or ())[:depth], chunks, parents, depth, 0)
+    picked = [c for c in candidates if c["parent_chunk_id"] not in present][:limit]
+    return with_pages(picked, chunks, parents)
+
+
+def abstain_retry(question, llm_evidence, ranked, index, targets, record, started, config):
+    """Second answer call after a first [NO_ANSWER] (see DEFAULTS["abstain_retry"]); None when no call was
+    made. Returns {"generated", "llm_evidence", "kept", "generation"}. Logs record["abstain_retry"]."""
+    info = {"ran": False, "sent": [], "kept": False, "seconds": 0.0, "input_tokens": 0, "output_tokens": 0,
+            "error": None}
+    record["abstain_retry"] = info
+    left = QUESTION_BUDGET_S - (time.perf_counter() - started)
+    info["left_s"] = round(left, 3)
+    if left < RETRY_MIN_LEFT_S:
+        info["skipped"] = "budget"
+        return None
+    chunks, parents = index.chunks, index.parents
+    evidence = abstain_retry_parents(ranked, llm_evidence, chunks, parents, config)
+    if not evidence:
+        info["skipped"] = "no_new_parent"
+        return None
+    if DEFAULTS.get("spec_main_row"):
+        evidence, _added = spec_main_rows(evidence, parents, targets or ())
+    info["sent"] = [item["parent_chunk_id"] for item in evidence]
+    sub = {"timings_ms": {}}
+    second = llm_answer(question, evidence, parents, targets, sub, started)
+    generation = sub.get("generation") or {}
+    kept = bool(second.get("answer")) and not second["abstained"]
+    info.update(ran=True, kept=kept, seconds=float(generation.get("seconds") or 0.0),
+                input_tokens=int(second["input_tokens"]), output_tokens=int(second["output_tokens"]),
+                error=sub.get("generation_error"), generation=generation)
+    record["timings_ms"]["abstain_retry_generate"] = sub["timings_ms"].get("generate")
+    return {"generated": second, "llm_evidence": evidence, "kept": kept, "generation": generation}
+
+
 def error_text(error):
     """Short description of an exception for the log; key-like strings are masked."""
     code = getattr(error, "code", None) or getattr(error, "status_code", None)
@@ -2068,6 +3207,102 @@ def clip_evidence(text, child_text=None, config=None):
     return encoding.decode(tokens[:head]) + " … " + encoding.decode(tokens[start:start + width]), True
 
 
+# Lost power-button icon (11/26, D4-22): the PDF text has "1. 을 길게 눌러 제품을 끕니다." - the icon before
+# 을/를 is gone, and the answer dropped "전원 버튼을 길게 눌러". In the answer prompt a 을/를 that starts a phrase
+# "(길게) 눌러 제품을 켜/끄/껐" gets "전원 버튼" back (about 30 places in the manuals, all power on/off).
+LOST_POWER_ICON = re.compile(r"(^|[\s.•])[을를](\s*(?:길게\s*)?눌러\s*제품을\s*(?:켜|켭|끄|끕|껐))", re.M)
+
+
+def restore_power_icon(text):
+    """`text` with "전원 버튼" put back where the power icon was lost (see LOST_POWER_ICON)."""
+    return LOST_POWER_ICON.sub(lambda m: f"{m.group(1)}전원 버튼을{m.group(2)}", text or "")
+
+
+# Lost button icons from the PDF shapes (pipelines/jb/icons.py, artifacts/lost_icons.json): home, power, X,
+# address book, Wi-Fi. A 을/를 that starts a press phrase gets the button name back when the text before it
+# matches a record of the parent's pages (last icons.PREV_CHARS non-space characters). No table -> no change.
+LOST_PRESS = re.compile(r"(^|[\s.•·])([을를])(\s*(?:길게\s*)?(?:누르|눌러|누릅))", re.M)
+
+
+def restore_icons(text, parent):
+    """`text` with the lost button names put back (see LOST_PRESS); the power-icon rule runs after it."""
+    from pipelines.jb import icons
+
+    table = icons.load().get(str(parent.get("document_id") or ""), {})
+    start = parent.get("pdf_page_start")
+    if not table or not start or not text:
+        return text
+    end = parent.get("pdf_page_end") or start
+    records = [r for page in range(int(start), int(end) + 1) for r in table.get(str(page), ())]
+    if not records:
+        return text
+
+    def put(match):
+        before = icons.squeeze(text[:match.start(2)])
+        for record in records:
+            prev = record.get("prev") or ""
+            if prev and before.endswith(prev):
+                return f"{match.group(1)}{record['icon']}을{match.group(3)}"
+        return match.group(0)
+
+    return LOST_PRESS.sub(put, text)
+
+
+TAIL_PART = re.compile(r"^(?P<base>.+#p\d+#)(?P<n>\d+)$")
+TAIL_SENTENCE_END = re.compile(r"(?<=[.다요])\s+")
+TAIL_MODEL_CODE = re.compile(r"\b(?:DCP|MFC|HL)-[A-Z]?\d")
+
+
+def _last_sentence(text):
+    parts = [s.strip() for s in TAIL_SENTENCE_END.split((text or "").strip()) if s.strip()]
+    return parts[-1] if parts else ""
+
+
+def shared_tails(parents):
+    """{parent id: (source parent id, tail text)} - see DEFAULTS["shared_tail"]."""
+    groups = {}
+    for pid in parents:
+        match = TAIL_PART.match(pid)
+        if match:
+            groups.setdefault(match.group("base"), []).append((int(match.group("n")), pid))
+    tails = {}
+    for items in groups.values():
+        if len(items) < 2:
+            continue
+        items.sort()
+        last_id = items[-1][1]
+        last_parent = parents[last_id]
+        last = last_parent.get("text") or ""
+        for _n, pid in items[:-1]:
+            parent = parents[pid]
+            if section_label(parent) != section_label(last_parent):
+                continue
+            if set(parent.get("applicable_models") or ()) == set(last_parent.get("applicable_models") or ()):
+                continue
+            end = _last_sentence(parent.get("text"))
+            at = last.rfind(end) if len(end) >= 10 else -1
+            if at < 0:
+                continue
+            tail = last[at + len(end):].strip()
+            if len(tail) < 15 or TAIL_MODEL_CODE.search(tail) or re.match(r"^\d+\.\s", tail):
+                continue
+            if tail not in (parent.get("text") or ""):
+                tails[pid] = (last_id, tail)
+    return tails
+
+
+_TAILS = {}
+
+
+def index_tails(index):
+    """shared_tails() of an index, computed once per index_run_id."""
+    key = (index.meta or {}).get("index_run_id") or id(index)
+    if key not in _TAILS:
+        _TAILS.clear()
+        _TAILS[key] = shared_tails(index.parents)
+    return _TAILS[key]
+
+
 def section_label(parent):
     path = parent.get("section_path")
     if isinstance(path, (list, tuple)):
@@ -2088,7 +3323,13 @@ def build_messages(question, evidence, parents, targets, asks=None, owners=None)
     if header:
         system = gen.compound_prompt(system)
     owners = (owners or {}) if header else {}
-    blocks, clipped = [], 0
+    blocks, clipped, tailed = [], 0, []
+    tails = {}
+    if DEFAULTS.get("shared_tail"):
+        try:
+            tails = index_tails(current_index())
+        except Exception:  # noqa: BLE001  no index (tests) or unreadable: no tails
+            tails = {}
     for pos, item in enumerate(evidence, 1):
         parent = item.get("_record") or parents[item["parent_chunk_id"]]   # _record: attached neighbor
         raw_text = (parent.get("text") or "").strip()
@@ -2096,6 +3337,13 @@ def build_messages(question, evidence, parents, targets, asks=None, owners=None)
         capped = (count > EVIDENCE_TOKEN_CAP) if count is not None else (text != raw_text)
         text, cut = clip_evidence(text, item.get("_child_text"))
         clipped += bool(capped or cut)
+        text = restore_power_icon(restore_icons(text, parent))
+        if DEFAULTS.get("table_labels"):
+            text = label_table_cells(text)
+        tail = tails.get(item.get("parent_chunk_id"))
+        if tail:
+            text = f"{text}\n{tail[1]}"
+            tailed.append(item["parent_chunk_id"])
         manual = MANUAL_LABELS.get(item["document_id"], "")
         models = ", ".join(parent.get("applicable_models") or []) or "표시 없음"
         label = f"[{pos}]" if cite else f"[근거 {pos}]"
@@ -2106,17 +3354,43 @@ def build_messages(question, evidence, parents, targets, asks=None, owners=None)
                       f"절: {section_label(parent)}\n적용 모델: {models}\n{text}")
     user = (f"[질문 모델] {', '.join(sorted(targets)) or '질문에 모델 없음'}\n\n[근거]\n" + "\n\n".join(blocks)
             + f"\n\n[질문] {question}")
+    trouble_note = bool(qsg_trouble_question(question) and any(
+        is_qsg_trouble(item.get("_record") or parents.get(item.get("parent_chunk_id"), {})) for item in evidence))
+    if trouble_note:
+        user = f"{user}\n\n{QSG_TROUBLE_NOTE}"
+    list_note = brochure_list_note(question, evidence, parents, targets)
+    if list_note:
+        user = f"{user}\n\n{BROCHURE_LIST_NOTE}"
+    notes = intent_notes(question, len(targets or ()))   # WP4 DEFAULTS["intent"], off: []
+    if notes:
+        user = f"{user}\n\n" + "\n".join(notes)
     if header:
         user = f"{header}\n\n{user}"
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     chars = len(system) + len(user)
     encoding = token_encoding()
     # prompt_tokens_tiktoken is a local count for the log only; usage always carries the SDK numbers.
-    info = {"evidence": len(blocks), "evidence_clipped": clipped, "prompt_chars": chars,
+    info = {"evidence": len(blocks), "evidence_clipped": clipped, "shared_tail": tailed, "prompt_chars": chars,
             "prompt_version": PROMPT_VERSION, "cite": cite, "answer_parts": len(asks) if header else 0,
+            "qsg_trouble_note": trouble_note, "brochure_list_note": list_note, "intent_notes": len(notes),
             "prompt_tokens_tiktoken": (len(encoding.encode(system)) + len(encoding.encode(user))
                                        if encoding else None)}
     return messages, info
+
+
+# Number of asks of the question being answered (set by _answer, read in the generate thread).
+ANSWER_ASKS = contextvars.ContextVar("jb_answer_asks", default=1)
+
+
+def answer_effort():
+    """Reasoning effort of the answer call: DEFAULTS["answer_effort"] as a string, or a dict
+    {"multi": ..., "single": ...} chosen by the asks of the question (ANSWER_ASKS)."""
+    from pipelines.jb import generate as gen
+
+    config = DEFAULTS.get("answer_effort")
+    if isinstance(config, dict):
+        return config.get("multi" if ANSWER_ASKS.get() >= 2 else "single") or gen.REASONING_EFFORT
+    return config or gen.REASONING_EFFORT
 
 
 def call_generate(messages, timeout_s):
@@ -2128,7 +3402,8 @@ def call_generate(messages, timeout_s):
 
     def run():
         try:
-            box["value"] = gen.generate(messages, timeout_s=timeout_s, purpose="generate")
+            box["value"] = gen.generate(messages, timeout_s=timeout_s, purpose="generate",
+                                        reasoning_effort=answer_effort())
         except BaseException as error:  # noqa: BLE001  re-raised in the caller's thread
             box["error"] = error
 
@@ -2277,7 +3552,7 @@ def answer_constants():
             "ABSTAIN_THRESHOLD": ABSTAIN_THRESHOLD, "NEIGHBOR": NEIGHBOR, "EVIDENCE_TOKEN_CAP": EVIDENCE_TOKEN_CAP,
             "ABSTAIN_TEXT": ABSTAIN_TEXT, "MAX_ANSWER_CHARS": MAX_ANSWER_CHARS,
             "generation_model": gen.GENERATION_MODEL, "max_output_tokens": gen.MAX_OUTPUT_TOKENS,
-            "reasoning_effort": gen.REASONING_EFFORT}
+            "reasoning_effort": answer_effort()}
 
 
 def answer_cache_key(question, index):
@@ -2358,7 +3633,11 @@ def _answer(question, request_id, started, state):
         part_pages = compound_part_pages(compound, chunks, parents)
         evidence, record["compound"]["evidence"] = compound_evidence(part_pages, compound["min_pages_per_part"])
         retrieved = compound_retrieved(compound["part_ranked"], chunks)
-    reason = abstain_reason(result)
+    page = page_route(question, result, index, candidates, record)
+    page_hit = bool(page and (page[1]["added"] or page[1]["covered"]))
+    reason = abstain_reason(result, page_hit)
+    if page_hit and "low_score_skipped" in record["page_route"]:
+        record["page_route"]["low_score_skipped"] = abstain_reason(result) == "low_score" and reason is None
     record["abstain"] = {"signal": ABSTAIN_SIGNAL, "threshold": ABSTAIN_THRESHOLD,
                          "value": (result["signal"] or {}).get(ABSTAIN_SIGNAL), "reason": reason}
     embedding_model = getattr(index, "meta", {}).get("config", {}).get("embedding", {}).get("model")
@@ -2384,7 +3663,8 @@ def _answer(question, request_id, started, state):
         text = ABSTAIN_TEXT
     else:
         kind, text = "guide", None
-        if not QUIET_MODE_VIA_LLM and len(result["targets"]) == 1 and QUIET_MODE.search(question):
+        if (not QUIET_MODE_VIA_LLM and len(result["targets"]) == 1 and QUIET_MODE.search(question)
+                and not QUIET_MODE_OFF.search(question)):
             model = next(iter(result["targets"]))
             for pos, item in enumerate(evidence):
                 extracted = quiet_mode_answer(parents[item["parent_chunk_id"]]["text"], model)
@@ -2398,8 +3678,58 @@ def _answer(question, request_id, started, state):
             else:
                 llm_k, n_asks = ask_llm_k(question, len(result.get("targets") or ()))
                 record["llm_k"] = {"asks": n_asks, "k": llm_k}
-            llm_evidence = llm_parents(candidates, chunks, parents, llm_k)
+                ANSWER_ASKS.set(n_asks)
+            k_ranked, assist = llm_k, {}
+            llm_candidates = candidates
+            extra_k, page_added = 0, []
+            if page is not None:             # page parents first: before the router's and the asks' slots
+                llm_candidates, page_info = page
+                page_added = list(page_info["added"])
+                extra_k += page_info["extra"]
+                assist["page_route"] = {"added": list(page_added), "covered": list(page_info["covered"])}
+            route_hits = {}
+            router = router_log(question)
+            record["router"] = router
+            if not compound and DEFAULTS.get("router") and llm_k:
+                try:
+                    route_hits = route_search(question, index, result.get("targets") or (),
+                                              result.get("query_vector"))
+                except Exception as error:  # noqa: BLE001  the router must not break the answer
+                    router["error"] = error_text(error)
+            if route_hits:
+                if "hits" in router:
+                    router["hits"] = route_hits_log(route_hits, chunks, parents)
+                llm_candidates, routed = route_slots(llm_candidates, route_indices(route_hits), chunks, parents,
+                                                     llm_k + extra_k)
+                if "covered" in router:
+                    router["covered"], router["added"] = list(routed.get("covered", [])), list(routed.get("added", []))
+                extra_k += routed.get("extra", 0)
+                assist["router"] = {"added": list(routed.get("parents", [])), "covered": list(routed.get("covered", []))}
+            if (not compound and len(result.get("targets") or ()) < 2 and llm_k
+                    and (DEFAULTS.get("llm_evidence") or {}).get("ask_slots")):
+                llm_candidates, slots = ask_slots(question, llm_candidates, index, result.get("targets") or (),
+                                                  llm_k + extra_k)
+                if slots:
+                    assist["ask_slots"] = {"segments": slots.pop("segment_texts", []),
+                                           "synonyms": slots.pop("synonyms", []),
+                                           "added": list(slots.get("parents", []))}
+                    record["llm_k"]["ask_slots"] = slots
+                    extra_k += slots.get("extra", 0)
+            if not compound and len(result.get("targets") or ()) >= 2:
+                llm_candidates, balance = balance_by_model(llm_candidates, parents, result["targets"],
+                                                           llm_k + min(extra_k, MAX_EXTRA_SLOTS))
+                if balance:
+                    record["llm_k"]["balance"] = balance
+            if page_added:                   # later stages must not push a page parent out of the sent ones
+                llm_candidates = pin_slots(llm_candidates, page_added, llm_k + min(extra_k, MAX_EXTRA_SLOTS))
+            if extra_k:                      # routed / ask parents are added after the k ranked ones
+                llm_k = llm_k + min(extra_k, MAX_EXTRA_SLOTS)
+                record["llm_k"]["k_sent"] = llm_k
+            llm_evidence = llm_parents(llm_candidates, chunks, parents, llm_k)
             base_llm_evidence = llm_evidence             # before attach_neighbors (compound retry rebuilds it)
+            sent = {item.get("parent_chunk_id") for item in llm_evidence}
+            for stage in assist.values():                # slots past MAX_EXTRA_SLOTS were not sent
+                stage["added"] = [p for p in stage["added"] if p in sent]
             part_owners = compound["owners"] if compound else None
             if NEIGHBOR.get("enabled"):
                 try:
@@ -2408,12 +3738,27 @@ def _answer(question, request_id, started, state):
                     evidence = merge_evidence(evidence, added)
                 except Exception as error:  # noqa: BLE001  the safety net must not break the answer
                     record["neighbor"] = {"enabled": True, "added": [], "error": error_text(error)}
+            sibling = DEFAULTS.get("sibling_parents")
+            if sibling and not compound and len(result.get("targets") or ()) >= 2:
+                llm_evidence, added = sibling_parents(llm_evidence, parents, result["targets"],
+                                                      int(sibling.get("max_added", 2)))
+                if added:
+                    record["sibling"] = [item["parent_chunk_id"] for item in added]
+            if DEFAULTS.get("spec_main_row"):     # last: before build_messages() checks brochure_list_note
+                llm_evidence, added = spec_main_rows(llm_evidence, parents, result.get("targets") or ())
+                record["spec_main_row"] = {"added": [item["parent_chunk_id"] for item in added]}
+                if added:
+                    assist["spec_main_row"] = {"added": list(record["spec_main_row"]["added"])}
             asks = owners = None
             if compound and (DEFAULTS.get("compound") or {}).get("answer_parts"):
                 asks = [p.get("ask") or p.get("query") for p in (result.get("rewrite") or {}).get("parts") or []]
                 owners = compound["owners"]
+            k_sent = len(llm_evidence)
             generated = llm_answer(question, llm_evidence, parents, result["targets"], record, started,
                                    asks, owners)
+            final_generation = record.get("generation")
+            if "qsg_trouble" in router:
+                router["qsg_trouble"]["note_added"] = bool((record.get("generation") or {}).get("qsg_trouble_note"))
             state["tokens"] = (generated["input_tokens"] + rw_in, generated["output_tokens"] + rw_out)
             if (compound and (DEFAULTS.get("compound") or {}).get("retry_missing") and generated.get("answer")
                     and not generated["abstained"]):
@@ -2425,6 +3770,53 @@ def _answer(question, request_id, started, state):
                                        state["tokens"][1] + second["output_tokens"])
                     if retry["filled"]:
                         generated, llm_evidence, part_owners = second, retry["llm_evidence"], retry["owners"]
+                        final_generation = (record["compound"].get("retry") or {}).get("generation")
+            followup = DEFAULTS.get("followup")
+            if followup and not compound and generated.get("answer") and not generated["abstained"]:
+                try:
+                    again = followup_retry(question, generated, llm_evidence, index, result["targets"], record,
+                                           started, followup)
+                except Exception as error:  # noqa: BLE001  the follow-up must not break the first answer
+                    again = None
+                    record["followup"] = {"error": error_text(error)}
+                if again is not None:          # both calls are billed, whichever answer is kept
+                    second = again["generated"]
+                    state["tokens"] = (state["tokens"][0] + second["input_tokens"],
+                                       state["tokens"][1] + second["output_tokens"])
+                    if again["kept"]:
+                        generated, llm_evidence = second, again["llm_evidence"]
+                        final_generation = record["followup"].get("generation")
+                info = record.get("followup") or {}
+                if "added" in info:                # it searched (no_term / budget / error: not run)
+                    assist["followup"] = {"mode": followup_mode(info), "model": info.get("model"),
+                                          "added": list(info["added"]), "kept": bool(info.get("kept"))}
+            retry_config = DEFAULTS.get("abstain_retry")
+            if retry_config and not compound and generated["abstained"]:   # abstained: the call was made
+                try:
+                    again = abstain_retry(question, llm_evidence, result["ranked"], index, result["targets"],
+                                          record, started, retry_config)
+                except Exception as error:  # noqa: BLE001  the retry must not break the first (held) answer
+                    again = None
+                    record["abstain_retry"] = {"ran": False, "sent": [], "kept": False, "seconds": 0.0,
+                                               "input_tokens": 0, "output_tokens": 0, "error": error_text(error)}
+                if again is not None:          # both calls are billed, whichever answer is kept
+                    second = again["generated"]
+                    state["tokens"] = (state["tokens"][0] + second["input_tokens"],
+                                       state["tokens"][1] + second["output_tokens"])
+                    if again["kept"]:
+                        generated, llm_evidence = second, again["llm_evidence"]
+                        final_generation = again["generation"]
+                    assist["abstain_retry"] = {"added": list(record["abstain_retry"]["sent"]),
+                                               "kept": again["kept"]}
+            record["assist"] = assist_log(assist, final_generation, k_ranked, k_sent)
+            lead = DEFAULTS["abstain"].get("lead_refusal")
+            if (lead and generated.get("answer") and not generated["abstained"]
+                    and lead_refusal(generated["answer"], question)):
+                applies = lead_refusal_applies(lead, record)
+                record["abstain"]["lead_refusal"] = {"matched": True, "applied": applies,
+                                                     "top_score": (record.get("rerank") or {}).get("top_score")}
+                if applies:
+                    generated = dict(generated, abstained=True)
             usage = make_usage(*state["tokens"], embedding_model)
             if generated["abstained"]:
                 # The LLM's own tokens are reported: the call was made (docs/official-submission.md 5).
@@ -2451,6 +3843,10 @@ def _answer(question, request_id, started, state):
                             evidence = cited_evidence(evidence, cited_from, generated["cited"])
                         order["applied"] = True
                     record["evidence_order"] = order
+                # after the cited pages were matched on the LLM's own text; evidence / usage unchanged
+                text, note_info = apply_out_of_scope_note(text, result["targets"], result["others"])
+                if note_info is not None:
+                    record["out_of_scope_note"] = note_info
             else:
                 kind = "guide_after_generation_error"     # error only in the log, not in the answer
         if text is None:

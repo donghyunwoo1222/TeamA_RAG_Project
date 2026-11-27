@@ -45,5 +45,6 @@
 !/artifacts/compound_summary.md
 !/artifacts/compound_preflight.md
 !/artifacts/compound_review.md
+!/artifacts/stage5_*.md
 /.venv/
 __pycache__/
