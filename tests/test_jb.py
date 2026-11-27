@@ -2102,7 +2102,8 @@ class RewriteTest(unittest.TestCase):
 
         searched = []
 
-        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail):
+        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail,
+                            bm25_query=None):
             searched.append((text, set(targets or ())))
             ranked = rankings[text]
             detail.update({"stages": {"bm25": ranked, "vector": ranked, "hybrid": ranked}, "timings": {},
@@ -2301,7 +2302,8 @@ class CompoundTest(unittest.TestCase):
 
         searched = []
 
-        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail):
+        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail,
+                            bm25_query=None):
             searched.append((text, set(targets or ())))
             ranked = rankings[text]
             detail.update({"stages": {"bm25": ranked, "vector": ranked, "hybrid": ranked}, "timings": {},
@@ -2701,7 +2703,8 @@ class RerankTest(unittest.TestCase):
         ranked = list(self.RANKED if ranked is None else ranked)
         self.rerank_calls = []
 
-        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail):
+        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail,
+                            bm25_query=None):
             detail.update({"stages": {"bm25": ranked, "vector": ranked, "hybrid": ranked}, "timings": {},
                            "components": {}})
             return ranked
@@ -3656,7 +3659,8 @@ class DocHintTest(unittest.TestCase):
     def run_search(self, question, config, embed_ok=True):
         import numpy as np
 
-        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail):
+        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail,
+                            bm25_query=None):
             self.assertEqual(targets, {"DCP-T730DW"})             # model filter untouched by the hint
             ranked = list(self.RANKED)
             detail.update({"stages": {"bm25": ranked, "vector": ranked, "hybrid": ranked}, "timings": {},
@@ -4276,6 +4280,416 @@ class BrochureListNoteTest(unittest.TestCase):
                 patch.object(jb, "cite_mode", return_value=False):
             jb.llm_answer(self.Q, evidence, parents, self.TARGETS, record, time.perf_counter())
         self.assertTrue(record["generation"]["brochure_list_note"])
+
+    def test_index_record_without_split_method(self):
+        """The index payload has no split_method: section_path tells a spec-table chunk."""
+        spec = {k: v for k, v in self.spec().items() if k != "split_method"}
+        self.assertTrue(jb.is_brochure_spec(spec))
+        self.assertFalse(jb.is_brochure_spec(dict(spec, section_path=["제품 브로슈어", "p.4"])))
+        user, info = self.build(parents={"bro": spec})
+        self.assertTrue(info["brochure_list_note"])
+
+
+class SpecMainRowTest(unittest.TestCase):
+    """DEFAULTS["spec_main_row"] (11/27, BRO-38): a brochure spec-table parent in the LLM evidence brings the same
+    page's "#main" parent (기능 row) to the end of the evidence."""
+
+    Q = "DCP-T730DW는 팩스를 보낼 수 있나요?"
+    TARGETS = {"DCP-T730DW"}
+
+    @staticmethod
+    def bro(pid, page, models, text):
+        # index-like record: no split_method (compact_chunk), section_path marks the spec table
+        return {"chunk_id": pid, "document_id": INK, "parent_chunk_id": None, "title": "사양",
+                "section_path": ["제품 브로슈어 사양표", "사양"], "pdf_page_start": page, "pdf_page_end": page,
+                "printed_page_start": None, "applicable_models": list(models), "text": text}
+
+    def parents(self):
+        rows = [parent("MAN#p10#01", 10, "팩스", "팩스 설정"),
+                self.bro(f"{INK}#p6#paper", 6, ["DCP-T730DW"], "| 항목 | DCP-T730DW |\n| 양면 인쇄 | 자동 |"),
+                self.bro(f"{INK}#p6#main", 6, ["DCP-T730DW"],
+                         "[제품 브로슈어 사양표 · BRO-INKJET-T830 p.6] 주요 사양\n| 항목 | DCP-T730DW |\n|---|---|\n"
+                         "| 기능 | 인쇄, 스캔, 복사 |"),
+                self.bro(f"{INK}#p7#paper", 7, ["DCP-T830DW", "MFC-T930DW"], "| 양면 인쇄 | 자동 | 자동 |"),
+                self.bro(f"{INK}#p7#fax", 7, ["MFC-T930DW"], "| 팩스 | 33.6 kbps |"),
+                self.bro(f"{INK}#p7#main", 7, ["DCP-T830DW", "MFC-T930DW"],
+                         "| 기능 | 인쇄, 스캔, 복사 | 인쇄, 스캔, 복사, 팩스 |")]
+        return {p["chunk_id"]: p for p in rows}
+
+    @staticmethod
+    def evidence(*pids):
+        return [{"parent_chunk_id": pid, "document_id": pid.split("#")[0], "pdf_page": n}
+                for n, pid in enumerate(pids, 1)]
+
+    def rows(self, pids, targets=None, **defaults):
+        with patch.dict(jb.DEFAULTS, defaults):
+            out, added = jb.spec_main_rows(self.evidence(*pids), self.parents(),
+                                           self.TARGETS if targets is None else targets)
+        return [i["parent_chunk_id"] for i in out], [i["parent_chunk_id"] for i in added]
+
+    def test_default_on(self):
+        self.assertIs(jb.DEFAULTS["spec_main_row"], True)
+        self.assertIn("spec_main_row", jb.ASSIST_KEYS)
+
+    # (a)
+    def test_main_appended_at_end(self):
+        ids, added = self.rows(["MAN#p10#01", f"{INK}#p6#paper"])
+        self.assertEqual(ids, ["MAN#p10#01", f"{INK}#p6#paper", f"{INK}#p6#main"])
+        self.assertEqual(added, [f"{INK}#p6#main"])
+        # two question models on p.7: one "#main" for the page, even with two spec parents of that page
+        ids, added = self.rows([f"{INK}#p7#paper", f"{INK}#p7#fax"], targets={"DCP-T830DW", "MFC-T930DW"})
+        self.assertEqual(added, [f"{INK}#p7#main"])
+        self.assertEqual(ids[-1], f"{INK}#p7#main")
+        # one per page, at most SPEC_MAIN_MAX
+        _ids, added = self.rows([f"{INK}#p6#paper", f"{INK}#p7#paper"], targets={"DCP-T730DW", "DCP-T830DW"})
+        self.assertEqual(added, [f"{INK}#p6#main", f"{INK}#p7#main"])
+        _out, more = jb.spec_main_rows(self.evidence(f"{INK}#p6#paper", f"{INK}#p7#paper"), self.parents(),
+                                       {"DCP-T730DW", "DCP-T830DW"}, limit=1)
+        self.assertEqual([i["parent_chunk_id"] for i in more], [f"{INK}#p6#main"])
+
+    # (b)
+    def test_main_already_sent(self):
+        pids = [f"{INK}#p6#main", "MAN#p10#01", f"{INK}#p6#paper"]
+        self.assertEqual(self.rows(pids), (pids, []))
+
+    # (c)
+    def test_other_model_spec(self):
+        pids = ["MAN#p10#01", f"{INK}#p7#paper"]
+        self.assertEqual(self.rows(pids), (pids, []))                  # p.7 table: no DCP-T730DW column
+        self.assertEqual(self.rows([f"{INK}#p7#fax"], targets={"DCP-T830DW", "DCP-T730DW"}),
+                         ([f"{INK}#p7#fax"], []))                        # fax row: MFC-T930DW only
+        self.assertEqual(self.rows([f"{INK}#p6#paper"], targets=set()), ([f"{INK}#p6#paper"], []))
+
+    # (d)
+    def test_no_brochure_evidence(self):
+        self.assertEqual(self.rows(["MAN#p10#01"]), (["MAN#p10#01"], []))
+
+    # (e)
+    def test_off(self):
+        pids = ["MAN#p10#01", f"{INK}#p6#paper"]
+        self.assertEqual(self.rows(pids, spec_main_row=False), (pids, []))
+        _resp, record, llm = self.run_answer({"spec_main_row": False})
+        self.assertNotIn("spec_main_row", record)
+        self.assertNotIn("spec_main_row", record["assist"])
+        self.assertNotIn("인쇄, 스캔, 복사", llm.calls[0][0][1]["content"])
+        self.assertFalse(record["generation"]["brochure_list_note"])
+
+    # (f)
+    def test_added_main_turns_list_note_on(self):
+        parents = self.parents()
+        evidence = self.evidence("MAN#p10#01", f"{INK}#p6#paper")
+        with patch.object(jb, "cite_mode", return_value=False):
+            self.assertFalse(jb.build_messages(self.Q, evidence, parents, self.TARGETS)[1]["brochure_list_note"])
+            evidence, _ = jb.spec_main_rows(evidence, parents, self.TARGETS)
+            messages, info = jb.build_messages(self.Q, evidence, parents, self.TARGETS)
+        self.assertTrue(info["brochure_list_note"])
+        self.assertTrue(messages[1]["content"].endswith(jb.BROCHURE_LIST_NOTE))
+
+    def run_answer(self, overrides=None):
+        index = FakeIndex(list(self.parents().values()))
+        ranked = [(1, 0.05), (0, 0.04), (3, 0.03)]                    # p6#paper, MAN, p7#paper
+        llm = FakeLLM("팩스는 기능 목록에 없습니다.")
+        self.logged = []
+        with patch.dict(jb.DEFAULTS, {"router": None, "followup": None, **(overrides or {})}), \
+                patch.object(jb, "LLM_EVIDENCE_K", 2), \
+                patch.object(jb, "run_search", return_value=fake_result(index, ranked)), \
+                patch.object(jb, "write_log", side_effect=self.logged.append), \
+                patch.object(jb, "GENERATION", True), patch("pipelines.jb.generate.generate", llm):
+            response = jb.answer(self.Q)
+        return response, self.logged[-1], llm
+
+    def test_answer_flow_and_log(self):
+        _resp, record, llm = self.run_answer()
+        content = llm.calls[0][0][1]["content"]
+        self.assertIn("| 기능 | 인쇄, 스캔, 복사 |", content)
+        self.assertLess(content.index("팩스 설정"), content.index("| 기능 | 인쇄, 스캔, 복사 |"))   # at the end
+        self.assertEqual(record["spec_main_row"], {"added": [f"{INK}#p6#main"]})
+        self.assertEqual(record["assist"]["spec_main_row"], {"added": [f"{INK}#p6#main"], "cited": []})
+        self.assertTrue(record["generation"]["brochure_list_note"])
+        self.assertEqual(record["llm_k"].get("k_sent", record["llm_k"]["k"]), 2)   # not counted in the extra slots
+
+
+class QuestionIntentTest(unittest.TestCase):
+    """Stage-5 WP4: question_intent rules and DEFAULTS["intent"] (off by default)."""
+
+    def test_intent_rules(self):
+        cases = {
+            "MFC-L2885DW의 인쇄 방법은 무엇입니까?": "principle",
+            "DCP-T830DW는 어떤 방식의 프린터입니까?": "principle",
+            "DCP-T730DW를 WPA3-SAE 공유기에 수동으로 연결하려는데, 암호화 방식은 무엇을 고르면 되나요?": "procedure",
+            "DCP-L2605DW에서 문자를 어떤 버튼과 누르는 방식으로 선택하나요?": "procedure",
+            "MFC-L2885DW 원격 접속 코드는 몇 자리로 정하고, 쓰면 안 되는 번호도 있나요?": "spec",
+            "DCP-T830DW 와이파이 연결이 안 돼서 보고서를 뽑으려는데 어떻게 하나요?": "trouble",
+            "MFC-T930DW 용지함의 최대 용량은?": "spec",
+        }
+        for question, intent in cases.items():
+            self.assertEqual(jb.question_intent(question), intent, question)
+
+    def test_off_by_default(self):
+        self.assertIsNone(jb.DEFAULTS.get("intent"))
+        self.assertEqual(jb.intent_notes("MFC-L2885DW의 인쇄 방법은 무엇입니까? 그리고 속도는?"), [])
+        self.assertEqual(jb.intent_rerank_query("MFC-L2885DW의 인쇄 방법은 무엇입니까?"),
+                         "MFC-L2885DW의 인쇄 방법은 무엇입니까?")
+
+    def test_notes_and_rerank_query(self):
+        with patch.dict(jb.DEFAULTS, {"intent": {"hint": True, "items": True, "rerank": True}}):
+            q = "MFC-L2885DW의 인쇄 방법은 무엇입니까?"
+            self.assertEqual(jb.intent_notes(q), [jb.INTENT_NOTES["principle"]])
+            self.assertTrue(jb.intent_rerank_query(q).endswith(" 사양 방식 유형"))
+            two = "DCP-T530DW와 DCP-T835DW의 수동 급지 최대 매수는?"
+            self.assertEqual(jb.intent_notes(two, n_models=2), [jb.ITEMS_NOTE])   # spec: no intent line
+            self.assertEqual(jb.intent_notes("MFC-T930DW 용지함의 최대 용량은?", n_models=1), [])
+
+
+class AbstainRetryTest(unittest.TestCase):
+    """DEFAULTS["abstain_retry"] (2026-11-27): a first [NO_ANSWER] gets one more answer call over the next
+    parents of the search ranking. FakeIndex / FakeLLM only (no API)."""
+
+    Q = "DCP-T730DW 용지 걸림은 어떻게 해결하나요?"
+    CONFIG = {"next": 4, "depth": 20}
+
+    class SeqLLM(FakeLLM):
+        def __init__(self, texts, input_tokens=100, output_tokens=20):
+            super().__init__(input_tokens=input_tokens, output_tokens=output_tokens)
+            self.texts = list(texts)
+
+        def __call__(self, messages, **options):
+            self.text = self.texts[min(len(self.calls), len(self.texts) - 1)]
+            return super().__call__(messages, **options)
+
+    def result(self, n=10, **kwargs):
+        index = FakeIndex([parent(f"MAN#p{10 + i}#01", 10 + i, f"절 {i}") for i in range(n)])
+        return fake_result(index, [(i, 0.05 - i * 0.001) for i in range(n)], **kwargs)
+
+    def run_answer(self, result, texts, config=CONFIG, question=Q, **overrides):
+        self.logged = []
+        llm = self.SeqLLM(texts)
+        with patch.object(jb, "run_search", return_value=result), \
+                patch.object(jb, "write_log", side_effect=self.logged.append), \
+                patch.object(jb, "GENERATION", True), patch("pipelines.jb.generate.generate", llm), \
+                patch.dict(jb.DEFAULTS, {"router": None, "followup": None, "abstain_retry": config, **overrides}):
+            response = jb.answer(question)
+        return response, llm, self.logged[-1]
+
+    @staticmethod
+    def pages(llm, call):
+        return [int(p) for p in re.findall(r"PDF (\d+)쪽", llm.calls[call][0][-1]["content"])]
+
+    def test_default(self):
+        self.assertEqual(jb.DEFAULTS["abstain_retry"], {"next": 4, "depth": 20})
+        self.assertIn("abstain_retry", jb.ASSIST_KEYS)
+
+    def test_second_call_with_next_parents_is_kept(self):            # (a)
+        response, llm, record = self.run_answer(self.result(), ["[NO_ANSWER]", "6쪽의 순서로 꺼냅니다.\n근거: [2]"])
+        self.assertEqual(len(llm.calls), 2)
+        self.assertEqual(self.pages(llm, 0), [10, 11, 12, 13])
+        self.assertEqual(self.pages(llm, 1), [14, 15, 16, 17])                 # next 4 in rank order
+        self.assertEqual(llm.calls[0][0][0], llm.calls[1][0][0])               # same system prompt
+        self.assertEqual(llm.calls[0][1].get("reasoning_effort"), llm.calls[1][1].get("reasoning_effort"))
+        self.assertFalse(response["abstained"])
+        self.assertEqual(response["answer"], "6쪽의 순서로 꺼냅니다.")
+        self.assertEqual(response["evidence"][0]["pdf_page"], 15)               # cited parent of the 2nd call
+        self.assertEqual(record["abstain_reason"], None)
+        info = record["abstain_retry"]
+        self.assertEqual({k: info[k] for k in ("ran", "sent", "kept", "input_tokens", "output_tokens", "error")},
+                         {"ran": True, "sent": [f"MAN#p{p}#01" for p in range(14, 18)], "kept": True,
+                          "input_tokens": 100, "output_tokens": 20, "error": None})
+        self.assertIsInstance(info["seconds"], float)
+        self.assertEqual(record["assist"]["abstain_retry"],
+                         {"added": [f"MAN#p{p}#01" for p in range(14, 18)], "kept": True, "cited": ["MAN#p15#01"]})
+        self.assertEqual((response["usage"]["input_tokens"], response["usage"]["output_tokens"]), (200, 40))
+
+    def test_second_answer_gets_out_of_scope_note_and_lead_refusal(self):
+        result = self.result(others=("HL-L2460DW",))
+        response, _llm, record = self.run_answer(result, ["[NO_ANSWER]", "6쪽의 순서로 꺼냅니다."])
+        self.assertTrue(record["abstain_retry"]["kept"])
+        self.assertIn("out_of_scope_note", record)
+        self.assertNotEqual(response["answer"], "6쪽의 순서로 꺼냅니다.")      # note added after the answer
+        with patch.object(jb, "lead_refusal", return_value=True), \
+                patch.object(jb, "lead_refusal_applies", return_value=True):
+            response, _llm, record = self.run_answer(self.result(), ["[NO_ANSWER]", "6쪽의 순서로 꺼냅니다."],
+                                                     abstain={**jb.DEFAULTS["abstain"], "lead_refusal": True})
+        self.assertTrue(record["abstain_retry"]["kept"])
+        self.assertTrue(response["abstained"])
+        self.assertEqual(record["abstain_reason"], "llm_no_answer")
+
+    def test_second_no_answer_keeps_abstention(self):                # (b)
+        response, llm, record = self.run_answer(self.result(), ["[NO_ANSWER]", "[NO_ANSWER]"])
+        self.assertEqual(len(llm.calls), 2)
+        self.assertTrue(response["abstained"])
+        self.assertEqual((record["answer_kind"], record["abstain_reason"]), ("llm_abstain", "llm_no_answer"))
+        self.assertEqual(response["evidence"], [])
+        self.assertEqual((response["usage"]["input_tokens"], response["usage"]["output_tokens"]), (200, 40))
+        self.assertTrue(record["abstain_retry"]["ran"])
+        self.assertFalse(record["abstain_retry"]["kept"])
+        self.assertEqual(record["assist"]["abstain_retry"]["kept"], False)
+
+    def test_no_new_parent_no_call(self):                             # (c)
+        response, llm, record = self.run_answer(self.result(n=4), ["[NO_ANSWER]", "답"])
+        self.assertEqual(len(llm.calls), 1)
+        self.assertTrue(response["abstained"])
+        self.assertEqual(record["abstain_retry"]["skipped"], "no_new_parent")
+        self.assertFalse(record["abstain_retry"]["ran"])
+        self.assertNotIn("abstain_retry", record["assist"])
+        self.assertEqual((response["usage"]["input_tokens"], response["usage"]["output_tokens"]), (100, 20))
+        # depth limits the ranking read: the 5th parent is past depth 4
+        _response, llm, record = self.run_answer(self.result(), ["[NO_ANSWER]", "답"], config={"next": 4, "depth": 4})
+        self.assertEqual(len(llm.calls), 1)
+        self.assertEqual(record["abstain_retry"]["skipped"], "no_new_parent")
+
+    def test_first_answer_no_call(self):                              # (d)
+        response, llm, record = self.run_answer(self.result(), ["순서대로 꺼냅니다.", "[NO_ANSWER]"])
+        self.assertEqual(len(llm.calls), 1)
+        self.assertFalse(response["abstained"])
+        self.assertNotIn("abstain_retry", record)
+
+    def test_score_and_scope_abstentions_no_call(self):               # (e)
+        for result in (self.result(signal=-1.0), self.result(targets=(), others=("HL-L2460DW",))):
+            response, llm, record = self.run_answer(result, ["[NO_ANSWER]"])
+            self.assertEqual(llm.calls, [])
+            self.assertIn(record["abstain_reason"], ("low_score", "out_of_scope"))
+            self.assertNotIn("abstain_retry", record)
+
+    def test_compound_no_call(self):                                  # (f)
+        part1 = [parent(f"A#p{p}#01", p, f"항목1 {p}") for p in range(10, 25)]
+        part2 = [parent(f"A#p{p}#01", p, f"항목2 {p}") for p in range(30, 45)]
+        index = FakeIndex(part1 + part2)
+        picks, owners = jb.round_robin_pick([[f"A#p{p}#01" for p in range(10, 25)],
+                                             [f"A#p{p}#01" for p in range(30, 45)]], jb.SEARCH_K, 2)
+        pos = {c["chunk_id"]: i for i, c in enumerate(index.chunks)}
+        result = fake_result(index, [(pos[pid], 0.03) for pid, _p, _ph in picks])
+        result["record"]["compound"] = {}
+        result["compound"] = {"part_ranked": [[(i, 0.03) for i in range(15)], [(15 + i, 0.03) for i in range(15)]],
+                              "min_pages_per_part": 1,
+                              "owners": {pid: sorted(q + 1 for q in owners[pid]) for pid, _p, _ph in picks}}
+        response, llm, record = self.run_answer(result, ["[NO_ANSWER]", "답"], question="가와 나는?")
+        self.assertEqual(len(llm.calls), 1)
+        self.assertTrue(response["abstained"])
+        self.assertNotIn("abstain_retry", record)
+
+    def test_budget_no_call(self):                                    # (g)
+        with patch.object(jb, "RETRY_MIN_LEFT_S", jb.QUESTION_BUDGET_S + 1):
+            response, llm, record = self.run_answer(self.result(), ["[NO_ANSWER]", "답"])
+        self.assertEqual(len(llm.calls), 1)
+        self.assertTrue(response["abstained"])
+        self.assertEqual(record["abstain_retry"]["skipped"], "budget")
+        self.assertFalse(record["abstain_retry"]["ran"])
+
+    def test_off_unchanged(self):                                     # (h)
+        response, llm, record = self.run_answer(self.result(), ["[NO_ANSWER]", "답"], config=None)
+        self.assertEqual(len(llm.calls), 1)
+        self.assertTrue(response["abstained"])
+        self.assertNotIn("abstain_retry", record)
+        self.assertNotIn("abstain_retry", record["assist"])
+        self.assertEqual((response["usage"]["input_tokens"], response["usage"]["output_tokens"]), (100, 20))
+
+
+class QuerySynonymsTest(unittest.TestCase):
+    """DEFAULTS["query_synonyms"] (BM25 query of the main search) and the brochure photo route words."""
+
+    P15 = "DCP-T530DW 잉크병을 한 번 뜯은 뒤에는 얼마 안에 다 써야 하나요?"
+    PLAIN = "DCP-T530DW 잉크병 보관 온도는 얼마인가요?"
+    BRO04 = ("제품 사진 위에 Wireless 표시가 있고, 아래 특징 목록에는 팩스와 1.8인치 컬러 LCD가 함께 적힌 잉크젯 "
+             "모델은 무엇인가요? 같은 사진 위의 나머지 배지도 알려 주세요.")
+
+    def run_search(self, question, on=True):
+        """(record, [(query, bm25_query)]) of jb.run_search with a fake index and search_question."""
+        import numpy as np
+
+        searched = []
+
+        def search_question(retriever, text, chunks, parents, targets, k, vector, multi_model, detail,
+                            bm25_query=None):
+            searched.append((text, bm25_query))
+            ranked = [(0, 0.03)]
+            detail.update({"stages": {"bm25": ranked, "vector": ranked, "hybrid": ranked}, "timings": {},
+                           "components": {}})
+            return ranked
+
+        with patch.dict(jb.DEFAULTS, {"rewrite": None, "rerank": None, "query_synonyms": on}), \
+                patch.object(jb, "current_index", return_value=RewriteTest.search_index(self)), \
+                patch.object(jb, "embed_question", return_value=(np.array([1.0]), 0.01, None)), \
+                patch("pipelines.jb.retrieve.search_question", search_question):
+            result = jb.run_search(question)
+        return result["record"], searched
+
+    def test_bm25_query_gets_synonym(self):                           # (a)
+        record, searched = self.run_search(self.P15)
+        text, bm25 = searched[0]
+        self.assertIn("개봉", bm25)
+        self.assertTrue(bm25.startswith(self.P15))
+        self.assertEqual(text, self.P15)                  # Vector / rerank / [질문] keep the original question
+        self.assertEqual(record["question"], self.P15)
+        self.assertEqual(record["query_synonyms"], {"added": ["개봉"]})
+
+    def test_other_synonyms_and_inch(self):
+        query, log = jb.bm25_query("뒤쪽 커버를 열기 전에 얼마나 기다려야 하나요?")
+        self.assertTrue(query.endswith("두십시오 식을 때까지"))
+        query, log = jb.bm25_query("무선 연결이 끊긴 상황을 복구하려면?")
+        self.assertEqual(log["added"], ["끊어집니다 복구"])
+        query, log = jb.bm25_query("1.8인치 LCD에 뒤집어 인쇄가 되나요?")
+        self.assertIn('1.8" LCD', query)
+        self.assertTrue(query.endswith("양면 인쇄"))
+        self.assertEqual(log, {"added": ["양면 인쇄"], "replaced": ["인치"]})
+
+    def test_vector_query_unchanged(self):                            # (b)
+        from pipelines.jb import retrieve as rt
+
+        seen = {}
+
+        class Stage:
+            def __init__(self, name):
+                self.name = name
+
+            def search(self, query, mask, k, query_vector=None):
+                seen[self.name] = query
+                return [(0, 1.0)]
+
+        hybrid = rt.HybridRetriever(Stage("bm25"), Stage("vector"))
+        bm25 = jb.bm25_query(self.P15)[0]
+        rt.search_question(hybrid, self.P15, [{"applicable_models": []}], {}, None, 5, [1.0], "union", None,
+                           bm25_query=bm25)
+        self.assertEqual(seen["vector"], self.P15)
+        self.assertEqual(seen["bm25"], bm25)
+        rt.search_question(hybrid, self.P15, [{"applicable_models": []}], {}, None, 5, [1.0], "union", None)
+        self.assertEqual(seen["bm25"], self.P15)          # no bm25_query: same text as before
+
+    def test_no_synonym_unchanged(self):                              # (c)
+        record, searched = self.run_search(self.PLAIN)
+        self.assertEqual(searched[0], (self.PLAIN, self.PLAIN))
+        self.assertEqual(record["query_synonyms"], {"added": []})
+
+    def test_off_unchanged(self):                                     # (f)
+        record, searched = self.run_search(self.P15, on=False)
+        self.assertEqual(searched[0], (self.P15, self.P15))
+        self.assertNotIn("query_synonyms", record)
+
+    def test_brochure_photo_route(self):                              # (d)
+        self.assertIn("brochure", jb.route_names(self.BRO04, {"routes": ["qsg", "brochure"]}))
+        self.assertEqual(jb.page_refs(self.BRO04), [])    # photo words alone are not a page reference
+
+    def test_icon_not_brochure(self):                                 # (e)
+        question = "HL-L2464DW 제어판의 아이콘이 깜박이면 무엇을 확인해야 하나요?"
+        self.assertNotIn("brochure", jb.route_names(question, {"routes": ["qsg", "brochure"]}))
+
+    def test_route_query_keeps_photo_words(self):
+        import types
+
+        queries = []
+
+        class Bm25:
+            def search(self, query, mask, k):
+                queries.append(query)
+                return []
+
+        chunks = [{"chunk_id": "BRO-INKJET-T830#p4", "document_id": "BRO-INKJET-T830",
+                   "applicable_models": ["MFC-T930DW"]}]
+        index = types.SimpleNamespace(chunks=chunks, parents={}, bm25=Bm25(), vector=None)
+        jb.route_search("잉크젯 브로슈어 " + self.BRO04, index, [], None, {"routes": ["brochure"]})
+        self.assertNotIn("브로슈어", queries[0])
+        self.assertIn("사진 위", queries[0])
+        self.assertIn("배지", queries[0])
+        self.assertIn("특징 목록", queries[0])
 
 
 if __name__ == "__main__":
