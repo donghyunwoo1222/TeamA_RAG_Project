@@ -3326,8 +3326,9 @@ class BrochureChunkTest(unittest.TestCase):
         lines = [H("DCP-T236", 72, 667, 14), B("150매 표준 용지함", 43, 690, 11),
                  H("DCP-T730DW", 257, 667, 14), B("150매 표준 용지함", 235, 690, 11),
                  H("잉크 세트 제공", 43, 100, 15), B("흑백 7,500매#까지 인쇄", 43, 118, 8)]
-        children, parent, excluded, review = build_promo_page(
-            "BRO-INKJET-T830", 4, lines, [(6, {"#": "모델에 따라 제공 잉크 수량이 다릅니다."})])
+        with patch.dict("pipelines.jb.brochure.PHOTO_BADGES", clear=True):  # 배지 검사는 별도 테스트
+            children, parent, excluded, review = build_promo_page(
+                "BRO-INKJET-T830", 4, lines, [(6, {"#": "모델에 따라 제공 잉크 수량이 다릅니다."})])
         ids = {c["chunk_id"]: c for c in children}
         self.assertEqual(ids["BRO-INKJET-T830#p4#models#DCP-T730DW"]["applicable_models"], ["DCP-T730DW"])
         self.assertNotIn("DCP-T236", parent["text"])
@@ -3337,6 +3338,68 @@ class BrochureChunkTest(unittest.TestCase):
         self.assertEqual(ink["applicable_models"], ["DCP-T730DW"])  # 그 쪽에 나온 대상 모델
         self.assertIn("# 모델에 따라 제공 잉크 수량이 다릅니다.", ink["text"])
         self.assertEqual(ink["footnotes"][0]["page"], 6)
+
+    BADGE_LINE = "제품 사진 위 배지: ADF(자동 문서 급지대), Wireless(무선), Duplex(양면 인쇄)"
+
+    def model_list_page(self, models):
+        from pipelines.jb.brochure import PLine
+        H = lambda t, x, y, s=14: PLine(t, x, y, x + 8 * len(t), y + 20, size=s, head=True)
+        B = lambda t, x, y, s=11: PLine(t, x, y, x + 6 * len(t), y + 20, size=s)
+        lines = []
+        for i, m in enumerate(models):
+            x = 43 + 130 * i
+            lines += [H(m, x, 667), B("150매 표준 용지함", x, 690)]
+        return lines
+
+    def test_photo_badges_on_p4_target_model_features(self):
+        from pipelines.jb.brochure import build_promo_page
+        targets = ["DCP-T730DW", "DCP-T830DW", "MFC-T930DW"]
+        children, parent, excluded, _ = build_promo_page(
+            "BRO-INKJET-T830", 4, self.model_list_page(["DCP-T236"] + targets), [])
+        ids = {c["chunk_id"]: c for c in children}
+        for m in targets:
+            with self.subTest(model=m):
+                c = ids[f"BRO-INKJET-T830#p4#models#{m}"]
+                self.assertTrue(c["text"].endswith("\n150매 표준 용지함\n" + self.BADGE_LINE))
+                self.assertEqual(c["embed_text"], c["text"])
+        # 대상이 아닌 모델은 제외 목록에 그대로, 배지 없음
+        self.assertEqual([e["column_models"] for e in excluded], [["DCP-T236"]])
+        self.assertNotIn("배지", excluded[0]["text"])
+        # 다른 쪽(같은 모델 목록)에는 배지 없음
+        children, _, _, _ = build_promo_page(
+            "BRO-INKJET-T830", 2, self.model_list_page(["DCP-T236"] + targets), [])
+        self.assertTrue(children)
+        self.assertFalse(any(self.BADGE_LINE in c["text"] for c in children))
+
+    def test_photo_badges_missing_model_raises(self):
+        from pipelines.jb.brochure import BrochureError, build_promo_page
+        with self.assertRaisesRegex(BrochureError, "MFC-T930DW"):
+            build_promo_page("BRO-INKJET-T830", 4,
+                             self.model_list_page(["DCP-T730DW", "DCP-T830DW"]), [])
+
+    @unittest.skipUnless((jb.DATA_DIR / "BRO-INKJET-T830.pdf").is_file(), "BRO-INKJET-T830.pdf not present")
+    def test_photo_badges_real_pdf(self):
+        import pymupdf
+        from pipelines.jb import brochure
+        doc = "BRO-INKJET-T830"
+        pdf = pymupdf.open(jb.DATA_DIR / f"{doc}.pdf")
+        chunks, excluded = [], []
+        for p in brochure.PROMO_PAGES[doc]:
+            c, par, ex, _ = brochure.build_promo_page(doc, p, brochure.promo_lines(pdf[p - 1]), [])
+            chunks += c + ([par] if par else [])
+            excluded += ex
+        with_badge = sorted(c["chunk_id"] for c in chunks if self.BADGE_LINE in c["text"])
+        want = [f"{doc}#p4#models#{m}" for m in ("DCP-T730DW", "DCP-T830DW", "MFC-T930DW")]
+        # 쪽 부모는 자식 text를 모으므로 4쪽 부모에도 들어간다. 그 밖의 청크에는 없음
+        self.assertEqual(with_badge, sorted(want + [f"{doc}#p4"]))
+        for cid in want:
+            c = next(x for x in chunks if x["chunk_id"] == cid)
+            self.assertTrue(c["text"].endswith("\n" + self.BADGE_LINE))
+            self.assertEqual(c["embed_text"], c["text"])
+        p2 = sorted(e["column_models"][0] for e in excluded
+                    if e["pdf_page"] == 2 and e["kind"] == "model_features")
+        self.assertEqual(p2, ["DCP-T236", "DCP-T436W", "DCP-T536DW"])
+        self.assertFalse(any("배지" in e["text"] for e in excluded))
 
     def test_cover_tags_all_targets_and_plus_after_paper_size(self):
         from pipelines.jb.brochure import PLine, build_promo_page

@@ -532,6 +532,12 @@ SECTION_SLUG = {
 MAIN_SECTION = "주요 사양"
 SPEC_LABEL = "제품 브로슈어 사양표"
 PROMO_LABEL = "제품 브로슈어"
+# 제품 사진 위 배지(이미지라 텍스트로 추출되지 않음). 2026-11-27 PDF 4쪽 렌더링으로 사람이 확인.
+# (문서, 쪽) → {모델: [배지]}. 적힌 모델의 특징 목록이 그 쪽에 없으면 BrochureError(PDF 변경 감지).
+PHOTO_BADGES = {("BRO-INKJET-T830", 4): {"DCP-T730DW": ["ADF", "Wireless", "Duplex"],
+                                          "DCP-T830DW": ["ADF", "Wireless", "Duplex"],
+                                          "MFC-T930DW": ["ADF", "Wireless", "Duplex"]}}
+BADGE_GLOSS = {"ADF": "자동 문서 급지대", "Wireless": "무선", "Duplex": "양면 인쇄"}
 EXTRA_CHUNK_FIELDS = ("doc_type", "content_kind", "footnotes")
 WARN_TOKENS = 400
 # 표지 배지처럼 줄 순서가 깨지는 곳의 고친 글(검토표에 남김)
@@ -833,6 +839,10 @@ def build_promo_page(doc_id, pno, lines, doc_notes):
             chunk_id=f"{pid}#b{n}", doc_id=doc_id, parent_id=pid, title=title,
             section_path=[PROMO_LABEL, title], page=pno, models=models, text=text,
             split_method=f"brochure_{b['kind']}", kind=b["kind"], footnotes=fn))
+    badges = PHOTO_BADGES.get((doc_id, pno), {})
+    missing = [m for m in badges if m not in {h.text for h, _, _ in lists}]
+    if missing:
+        raise BrochureError(f"{doc_id} p.{pno} 배지 대상 모델의 특징 목록이 쪽에 없음: {missing}")
     for h, its, sec in lists:
         body = " / ".join(l.text for l in its)
         if h.text not in targets:
@@ -842,6 +852,9 @@ def build_promo_page(doc_id, pno, lines, doc_notes):
             continue
         title = " > ".join(t for t in (sec, f"{h.text} 주요 특징") if t)
         text = f"[{h.text} {PROMO_LABEL}] {title}\n{body}"
+        if h.text in badges:
+            text += "\n제품 사진 위 배지: " + ", ".join(
+                f"{b}({BADGE_GLOSS[b]})" for b in badges[h.text])
         children.append(chunk_record(
             chunk_id=f"{pid}#models#{h.text}", doc_id=doc_id, parent_id=pid, title=title,
             section_path=[PROMO_LABEL, title], page=pno, models=[h.text], text=text,
