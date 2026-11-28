@@ -425,9 +425,9 @@ DEFAULTS = {
     # 내부의 코로나 와이어를 청소합니다" -> "코로나 와이어 청소" p.520); record["chain_link"]["actions"].
     # None = off. Log: record["chain_link"] (chain_links()), record["assist"]["chain_link"] {"added", "covered"}.
     "chain_link": {"max_added": 1},
-    # Chain note (11/27): when chain_link added a parent to the LLM evidence (an evidence item with
-    # "chain_link_of"), build_messages() appends CHAIN_NOTE at the end of the user message (after QSG_TROUBLE_NOTE).
-    # False = off. Log: record["generation"]["chain_note"].
+    # Chain note (11/27): when chain_link or prereq_link added a parent to the LLM evidence (an evidence item with
+    # "chain_link_of" / "prereq_of"), build_messages() appends CHAIN_NOTE at the end of the user message (after
+    # QSG_TROUBLE_NOTE). False = off (.env JB_CHAIN_NOTE). Log: record["generation"]["chain_note"].
     "chain_note": True,
     # Query synonyms (11/27): the main search's BM25 query (hybrid BM25 stage, and the BM25 fallback) gets the
     # manual words of QUERY_SYNONYMS and of ASK_SYNONYMS appended ("<n>인치" -> '<n>"' replaced) - bm25_query().
@@ -495,6 +495,7 @@ ENV_SWITCHES = {   # env name -> (DEFAULTS key, kind)
     "JB_TABLE_LABELS": ("table_labels", "switch"),
     "JB_BM25_SLOT": ("bm25_slot", "count"),              # 0 = off, n = BM25 top n parents
     "JB_CHAIN_LINK": ("chain_link", "switch"),
+    "JB_CHAIN_NOTE": ("chain_note", "switch"),
     "JB_SECTION_NEXT": ("section_next", "switch"),
     "JB_PREREQ_LINK": ("prereq_link", "switch"),
     "JB_EVIDENCE_CAP": ("evidence_cap", "count_max"),
@@ -515,7 +516,7 @@ ENV_ON = {   # value for "on" when the DEFAULTS value is off (None / False)
     "prereq_link": {"max_added": 1}, "spec_main_row": True, "query_synonyms": True,
     "page_route": {"max_added": 2}, "router": {"routes": ["qsg", "brochure"], "per_route": 1},
     "followup": {"add": 2}, "abstain_retry": {"next": 4, "depth": 20}, "out_of_scope_note": True,
-    "brochure_list_note": True, "compact_header": True,
+    "brochure_list_note": True, "compact_header": True, "chain_note": True,
 }
 ENV_TRUE, ENV_FALSE = ("1", "on", "true", "yes"), ("0", "off", "false", "no", "none")
 
@@ -1837,7 +1838,8 @@ QSG_TROUBLE_TEXT = "연결이 안 됩니까"
 QSG_TROUBLE_NOTE = ("[참고] 빠른 설정 가이드의 '연결이 안 됩니까?' 안내도 설정·연결 실패 시 조치입니다. 질문이 실패 시 "
                     "조치를 물으면 다른 근거의 조치와 함께 그 안내의 단계(재시작 순서 포함)를 빠짐없이 쓰세요.")
 
-# Chain note (DEFAULTS["chain_note"], 11/27): appended by build_messages() when chain_link added a parent.
+# Chain note (DEFAULTS["chain_note"], 11/27): appended by build_messages() when chain_link or prereq_link
+# added a parent.
 CHAIN_NOTE = ("[참고] 질문이 증상의 조치와 그 조치의 방법을 함께 묻습니다. 문제 해결 표에서 질문 증상에 맞는 조치를 먼저 쓰고, "
               "사용자가 이미 했다고 밝힌 조치는 빼세요. 이어서 그 조치를 다룬 근거의 절차·메뉴·확인할 점을 빠짐없이 쓰세요.")
 
@@ -3985,7 +3987,8 @@ def build_messages(question, evidence, parents, targets, asks=None, owners=None)
         is_qsg_trouble(item.get("_record") or parents.get(item.get("parent_chunk_id"), {})) for item in evidence))
     if trouble_note:
         user = f"{user}\n\n{QSG_TROUBLE_NOTE}"
-    chain_note = bool(DEFAULTS.get("chain_note") and any(item.get("chain_link_of") for item in evidence))
+    chain_note = bool(DEFAULTS.get("chain_note") and any(item.get("chain_link_of") or item.get("prereq_of")
+                                                         for item in evidence))
     if chain_note:
         user = f"{user}\n\n{CHAIN_NOTE}"
     list_note = brochure_list_note(question, evidence, parents, targets)
