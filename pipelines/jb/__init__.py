@@ -2440,11 +2440,14 @@ def section_next(evidence, parents, targets, max_added=1):
 
 def evidence_cap(evidence, k, max_items):
     """(evidence, dropped parent ids): parents beyond `max_items` dropped from the end, keeping the first `k` and
-    the chain_link / prereq_link / section_next items (DEFAULTS["evidence_cap"])."""
+    the chain_link / prereq_link / section_next / bm25_slot items (DEFAULTS["evidence_cap"]). 11/30: the BM25
+    top-1 slot is kept too (P1127-02: the cap dropped p.475#03, the "완전 검게 인쇄됨" table row that chain_link's
+    p.520 cleaning page hangs on, and the answer flipped to [NO_ANSWER] between runs)."""
     items = list(evidence)
     if not max_items or len(items) <= max_items:
         return items, []
-    keep = [pos < k or bool(item.get("chain_link_of") or item.get("prereq_of") or item.get("section_next_of"))
+    keep = [pos < k or bool(item.get("chain_link_of") or item.get("prereq_of") or item.get("section_next_of")
+                            or item.get("bm25_slot"))
             for pos, item in enumerate(items)]
     dropped = []
     for pos in range(len(items) - 1, -1, -1):
