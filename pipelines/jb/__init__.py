@@ -111,6 +111,8 @@ QUIET_MODE_OFF = re.compile(r"(?:정숙|저소음)\s*모드[^.?!]{0,12}?(?:꺼|�
 # with them; answer() reads them back from the index, not from here. BM25 stays in the index for the
 # embedding-failure fallback.
 RETRIEVERS = ("vector", "hybrid")
+# Stage-5 WP8 (11/27): adopted s5f_wp35 = sibling_parents + table_labels (WP3) + evidence_order "cited_span"
+# (WP5), prompt v11 / followup None written from .env. Evidence: artifacts/stage5_summary.md.
 DEFAULTS = {
     "retriever": "hybrid",        # OpenAI: B 1:1 MRR 0.644 vs A 0.598 on the extended set (gap > 0.02 -> B)
     # D′ manual chunks + QSG step chunks + brochure chunks (Dp_qsg_bro, 11/27 after Day-4 FINALIZED; Day-5 adds
@@ -172,7 +174,9 @@ DEFAULTS = {
     # the cite rule). Default since 11/26 (token budget ~2,000 per question; user decision, not measured yet).
     # "v8" = v6 + rule 10 (value with its standard / condition) + rule 11 (off-target model). Default since
     # 11/27 (user decision with evidence_page / doc_hint / sibling_parents / table_labels, not measured yet).
-    "prompt_version": "v8",
+    # "v11" (410db58, v10 rules merged, 669 tokens) was set by JB_PROMPT_VERSION in .env; written here at
+    # stage-5 WP8 so the code default is the measured one (artifacts/stage5_summary.md).
+    "prompt_version": "v11",
     # Parents sent to the LLM (D1 review: D1-06 / D1-07 / D1-30). The LLM gets the top k DISTINCT PARENTS
     # in rank order; the response evidence stays the top EVIDENCE_K distinct pages. Before, the LLM got the
     # page-deduplicated 5, so a second parent on an already listed page was dropped (D1-06: the 470 W row
@@ -273,7 +277,8 @@ DEFAULTS = {
     # ("[초기 설정] > [스테이션 ID]"). Skipped with less than RETRY_MIN_LEFT_S left. None = off.
     # Since 2026-11-27 also skipped when record["chain_link"]["added"] is not empty (record["followup"] =
     # {"skipped": "chain_link"}): the chain link already added the procedure parents.
-    "followup": {"add": 2},
+    # None since stage-5 WP8 (was JB_FOLLOWUP=off in .env from 11/27; artifacts/stage5_summary.md).
+    "followup": None,
     # Abstain retry (2026-11-27): when the first answer call ends in [NO_ANSWER] (generated["abstained"]), the
     # answer LLM is called once more over the next parents of the search ranking: the parents of the top
     # "depth" ranked chunks, in rank order, that were not in the first call's evidence, at most "next" of them
@@ -293,7 +298,12 @@ DEFAULTS = {
     # slots are filled in retrieval order (page dedup, EVIDENCE_K cap). No / malformed line, LLM or score
     # abstention -> retrieval order. Read at answer time. Comparison: artifacts/stage4_cited_evidence.md.
     # Default "cited_first" since stage-4 Step 7 (artifacts/stage4_summary.md).
-    "evidence_order": "cited_first",
+    # "cited_span" (stage-5, off) = cited_first, then the other pages of cited multi-page parents (up to
+    # SPAN_EXTRA_PAGES each) before the retrieval fill (artifacts/stage5_evidence.md). Compound: as cited_first.
+    # "cited_span" since stage-5 WP8 (artifacts/stage5_summary.md: s5f_wp35 vs s5f_base, 3 runs x 262 questions,
+    # Evidence@5 0.772 -> 0.790, estimate 79.9 -> 80.2).
+    "evidence_order": "cited_span",
+    "vector_backend": "numpy",  # stage-5 WP6: "chroma" = Hybrid Vector stage via vectordb.py (artifacts/stage5_vectordb.md)
     # Same-question cache (stage-4 Step 4, pipelines/jb/cache.py; data/.cache/jb/, never data/.indexes/jb/).
     # query_embedding: key (normalised question, embedding model, index_run_id). answer: key (normalised
     # question, index_run_id, prompt version + hash, config hash) -> whole response; a hit sends tokens 0 and
@@ -415,9 +425,9 @@ DEFAULTS = {
     # 내부의 코로나 와이어를 청소합니다" -> "코로나 와이어 청소" p.520); record["chain_link"]["actions"].
     # None = off. Log: record["chain_link"] (chain_links()), record["assist"]["chain_link"] {"added", "covered"}.
     "chain_link": {"max_added": 1},
-    # Chain note (11/27): when chain_link added a parent to the LLM evidence (an evidence item with
-    # "chain_link_of"), build_messages() appends CHAIN_NOTE at the end of the user message (after QSG_TROUBLE_NOTE).
-    # False = off. Log: record["generation"]["chain_note"].
+    # Chain note (11/27): when chain_link or prereq_link added a parent to the LLM evidence (an evidence item with
+    # "chain_link_of" / "prereq_of"), build_messages() appends CHAIN_NOTE at the end of the user message (after
+    # QSG_TROUBLE_NOTE). False = off (.env JB_CHAIN_NOTE). Log: record["generation"]["chain_note"].
     "chain_note": True,
     # Query synonyms (11/27): the main search's BM25 query (hybrid BM25 stage, and the BM25 fallback) gets the
     # manual words of QUERY_SYNONYMS and of ASK_SYNONYMS appended ("<n>인치" -> '<n>"' replaced) - bm25_query().
@@ -453,7 +463,7 @@ MAX_COMPOUND_LLM_K = 8
 # "answer_parts" (compound Step 4, optional, default False): when the compound search ran, the answer call gets
 # the "[답할 항목] (1) ... (2) ..." list, generate.PROMPT_RULE_COMPOUND and "(항목 n)" evidence tags.
 COMPOUND_START_LIMIT_S = 20.0   # rewrite + embeddings took longer than this: whole-question search instead
-EVIDENCE_ORDERS = ("retrieval", "cited_first")
+EVIDENCE_ORDERS = ("retrieval", "cited_first", "cited_span")
 EVIDENCE_PAGE_RULES = ("start", "answer_match")
 MANUAL_CHUNKS_FILE = ARTIFACTS / "chunks.jsonl"
 MANUAL_PARENTS_FILE = ARTIFACTS / "chunks_B.jsonl"
@@ -485,6 +495,7 @@ ENV_SWITCHES = {   # env name -> (DEFAULTS key, kind)
     "JB_TABLE_LABELS": ("table_labels", "switch"),
     "JB_BM25_SLOT": ("bm25_slot", "count"),              # 0 = off, n = BM25 top n parents
     "JB_CHAIN_LINK": ("chain_link", "switch"),
+    "JB_CHAIN_NOTE": ("chain_note", "switch"),
     "JB_SECTION_NEXT": ("section_next", "switch"),
     "JB_PREREQ_LINK": ("prereq_link", "switch"),
     "JB_EVIDENCE_CAP": ("evidence_cap", "count_max"),
@@ -505,7 +516,7 @@ ENV_ON = {   # value for "on" when the DEFAULTS value is off (None / False)
     "prereq_link": {"max_added": 1}, "spec_main_row": True, "query_synonyms": True,
     "page_route": {"max_added": 2}, "router": {"routes": ["qsg", "brochure"], "per_route": 1},
     "followup": {"add": 2}, "abstain_retry": {"next": 4, "depth": 20}, "out_of_scope_note": True,
-    "brochure_list_note": True, "compact_header": True,
+    "brochure_list_note": True, "compact_header": True, "chain_note": True,
 }
 ENV_TRUE, ENV_FALSE = ("1", "on", "true", "yes"), ("0", "off", "false", "no", "none")
 
@@ -1026,7 +1037,11 @@ def current_index():
     path = index_path()
     if not path.is_file():
         raise FileNotFoundError(f"{path} missing. Run python main.py --pipeline jb --build first.")
-    return load_index(path, path.stat().st_mtime_ns)
+    index = load_index(path, path.stat().st_mtime_ns)
+    if DEFAULTS.get("vector_backend", "numpy") != "numpy":
+        from pipelines.jb import vectordb
+        return vectordb.with_backend(index, DEFAULTS["vector_backend"])
+    return index
 
 
 @lru_cache(maxsize=2)
@@ -1823,7 +1838,8 @@ QSG_TROUBLE_TEXT = "연결이 안 됩니까"
 QSG_TROUBLE_NOTE = ("[참고] 빠른 설정 가이드의 '연결이 안 됩니까?' 안내도 설정·연결 실패 시 조치입니다. 질문이 실패 시 "
                     "조치를 물으면 다른 근거의 조치와 함께 그 안내의 단계(재시작 순서 포함)를 빠짐없이 쓰세요.")
 
-# Chain note (DEFAULTS["chain_note"], 11/27): appended by build_messages() when chain_link added a parent.
+# Chain note (DEFAULTS["chain_note"], 11/27): appended by build_messages() when chain_link or prereq_link
+# added a parent.
 CHAIN_NOTE = ("[참고] 질문이 증상의 조치와 그 조치의 방법을 함께 묻습니다. 문제 해결 표에서 질문 증상에 맞는 조치를 먼저 쓰고, "
               "사용자가 이미 했다고 밝힌 조치는 빼세요. 이어서 그 조치를 다룬 근거의 절차·메뉴·확인할 점을 빠짐없이 쓰세요.")
 
@@ -2424,11 +2440,14 @@ def section_next(evidence, parents, targets, max_added=1):
 
 def evidence_cap(evidence, k, max_items):
     """(evidence, dropped parent ids): parents beyond `max_items` dropped from the end, keeping the first `k` and
-    the chain_link / prereq_link / section_next items (DEFAULTS["evidence_cap"])."""
+    the chain_link / prereq_link / section_next / bm25_slot items (DEFAULTS["evidence_cap"]). 11/30: the BM25
+    top-1 slot is kept too (P1127-02: the cap dropped p.475#03, the "완전 검게 인쇄됨" table row that chain_link's
+    p.520 cleaning page hangs on, and the answer flipped to [NO_ANSWER] between runs)."""
     items = list(evidence)
     if not max_items or len(items) <= max_items:
         return items, []
-    keep = [pos < k or bool(item.get("chain_link_of") or item.get("prereq_of") or item.get("section_next_of"))
+    keep = [pos < k or bool(item.get("chain_link_of") or item.get("prereq_of") or item.get("section_next_of")
+                            or item.get("bm25_slot"))
             for pos, item in enumerate(items)]
     dropped = []
     for pos in range(len(items) - 1, -1, -1):
@@ -3131,7 +3150,30 @@ def label_table_cells(text):
 
 def cite_mode():
     """True when the answer prompt asks for the citation line (DEFAULTS read at call time)."""
-    return DEFAULTS.get("evidence_order", "retrieval") == "cited_first"
+    return DEFAULTS.get("evidence_order", "retrieval") in ("cited_first", "cited_span")
+
+
+SPAN_EXTRA_PAGES = 2       # cited_span: at most this many other pages per cited multi-page parent
+
+
+def span_pages(cited, index, per_parent=SPAN_EXTRA_PAGES):
+    """Other PDF pages of the cited multi-page parents (citation order, ascending page, at most `per_parent`
+    each), as evidence items; the page already reported for the item is skipped. evidence_order "cited_span"
+    (stage5_evidence.md: EXP-030 cited p.622-624 / gold p.623, EXP-067 p.32-33 / p.33, EXP-077 QSG p.3-4 /
+    p.4, EXP-048 p.41-43 / p.42)."""
+    out = []
+    for item in cited:
+        parent = index.parents.get(item.get("parent_chunk_id")) if index is not None else None
+        if not parent:
+            continue
+        start = parent.get("pdf_page_start")
+        end = parent.get("pdf_page_end") or start
+        if start is None or end is None or end <= start:
+            continue
+        pages = [p for p in range(int(start), int(end) + 1) if p != item.get("pdf_page")][:per_parent]
+        out.extend({"document_id": item["document_id"], "pdf_page": p, "printed_page": None,
+                    "parent_chunk_id": item.get("parent_chunk_id")} for p in pages)
+    return out
 
 
 # Citation at the end of the answer: "근거: [2][7]" (also "[2], [7]", "[2, 7]", markdown bold around the
@@ -3171,12 +3213,15 @@ def parse_cited(text, count):
     return rest, info
 
 
-def cited_evidence(evidence, llm_evidence, numbers, limit=EVIDENCE_K):
+def cited_evidence(evidence, llm_evidence, numbers, limit=EVIDENCE_K, index=None):
     """Response evidence with the cited LLM evidence (1-based `numbers`, citation order) first, then the
     retrieval-order `evidence`; distinct (document_id, pdf_page), at most `limit`. A cited attached
-    neighbor (attach_neighbors) brings its own page."""
+    neighbor (attach_neighbors) brings its own page. With `index` (evidence_order "cited_span"), the
+    other pages of cited multi-page parents (span_pages) come right after the cited pages."""
     cited = [llm_evidence[n - 1] for n in numbers if 1 <= n <= len(llm_evidence)]
     cited = [item for item in cited if item.get("pdf_page") is not None]
+    if index is not None:
+        cited = merge_evidence(cited, span_pages(cited, index), limit)
     return merge_evidence(cited, evidence, limit)
 
 
@@ -3945,7 +3990,8 @@ def build_messages(question, evidence, parents, targets, asks=None, owners=None)
         is_qsg_trouble(item.get("_record") or parents.get(item.get("parent_chunk_id"), {})) for item in evidence))
     if trouble_note:
         user = f"{user}\n\n{QSG_TROUBLE_NOTE}"
-    chain_note = bool(DEFAULTS.get("chain_note") and any(item.get("chain_link_of") for item in evidence))
+    chain_note = bool(DEFAULTS.get("chain_note") and any(item.get("chain_link_of") or item.get("prereq_of")
+                                                         for item in evidence))
     if chain_note:
         user = f"{user}\n\n{CHAIN_NOTE}"
     list_note = brochure_list_note(question, evidence, parents, targets)
@@ -4484,7 +4530,11 @@ def _answer(question, request_id, started, state):
                                 evidence, cited_from, generated["cited"], part_pages, part_owners,
                                 compound["min_pages_per_part"])
                         else:
-                            evidence = cited_evidence(evidence, cited_from, generated["cited"])
+                            span = DEFAULTS.get("evidence_order") == "cited_span"
+                            evidence = cited_evidence(evidence, cited_from, generated["cited"],
+                                                      index=index if span else None)
+                            if span:
+                                order["mode"] = "cited_span"
                         order["applied"] = True
                     record["evidence_order"] = order
                 # after the cited pages were matched on the LLM's own text; evidence / usage unchanged

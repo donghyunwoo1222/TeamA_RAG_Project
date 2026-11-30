@@ -11,10 +11,10 @@ $ragPython = '.\.venv\Scripts\python.exe'
 & $ragPython main.py --pipeline jb --eval eval/practice-questions.jsonl
 ```
 
-- 최신 기본색인은 매뉴얼 D′ 청크에 검토된 QSG 단계 청크를 합친 `Dp_qsg`이며, QSG supplement는 비활성화되어 있습니다. QSG 소스 PDF 해시를 검증한 뒤 기존 `text-embedding-3-small` 캐시를 재사용하고, 없으면 임베딩합니다. 기본 빌드 명령은 그대로 `python main.py --pipeline jb --build`입니다.
+- 최신 기본색인은 `Dp_qsg_bro`입니다. 매뉴얼 D′ 청크에 검토된 QSG 단계 청크를 합친 `Dp_qsg`에 브로슈어 청크를 더한 것입니다(11/27, `DEFAULTS["chunking"]`). QSG supplement는 비활성화되어 있습니다. QSG 소스 PDF 해시를 검증한 뒤 기존 `text-embedding-3-small` 캐시를 재사용하고, 없으면 임베딩합니다. 기본 빌드 명령은 그대로 `python main.py --pipeline jb --build`입니다.
 - `__init__.py`에서 파싱, 검색, 답변을 변경하세요. 공용 실행기는 `build_index(data_dir)`와 `answer(question)`을 호출합니다.
 - 공용 패키지에 더 필요한 패키지는 이 폴더의 `requirements.txt`에 추가하세요.
-- API 키는 저장소 루트의 `.env`에 넣습니다(`embed.load_env()`가 읽음, Git 무시 대상). 키 이름은 아래 "3단계 > 필요한 것"을 보세요.
+- API 키는 저장소 루트의 `.env`에 넣습니다(`embed.load_env()`가 읽음, Git 무시 대상). 키 이름은 아래 "3단계 > 필요한 것"을 보세요. 답변 옵션을 `.env`로 켜고 끄는 방법은 아래 ".env 스위치" 절을 보세요.
 - 테스트: pytest가 없으므로 `& $ragPython -m unittest tests.test_jb`로 실행합니다.
 - 절 단위 파싱(1단계 최종 기본값): `& $ragPython -m pipelines.jb.parse` → `artifacts/blocks.jsonl` (모델 태그가 없어 제외된 절은 `blocks_excluded.jsonl`에 기록). 기본 조합은 `--extractor pymupdf_blocks --models c1 --clean d2 --tables e1`이고, 블록마다 `headings`(굵은·큰 글씨 소제목) 목록이 붙습니다. "/"로 끝난 소제목 줄은 다음 줄과 합치고, 알림 라벨(중요·참고·경고·주의)과 그림 속 글자·숫자는 목록에서 뺍니다(본문에는 남김). 정리 전 결과는 `artifacts/blocks_stage1.jsonl`입니다. 근거는 `artifacts/stage1_summary.md`에 있습니다.
 - 이전 기준선 재현: `& $ragPython -m pipelines.jb.parse --extractor pymupdf --out pipelines/jb/artifacts/blocks_base.jsonl`. 추출·정제 변형은 `--extractor pypdf`(텍스트만 pypdf), `--clean d1`(줄 병합·그림 번호 제거 없음)입니다.
@@ -80,12 +80,12 @@ $ragPython = '.\.venv\Scripts\python.exe'
 | 쿼리 리라이트 | `rewrite` | `None` (11/26 저녁부터 끔, 질문당 토큰 약 2,000 예산. 켤 때 값 `{"mode": "expand"}`) | 켜면 `gpt-6-luna` 1회(5초 제한)로 설명서 용어 검색어 1개를 만들어 "원 질문 + 검색어"로 한 번 Hybrid 검색. 실패하면 원 질문으로 검색. 복합 질문 Step 6(5개 질문셋 × 3회)에서 정답 키 50 + portal31 대회 점수 추정 93.5(끔 88.3, decompose + compound 90.1) | `compound_summary.md`, `stage4_rewrite.md` |
 | 복합 질문 | `compound` | `None` (꺼짐) | 아래 "복합 질문 처리" 참고. compound_eval에서는 가장 좋았지만(99.6 대 expand 97.4), 단일 질문이 expand 검색어를 쓰지 못해 전체 점수가 낮아 채택하지 않음 | `compound_summary.md` |
 | 리랭킹 | `rerank` | `None` (11/26 밤 다시 끔. 옵션: 로컬 bge `{"model": "BAAI/bge-reranker-v2-m3", "top_n": 20, "input": "child"}`(LLM 토큰 0), LLM 리랭킹 `"model": "gpt-6-luna"`) | bge는 상위 부모 20개를 걸린 작은 청크 전체 텍스트로 점수 매겨 다시 정렬. gpt-6-luna는 상위 부모 20개를 걸린 작은 청크 앞 400자로 보여 주고 `gpt-6-luna` 1회(8초 제한)로 다시 정렬. 실패하면 Hybrid 순서 | `stage4_llm_rerank.md` |
-| 답변 생성 | `prompt_version`, `llm_evidence`, `evidence_clip` | `"v6"` (11/26부터, v5 규칙을 짧게 줄인 지시문 약 470토큰. v5는 v3 + 사용자가 이미 한 조치를 해결책으로 다시 안내하지 않는 규칙, D4-19), `{"k": 4, "per_ask": 2, "max": 6, "per_model": 2, "ask_slots": True}` (11/26부터 k 4. 모델이 1개이고 묻는 항목이 2개 이상이면 물음표로 나눈 항목마다 BM25 상위 3개 중 아직 보내지 않은 첫 부모를 기존 k개 뒤에 덧붙임(D4-05·02, 라우터와 합쳐 질문당 최대 2개). 질문 모델이 2개 이상이면 모델마다 근거 부모 2개를 먼저 채움(D4-09). 물음표 수 + "…며,"·"…이고,"·"…하고," 연결 또는 질문 모델 수로 센 질문 항목이 2개 이상이면 근거 부모를 2 × 항목 수(최대 6)로 늘림), `None` (11/26 21:43 실행에서 400토큰 자르기가 D4-07·20·21의 정답 문장을 잘라 끔. 옵션 `{"tokens": 400, "head": 60, "before": 40}`: 400토큰이 넘는 부모는 앞 60토큰 + 검색에 걸린 작은 청크 주변만 보냄) | 서로 다른 부모 3개를 `[1]`~`[3]`로 붙여 `gpt-6-luna` 1회. round2-pre에서 LLM 인용이 모두 1~3번째였고, k 8 대비 생성 입력이 질문당 약 1,890토큰 줄고 점수 유지 | `stage4_baseline.md` |
+| 답변 생성 | `prompt_version`, `llm_evidence`, `evidence_clip` | `"v11"` (5단계 WP8부터 코드 기본값. v6 → v8 → v9 → v10 → v11 차이는 아래 "11/27 이후 답변 옵션" 절. v6은 v5 규칙을 짧게 줄인 지시문 약 470토큰, v5는 v3 + 사용자가 이미 한 조치를 해결책으로 다시 안내하지 않는 규칙, D4-19), `{"k": 4, "per_ask": 2, "max": 6, "per_model": 2, "ask_slots": True}` (11/26부터 k 4. 모델이 1개이고 묻는 항목이 2개 이상이면 물음표로 나눈 항목마다 BM25 상위 3개 중 아직 보내지 않은 첫 부모를 기존 k개 뒤에 덧붙임(D4-05·02, 라우터와 합쳐 질문당 최대 2개). 질문 모델이 2개 이상이면 모델마다 근거 부모 2개를 먼저 채움(D4-09). 물음표 수 + "…며,"·"…이고,"·"…하고," 연결 또는 질문 모델 수로 센 질문 항목이 2개 이상이면 근거 부모를 2 × 항목 수(최대 6)로 늘림), `None` (11/26 21:43 실행에서 400토큰 자르기가 D4-07·20·21의 정답 문장을 잘라 끔. 옵션 `{"tokens": 400, "head": 60, "before": 40}`: 400토큰이 넘는 부모는 앞 60토큰 + 검색에 걸린 작은 청크 주변만 보냄) | 서로 다른 부모 3개를 `[1]`~`[3]`로 붙여 `gpt-6-luna` 1회. round2-pre에서 LLM 인용이 모두 1~3번째였고, k 8 대비 생성 입력이 질문당 약 1,890토큰 줄고 점수 유지 | `stage4_baseline.md` |
 | 거절 | `abstain` | `threshold 0.0261`, `text_rule: True` | `[NO_ANSWER]` 표식, 거절 문장으로만 된 답, 점수 거절(안전망), 범위 밖 모델 → `abstained: true`, `evidence: []` | `stage4_abstain.md` |
-| 근거 순서 | `evidence_order` | `"cited_first"` | 답 끝의 `근거: [2][7]` 줄(응답 answer에서는 지움)로 인용한 부모의 쪽을 evidence 앞에 둠 | `stage4_cited_evidence.md` |
+| 근거 순서 | `evidence_order` | `"cited_span"` (5단계 WP8부터. 4단계 기본값은 `"cited_first"`) | 답 끝의 `근거: [2][7]` 줄(응답 answer에서는 지움)로 인용한 부모의 쪽을 evidence 앞에 둠. `cited_span`은 여기에 더해 인용한 여러 쪽 부모의 나머지 쪽을 검색 순서 채우기보다 먼저 넣음 | `stage4_cited_evidence.md`, `stage5_evidence.md` |
 | 같은 질문 캐시 | `cache` | 둘 다 `False` | 공식 평가는 한 질문을 한 번만 물어 효과가 없으므로 끔. 데모·재시도에서만 켬 | `stage4_cache.md` |
 
-- 질문당 LLM 호출은 기본 1번(답변)이고 `gpt-6-luna`입니다(리라이트·리랭킹을 켜면 각각 1번씩 늘어남). 11/26 저녁부터 질문당 약 2,000토큰 예산(리라이트·리랭킹 끔, 지시문 v6, k 4)이며 아직 실제 질문으로 측정하지 않았습니다. `usage`의 토큰은 호출한 SDK 값을 합칩니다. 임베딩은 `text-embedding-3-small`만 씁니다. 답변 호출은 묻는 항목이 2개 이상이면 추론 강도 `medium`, 하나면 `low`(`answer_effort`, 11/26), 나머지 호출은 `low`입니다.
+- 질문당 LLM 호출은 기본 1번(답변)이고 `gpt-6-luna`입니다(리라이트·리랭킹·`followup`·`abstain_retry`를 켜면 각각 1번씩 늘어날 수 있음). 11/26 저녁부터 질문당 약 2,000토큰 예산(리라이트·리랭킹 끔, k 4)입니다. `usage`의 토큰은 호출한 SDK 값을 합칩니다. 임베딩은 `text-embedding-3-small`만 씁니다. 답변 호출의 추론 강도(`answer_effort`)는 11/27부터 묻는 항목 수와 관계없이 `low`입니다(11/26에는 항목 2개 이상이면 `medium`). 나머지 호출도 `low`입니다.
 - 3회 평균: 대회 점수 추정 93.7(기준선 85.8), 질문당 약 9.7k 토큰, 약 $0.0011, P95 약 8.5초(로컬 Preflight 10문항 P95 16.9초).
 - 이전 동작으로 돌리려면 `rewrite`·`rerank`를 `None`, `evidence_order`를 `"retrieval"`로 바꿉니다. 색인은 다시 만들 필요가 없습니다(답변 쪽 설정이라 `index_run_id`가 바뀌지 않음).
 - 11/26 기본값(리라이트 expand, k 3) 3회 평균: 질문당 입력 약 7.7k 토큰, 약 $0.00088, P95 약 8.6초(로컬 Preflight 10문항 P95 9.0초, ALL PASS).
@@ -184,6 +184,104 @@ parts가 1개이거나, 분해 호출이 실패하거나, 리라이트와 임베
 - 캐시 키에는 `index_run_id`, 프롬프트 해시, `DEFAULTS` 해시가 들어 있어 색인·프롬프트·설정이 바뀌면 옛 항목은 저절로 쓰이지 않습니다. 지우는 것은 공간 정리용입니다.
 - 제출 전에 캐시를 켰다면 `data/.cache/jb/`를 비울지 정합니다(같은 문항이 이전 답 그대로 나감). 기본값은 꺼져 있습니다.
 - 캐시는 제출 색인 폴더 `data/.indexes/jb/`에 쓰지 않으므로, 캐시를 지워도 색인은 그대로입니다.
+
+### 비교 벡터 DB: Chroma (옵션, 기본 꺼짐, 근거 `artifacts/stage5_vectordb.md`)
+
+`DEFAULTS["vector_backend"]`가 `"numpy"`(기본)이면 지금과 같고, `"chroma"`이면 Hybrid의 Vector 단계만 `vectordb.py`(Chroma, 코사인, `data/.vectordb/jb/`)로 바뀝니다. BM25·RRF는 그대로입니다. 색인의 임베딩을 그대로 복사하므로 임베딩 API를 다시 호출하지 않습니다. `chromadb` 패키지가 필요합니다.
+
+```powershell
+.venv/Scripts/python.exe -m pip install chromadb                          # 1회 (사람)
+.venv/Scripts/python.exe -m unittest tests.test_jb.VectorDBTest           # 가짜 색인으로 numpy와 상위 결과 일치 확인
+.venv/Scripts/python.exe -W ignore -m pipelines.jb.artifacts.stage5_vectordb --ef 200   # 동등성·속도·크기 -> data/.eval/stage5/vectordb/
+```
+
+## 5단계: 실패 유형 개선과 기본값 (근거 `artifacts/stage5_summary.md`)
+
+- 코드 기본값을 실제로 쓰던 구성에 맞췄습니다. `.env`에서만 켜고 끄던 `prompt_version` `"v11"`과 `followup` `None`(끔)을 `DEFAULTS`에 적었습니다. 확인: `.venv/Scripts/python.exe pipelines/jb/artifacts/stage5_env_diff.py`(코드 기본값과 `.env`가 다른 키를 출력하며, 다른 키가 없어야 합니다).
+- 기본값으로 채택한 구성은 `s5f_wp35`입니다. WP3 `sibling_parents` `{"max_added": 2}`와 `table_labels` `True`에 WP5 `evidence_order` `"cited_span"`을 더한 것입니다. 3회 측정에서 점수 추정은 79.9에서 80.2로, Evidence@5는 0.772에서 0.790으로 올랐고, 재현되는 회귀는 없었습니다.
+- WP2(`abstain.lead_refusal`)와 WP4(`intent`)는 옵션으로만 남기고 기본은 꺼 둡니다.
+- 비교 벡터 DB(WP6)는 위 "비교 벡터 DB: Chroma" 절을 봅니다. 기본은 `"numpy"`입니다.
+- 시연·디버깅 UI(WP7, `pipelines/jb/ui/app.py`)는 11/27 현재 없습니다. 만들면 이 절에 실행법(`.venv/Scripts/python.exe -m streamlit run pipelines/jb/ui/app.py`)을 적습니다.
+- 비교 재현(구성마다 3회, WP1과 같은 6개 셋):
+
+```powershell
+$sets = "data/.eval/stage5/sets/key50.jsonl data/.eval/stage5/sets/portal31.jsonl data/.eval/stage5/sets/expected100.jsonl data/.eval/stage5/sets/brochure20.jsonl data/.eval/stage5/sets/compound_eval.jsonl data/.eval/stage5/sets/d4.jsonl"
+.venv/Scripts/python.exe pipelines/jb/artifacts/stage4_eval.py --config ../stage5/s5f_base --repeat 3 --sets $sets --override '{"sibling_parents": null, "table_labels": false}'
+.venv/Scripts/python.exe pipelines/jb/artifacts/stage4_eval.py --config ../stage5/s5f_wp3 --repeat 3 --sets $sets
+.venv/Scripts/python.exe pipelines/jb/artifacts/stage4_eval.py --config ../stage5/s5f_wp35 --repeat 3 --sets $sets --override '{"evidence_order": "cited_span"}'
+.venv/Scripts/python.exe pipelines/jb/artifacts/stage4_eval.py --compare ../stage5/s5f_base ../stage5/s5f_wp3
+```
+
+## .env 스위치
+
+`DEFAULTS`를 고치지 않고 저장소 루트 `.env`(또는 환경 변수)로 주요 답변 옵션을 바꿉니다. 목록은 `__init__.py`의 `ENV_SWITCHES`이고, 아래 표는 그것을 그대로 옮긴 것입니다.
+
+- **우선순위**: 환경 변수 > `.env` > `DEFAULTS`. `.env`는 이미 설정된 환경 변수를 덮어쓰지 않습니다(`load_dotenv(override=False)`). 변수가 없거나 값이 비어 있으면 `DEFAULTS` 값을 씁니다.
+- **import 때 한 번만 읽습니다.** `DEFAULTS`에서 파생되는 상수보다 먼저 적용되므로, `.env`를 바꾼 뒤에는 서버(`main.py --serve`)를 다시 시작해야 합니다.
+- **값이 잘못되면 시작하지 않습니다.** 변수 이름이 들어간 `ValueError`가 나서 import가 실패합니다. 오타로 옵션이 조용히 바뀌는 일을 막기 위해서입니다.
+- **적용한 값은 로그에 남습니다.** `data/.logs/jb/retrieval.jsonl` 한 줄마다 `env_switches`(`{변수 이름: 적용 값}`, 설정한 변수만)가 들어갑니다. 코드 기본값과 `.env`가 다른 키 확인: `.venv/Scripts/python.exe pipelines/jb/artifacts/stage5_env_diff.py`.
+
+값 형식:
+
+- **on/off**: `on|1|true|yes` / `off|0|false|no|none`(대소문자 무관). `on`이면 `DEFAULTS` 값을 그대로 쓰고, `DEFAULTS`가 꺼져 있으면(`None`·`False`) `ENV_ON`의 값을 씁니다. `off`이면 `None`을 쓰고, 참/거짓 옵션은 `False`를 씁니다.
+- **숫자**: `0`이면 끔(`None`), `n`이면 표의 키에 `n`을 넣습니다.
+- **텍스트**: 값을 그대로 넣습니다.
+
+| 변수 | 바꾸는 `DEFAULTS` 키 | 값 형식 | 지금 기본값(`DEFAULTS`) | `on`일 때 값(`ENV_ON`) |
+| --- | --- | --- | --- | --- |
+| `JB_PROMPT_VERSION` | `prompt_version` | 텍스트 (`v6`, `v8` … `v11`처럼 `v`+숫자) | `"v11"` | - |
+| `JB_EVIDENCE_PAGE` | `evidence_page` | 텍스트 (`start` / `answer_match`) | `"answer_match"` | - |
+| `JB_DOC_HINT` | `doc_hint` | on/off | `{"brochure": True}` | `{"brochure": True}` |
+| `JB_SIBLING_PARENTS` | `sibling_parents` | on/off | `{"max_added": 2}` | `{"max_added": 2}` |
+| `JB_TABLE_LABELS` | `table_labels` | on/off | `True` | `True` |
+| `JB_BM25_SLOT` | `bm25_slot` | 숫자 (0 = 끔, n = `{"top": n}`, BM25 상위 n개 부모) | `{"top": 1}` | - |
+| `JB_CHAIN_LINK` | `chain_link` | on/off | `{"max_added": 1}` | `{"max_added": 1}` |
+| `JB_SECTION_NEXT` | `section_next` | on/off | `{"max_added": 1}` | `{"max_added": 1}` |
+| `JB_PREREQ_LINK` | `prereq_link` | on/off | `{"max_added": 1}` | `{"max_added": 1}` |
+| `JB_EVIDENCE_CAP` | `evidence_cap` | 숫자 (0 = 끔, n = `{"max": n}`, LLM 근거 부모 최대 수) | `{"max": 6}` | - |
+| `JB_COMPACT_HEADER` | `compact_header` | on/off | `True` | `True` |
+| `JB_ANSWER_EFFORT_MULTI` | `answer_effort`의 `multi` | 텍스트 (`minimal` / `low` / `medium` / `high`, `single`은 그대로) | `{"multi": "low", "single": "low"}` | - |
+| `JB_SPEC_MAIN_ROW` | `spec_main_row` | on/off | `True` | `True` |
+| `JB_QUERY_SYNONYMS` | `query_synonyms` | on/off | `True` | `True` |
+| `JB_PAGE_ROUTE` | `page_route` | on/off | `{"max_added": 2}` | `{"max_added": 2}` |
+| `JB_ROUTER` | `router` | on/off | `{"routes": ["qsg", "brochure"], "per_route": 1}` | 같음 |
+| `JB_FOLLOWUP` | `followup` | on/off | `None` (끔) | `{"add": 2}` |
+| `JB_ABSTAIN_RETRY` | `abstain_retry` | on/off | `None` (끔) | `{"next": 4, "depth": 20}` |
+| `JB_OUT_OF_SCOPE_NOTE` | `out_of_scope_note` | on/off | `True` | `True` |
+| `JB_BROCHURE_LIST_NOTE` | `brochure_list_note` | on/off | `True` | `True` |
+
+이 밖에 `JB_LLM_LOG=on`은 `DEFAULTS["llm_log"]`과 같이 LLM 호출 로그만 켜고, `DH_LLM_LOG=full`은 아래 절처럼 문항별 trace까지 씁니다.
+
+### `DH_LLM_LOG=full`: 문항별 LLM 입출력 기록
+
+- `.env`나 환경 변수에 `DH_LLM_LOG=full`을 넣으면 `DEFAULTS["llm_log"]`가 `True`가 되고(`env_switches`에 `"DH_LLM_LOG": "full"`), 두 파일을 씁니다(KST 날짜, Git 무시).
+  - `data/.logs/jb/llm-YYYYMMDD.jsonl`: `gpt-6-luna` 호출 1번에 1줄(메시지, 응답 원문, SDK usage). `retrieval.jsonl`과 `log_id`로 이어집니다.
+  - `data/.logs/jb/trace-YYYYMMDD.jsonl`: 질문 1개에 1줄(`trace_id`, `log_id`, `calls`[`kind`, `request`, `response`, `usage`, `seconds`], `events`). dhs 형식입니다.
+- `main.py --eval`로 돌리면 각 결과의 `usage.trace_id`가 문항 ID(질문 파일의 `id`)가 되고, trace 줄의 `trace_id`도 같은 문항 ID입니다. 서버(`--serve`) 응답에는 `trace_id`를 넣지 않습니다.
+- dhs 작업 폴더의 `eval/dhs_v2/llm_inputs.py`는 `--logs`로 jb trace 파일을 줘야 `answers.md`에 LLM 입출력을 넣습니다(이 저장소에는 없는 스크립트입니다).
+
+```powershell
+& $ragPython "..\Brother RAG Agent-dhs\eval\dhs_v2\llm_inputs.py" --questions <셋>-qa.jsonl --results <실행>\results.jsonl --graded <실행>\graded.jsonl --logs "data\.logs\jb\trace-*.jsonl" --out <실행>\answers.md
+```
+
+## 11/27 이후 답변 옵션
+
+`DEFAULTS` 주석을 줄인 것입니다. 모두 답변 쪽 설정이라 색인을 다시 만들 필요가 없습니다(`index_run_id` 그대로). 별도 표시가 없으면 추가 LLM 호출이 없습니다. 근거 끝에 붙이는 부모(bm25_slot·chain_link·prereq_link·section_next·spec_main_row)는 앞 k개의 순서를 바꾸지 않고, `MAX_EXTRA_SLOTS`에도 세지 않습니다.
+
+- **`bm25_slot`** (기본 `{"top": 1}`): 본 검색 BM25 상위 `top`개 청크의 부모가 아직 보내지 않은 것이면 LLM 근거 끝에 붙입니다. Hybrid에서 벡터 쪽이 놓쳐 10위 아래로 밀린 BM25 1위 부모를 살리기 위한 것입니다(P1127-05). 복합 검색에는 쓰지 않습니다. 로그: `bm25_slot`, `assist.bm25_slot`.
+- **`chain_link`** (기본 `{"max_added": 1}`): 묻는 항목이 2개 이상이거나 연쇄 질문이면, 근거에 든 설명서 문제 해결 표에서 질문과 가장 맞는 증상 묶음의 "관련 정보: <절 제목>" 링크를 따라가 같은 문서의 그 제목 부모를 근거 끝에 붙입니다. 링크 다음에는 묶음의 조치 문구("<대상> <동사>")가 부모 제목과 같으면 그 부모도 따라갑니다(Step 2, P1127-02). 질문에서 이미 했다고 한 조치의 링크는 맨 뒤로 보내므로, 기본값 `max_added` 1에서는 이미 한 조치가 들어가지 않습니다. 붙이면 `chain_note`가 사용자 메시지 끝에 안내를 더하고, 같은 질문의 `followup`은 건너뜁니다. 로그: `chain_link`, `assist.chain_link`.
+- **`prereq_link`** (기본 `{"max_added": 1}`): 보낸 상위 3개 설명서 절차 쪽에 "…하기 전에 …을 설정해야 합니다" 같은 선행 조건이 있고 질문이 먼저 할 일이나 경로를 물으면, 그 조치를 "<대상> <동사>" 제목의 같은 문서 부모(예: "기지국 ID 설정")로 찾아 붙입니다(P1127-04). 로그: `prereq_link`, `assist.prereq_link`.
+- **`section_next`** (기본 `{"max_added": 1}`): 보낸 설명서 부모의 절차가 다음 부모로 이어지면(문서·제목이 같음, 같은 쪽이나 다음 쪽에서 시작, 본문이 2단계 이상부터 시작, 질문 모델과 겹침) 파일 순서상 다음 부모를 붙입니다. 절차 앞부분만 보내 "다음 단계 확인되지 않음"으로 끝나던 문제(P1127-01) 대응입니다. 로그: `section_next`, `assist.section_next`.
+- **`evidence_cap`** (기본 `{"max": 6}`): 보조 단계를 모두 거친 뒤 근거 부모가 `max`를 넘으면 끝에서부터 뺍니다. 앞 k개와 chain_link·prereq_link·section_next가 넣은 부모(질문의 절차)는 빼지 않고, 짧은 브로슈어 사양 행(spec_main_row)은 상한 뒤에 붙입니다. 질문당 평균 5.9개(최대 9개)이던 부모 수를 줄이려는 토큰 절감 설정입니다. 로그: `evidence_cap.dropped`.
+- **`compact_header`** (기본 `True`): 근거 머리를 "[n] 잉크젯 설명서 p.397 · 인쇄 품질 확인"과 그 부모에 해당하는 질문 모델만으로 줄입니다(질문당 약 250토큰 절감). `False`이면 예전 "문서 … PDF n쪽 / 절: 전체 경로 / 적용 모델: 전체" 형식입니다.
+- **`answer_effort`의 `multi`** (기본 `"low"`): 묻는 항목이 2개 이상인 질문의 답변 호출 추론 강도입니다. 11/26에는 `medium`이었고, 11/27 토큰 절감으로 `low`가 됐습니다(`single`도 `low`). `JB_ANSWER_EFFORT_MULTI=medium`이면 예전 동작으로 돌아갑니다.
+- **`followup`의 `light`** (`followup`은 기본 `None`, 켜면 `{"add": 2}`이고 `light`는 생략하면 켜짐): 빠진 항목 재검색 뒤 두 번째 답변 호출(LLM 1회 추가)에, 첫 호출 근거를 모두 다시 보내지 않고 첫 답이 인용한 부모(인용이 없으면 앞 2개)와 새 부모만 보냅니다. 호출당 약 4,100토큰이던 재전송을 줄입니다. `{"light": False}`이면 전부 다시 보냅니다. 로그: `followup.light.kept`.
+- **`query_synonyms`의 `SYMPTOM_SYNONYMS`** (`query_synonyms` 기본 `True`): BM25 검색어에만 설명서 단어를 덧붙입니다(벡터·리랭킹·답변 프롬프트의 질문은 원문 그대로). `QUERY_SYNONYMS`(뜯은 → 개봉 등)는 항상, `SYMPTOM_SYNONYMS`(까맣 → 검게 검은, 통째로 → 완전, 흐리 → 흐림 연하게 품질 저하, 번지 → 번짐 얼룩, 구겨 → 구겨짐 주름)는 질문이 출력물·인쇄 품질 같은 인쇄 문제를 말할 때(`SYMPTOM_CONTEXT`)만 붙입니다. 로그: `query_synonyms.added`.
+- **`spec_main_row`의 `#general`** (`spec_main_row` 기본 `True`): 근거에 질문 모델의 브로슈어 사양표 부모(`BRO-…#p<N>#<분류>`)가 있으면 같은 쪽의 `#main`(주요 사양, "기능: 인쇄, 스캔, 복사" 행)과 `#general`(일반 사양: 디스플레이·메모리) 부모를 근거 끝에 붙입니다. 질문당 최대 `SPEC_MAIN_MAX` = 4개, 하나에 약 50~180토큰입니다. `#general`은 상위 20위 안에 있었지만 보내지 않아 디스플레이 종류를 답하지 못한 사례(P1127-10)로 추가했습니다. 로그: `spec_main_row`, `assist.spec_main_row`.
+- **지시문 v9·v10·v11** (`prompt_version`, 기본 `"v11"`):
+  - v9 = v8 + 두 문장. 규칙 2: 절차 단계 앞에 모델 목록이 붙어 있으면 질문 모델이 그 목록에 있을 때만 씁니다. 규칙 3: 물은 항목에 모두 답했으면 "확인되지 않습니다" 꼬리를 붙이지 않습니다(부분 정답 판정과 불필요한 followup을 막음).
+  - v10 = v9 + 규칙 12~14. 12: 절차의 경우 나눔, 끝의 후속 안내, 같은 일을 하는 여러 방법을 모두 씁니다. 13: 질문 조건(용지 크기·매수·모델)이 근거의 제한 문장에 해당하면 그 제한을 적용합니다. 14: 질문 전체가 묻는 값이 근거에 없으면 관련 정보를 덧붙이지 않고 `[NO_ANSWER]`만 냅니다.
+  - v11 = v10의 규칙 14개를 같은 내용 그대로 9개로 합친 것입니다(669토큰, v10은 인용 규칙 포함 1,134토큰). 규칙 5는 인용 규칙으로 바꿔 끼우는 줄로 남습니다.
 
 ## 공식 제출 실행
 

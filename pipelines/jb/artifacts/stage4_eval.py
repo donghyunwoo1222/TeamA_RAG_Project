@@ -747,7 +747,9 @@ def main(argv=None):
             if not run_files(config):
                 parser.error(f"no runs for {config}")
         text = compare_markdown(*args.compare, questions_by_id)
-        path = OUT_DIR / f"compare_{args.compare[0]}_vs_{args.compare[1]}.md"
+        a_dir, b_dir = (OUT_DIR / c for c in args.compare)     # "../stage5/x" -> write next to b's runs
+        path = b_dir.parent / f"compare_{a_dir.name}_vs_{b_dir.name}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
         print(text)
         return 0

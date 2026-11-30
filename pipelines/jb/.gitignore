@@ -46,5 +46,9 @@
 !/artifacts/compound_preflight.md
 !/artifacts/compound_review.md
 !/artifacts/stage5_*.md
+!/artifacts/stage5_vectordb.py
+!/artifacts/stage5_env_diff.py
+!/artifacts/stage5_failing_tests.py
+!/artifacts/stage5_wp8_probe.py
 /.venv/
 __pycache__/
